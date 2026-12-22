@@ -265,34 +265,54 @@ pub fn encode_truncated(
     udp_payload: u16,
 ) -> Result<Vec<u8>> {
     let limit = transport.max_message_size(udp_payload);
-    let mut message = message.clone();
-    let mut encoded = crate::wire::encode(&message)?;
+    let encoded = crate::wire::encode(message)?;
     if encoded.len() <= limit {
         return Ok(encoded);
     }
 
-    message.metadata.truncation = true;
-    loop {
-        let removed = message
-            .additionals
-            .pop()
-            .or_else(|| message.authorities.pop())
-            .or_else(|| message.answers.pop());
-        if removed.is_none() {
-            break;
-        }
-        encoded = crate::wire::encode(&message)?;
-        if encoded.len() <= limit {
-            return Ok(encoded);
-        }
+    let mut base = message.clone();
+    base.metadata.truncation = true;
+    let total = base.answers.len() + base.authorities.len() + base.additionals.len();
+
+    // Removing all records is the smallest possible message. If even that
+    // does not fit (tiny EDNS buffer, huge question), return it anyway.
+    let minimal = truncate_message(&base, total);
+    if crate::wire::encode(&minimal)?.len() > limit {
+        return crate::wire::encode(&minimal);
     }
 
-    // Even the bare header + question may be too large (for example a very
-    // long question name with a tiny EDNS buffer). Drop non-essential pieces.
-    message.authorities.clear();
-    message.answers.clear();
-    encoded = crate::wire::encode(&message)?;
-    Ok(encoded)
+    // The encoded size is monotonic in the number of removed records, so find
+    // the smallest removal that fits with a binary search instead of
+    // re-encoding after every single record.
+    let mut low = 1usize;
+    let mut high = total;
+    while low < high {
+        let middle = (low + high) / 2;
+        if crate::wire::encode(&truncate_message(&base, middle))?.len() <= limit {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    crate::wire::encode(&truncate_message(&base, low))
+}
+
+/// Remove `count` records from the end of the additional, authority and answer
+/// sections, in that order.
+fn truncate_message(message: &Message, count: usize) -> Message {
+    let mut message = message.clone();
+    let mut left = count;
+    while left > 0 {
+        if message.additionals.pop().is_some()
+            || message.authorities.pop().is_some()
+            || message.answers.pop().is_some()
+        {
+            left -= 1;
+        } else {
+            break;
+        }
+    }
+    message
 }
 
 /// Adjusts every TTL in a cached message by the elapsed time.

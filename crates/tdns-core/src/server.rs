@@ -1,9 +1,10 @@
 //! UDP and TCP DNS transports.
 
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -35,8 +36,55 @@ pub struct DnsServer {
     control: Arc<ServerControl>,
     udp: Vec<Arc<UdpSocket>>,
     tcp: Vec<TcpListener>,
-    query_limit: Arc<Semaphore>,
     tcp_limit: Arc<Semaphore>,
+    per_ip: Arc<ConnectionTracker>,
+}
+
+/// Per-client TCP connection accounting.
+#[derive(Debug)]
+struct ConnectionTracker {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+    limit: usize,
+}
+
+impl ConnectionTracker {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new(HashMap::new()),
+            limit: limit.max(1),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionGuard> {
+        let mut counts = self.counts.lock().ok()?;
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(ConnectionGuard {
+            tracker: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct ConnectionGuard {
+    tracker: Arc<ConnectionTracker>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.tracker.counts.lock()
+            && let Some(count) = counts.get_mut(&self.ip)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl DnsServer {
@@ -72,8 +120,8 @@ impl DnsServer {
         }
 
         Ok(Self {
-            query_limit: Arc::new(Semaphore::new(limits.max_concurrent_queries.max(1))),
             tcp_limit: Arc::new(Semaphore::new(limits.tcp_max_connections.max(1))),
+            per_ip: ConnectionTracker::new(limits.tcp_max_connections_per_ip),
             control,
             udp,
             tcp,
@@ -118,15 +166,14 @@ impl DnsServer {
             for _ in 0..workers {
                 let control = Arc::clone(&self.control);
                 let socket = Arc::clone(&socket);
-                let limit = Arc::clone(&self.query_limit);
-                tasks.spawn(async move { udp_loop(control, socket, limit).await });
+                tasks.spawn(async move { udp_loop(control, socket).await });
             }
         }
         for listener in self.tcp {
             let control = Arc::clone(&self.control);
-            let query_limit = Arc::clone(&self.query_limit);
             let tcp_limit = Arc::clone(&self.tcp_limit);
-            tasks.spawn(async move { tcp_loop(control, listener, query_limit, tcp_limit).await });
+            let per_ip = Arc::clone(&self.per_ip);
+            tasks.spawn(async move { tcp_loop(control, listener, tcp_limit, per_ip).await });
         }
 
         let result = loop {
@@ -188,14 +235,28 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-async fn udp_loop(
-    control: Arc<ServerControl>,
-    socket: Arc<UdpSocket>,
-    limit: Arc<Semaphore>,
-) -> Result<()> {
+fn is_transient_socket_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || matches!(error.raw_os_error(), Some(24 | 23)) // EMFILE / ENFILE
+}
+
+async fn udp_loop(control: Arc<ServerControl>, socket: Arc<UdpSocket>) -> Result<()> {
+    let limit = control.query_limit();
     let mut buffer = vec![0u8; 65_535];
     loop {
-        let (received, peer) = socket.recv_from(&mut buffer).await?;
+        let (received, peer) = match socket.recv_from(&mut buffer).await {
+            Ok(value) => value,
+            Err(error) if is_transient_socket_error(&error) => {
+                debug!(%error, "transient UDP receive error");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         // Bound the work performed for a single datagram; legitimate queries
         // are far below this (RFC 9715 suggests a 1232-byte response limit).
         if received > 4096 {
@@ -224,21 +285,34 @@ async fn udp_loop(
 async fn tcp_loop(
     control: Arc<ServerControl>,
     listener: TcpListener,
-    query_limit: Arc<Semaphore>,
     connection_limit: Arc<Semaphore>,
+    per_ip: Arc<ConnectionTracker>,
 ) -> Result<()> {
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(value) => value,
+            Err(error) if is_transient_socket_error(&error) => {
+                debug!(%error, "transient TCP accept error");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let Ok(permit) = Arc::clone(&connection_limit).try_acquire_owned() else {
             debug!(%peer, "dropping TCP connection: limit reached");
             drop(stream);
             continue;
         };
+        let Some(per_ip_guard) = per_ip.try_acquire(peer.ip()) else {
+            debug!(%peer, "dropping TCP connection: per-client limit reached");
+            drop(stream);
+            continue;
+        };
         let control = Arc::clone(&control);
-        let query_limit = Arc::clone(&query_limit);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_tcp_stream(control, stream, peer, query_limit).await {
+            let _per_ip_guard = per_ip_guard;
+            if let Err(error) = handle_tcp_stream(control, stream, peer).await {
                 debug!(%peer, %error, "TCP connection closed with error");
             }
         });
@@ -249,7 +323,6 @@ async fn handle_tcp_stream(
     control: Arc<ServerControl>,
     mut stream: TcpStream,
     peer: SocketAddr,
-    query_limit: Arc<Semaphore>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     let idle = Duration::from_secs(control.config().server.tcp_idle_timeout_secs.max(1));
@@ -273,7 +346,8 @@ async fn handle_tcp_stream(
             Ok(Ok(_)) => {}
         }
 
-        let _permit = Arc::clone(&query_limit)
+        let _permit = control
+            .query_limit()
             .acquire_owned()
             .await
             .map_err(|_| Error::internal("query semaphore closed"))?;
@@ -326,15 +400,22 @@ pub async fn handle_packet(
         Err(error) => {
             debug!(%error, "invalid DNS request");
             tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::FormErr)
+                .with_max_payload(control.config().server.max_udp_payload)
                 .message()
         }
     };
 
-    match encode_truncated(
-        &response,
-        transport,
-        control.config().server.max_udp_payload,
-    ) {
+    // Use the payload size negotiated with this client (EDNS or 512), never
+    // more than we are willing to receive. This bounds amplification.
+    let server_max = control.config().server.max_udp_payload;
+    let negotiated = response
+        .edns
+        .as_ref()
+        .map(tdns_proto::dns::Edns::max_payload)
+        .unwrap_or(512)
+        .min(server_max);
+
+    match encode_truncated(&response, transport, negotiated) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
             error!(%error, "cannot encode DNS response");
@@ -386,16 +467,24 @@ fn axfr_transfer(
     };
 
     let mut messages = Vec::new();
-    for (index, chunk) in records.chunks(64).enumerate() {
-        let mut response = Message::response(id, OpCode::Query);
-        if index == 0 {
-            response.add_query(question.clone());
+    let mut current = Message::response(id, OpCode::Query);
+    current.add_query(question.clone());
+    current.metadata.authoritative = true;
+    for record in &records {
+        current.add_answer(record.clone());
+        let encoded = wire::encode(&current).ok()?;
+        // Keep frames well below the 64 KiB TCP length limit even for zones
+        // with very large records.
+        if encoded.len() > 60_000 && current.answers.len() > 1 {
+            current.answers.pop();
+            messages.push(wire::encode(&current).ok()?);
+            current = Message::response(id, OpCode::Query);
+            current.metadata.authoritative = true;
+            current.add_answer(record.clone());
         }
-        response.metadata.authoritative = true;
-        for record in chunk {
-            response.add_answer(record.clone());
-        }
-        messages.push(wire::encode(&response).ok()?);
+    }
+    if !current.answers.is_empty() {
+        messages.push(wire::encode(&current).ok()?);
     }
     info!(%peer, %zone, records = records.len(), "zone transfer served");
     Some(messages)

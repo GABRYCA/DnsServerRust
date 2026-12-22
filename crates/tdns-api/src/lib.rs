@@ -14,6 +14,7 @@
 mod admin;
 mod doh;
 mod error;
+mod listener;
 mod public;
 mod request;
 mod status;
@@ -27,9 +28,11 @@ use axum::{
     extract::DefaultBodyLimit,
     middleware,
     routing::{get, post},
+    serve::ListenerExt,
 };
 use tdns_core::control::ServerControl;
 use tokio::sync::Semaphore;
+use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
 use tower_http::trace::TraceLayer;
 
 pub use error::ApiError;
@@ -118,6 +121,7 @@ pub fn router(state: ApiState) -> Router {
         .fallback(not_found)
         .layer(middleware::from_fn(request::security_headers))
         .layer(TraceLayer::new_for_http())
+        .layer(ServiceBuilder::new().layer(ConcurrencyLimitLayer::new(1024)))
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT))
         .with_state(state)
 }
@@ -133,6 +137,7 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let state = ApiState::new(control);
     let shutdown = state.control().shutdown().clone();
+    let listener = listener::LimitedListener::new(listener).tap_io(|_| {});
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),

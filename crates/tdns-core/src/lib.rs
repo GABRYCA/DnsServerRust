@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod recursor;
 pub mod server;
 pub mod stats;
+pub mod util;
 pub mod zone;
 
 pub use error::{Error, Result};

@@ -121,6 +121,11 @@ impl Config {
                 "server.tcp_max_connections must be greater than zero".into(),
             ));
         }
+        if self.server.tcp_max_connections_per_ip == 0 {
+            return Err(Error::Config(
+                "server.tcp_max_connections_per_ip must be greater than zero".into(),
+            ));
+        }
         if self.server.query_timeout_ms == 0 {
             return Err(Error::Config(
                 "server.query_timeout_ms must be greater than zero".into(),
@@ -132,6 +137,11 @@ impl Config {
         if self.cache.enabled && self.cache.max_entries == 0 {
             return Err(Error::Config(
                 "cache.max_entries must be greater than zero when caching is enabled".into(),
+            ));
+        }
+        if self.cache.enabled && self.cache.max_bytes == 0 {
+            return Err(Error::Config(
+                "cache.max_bytes must be greater than zero when caching is enabled".into(),
             ));
         }
         if self.cache.min_ttl > self.cache.max_ttl {
@@ -167,6 +177,8 @@ pub struct ServerConfig {
     pub udp_workers: usize,
     /// Maximum simultaneous TCP connections.
     pub tcp_max_connections: usize,
+    /// Maximum simultaneous TCP connections from one client address.
+    pub tcp_max_connections_per_ip: usize,
     /// Idle timeout for TCP connections.
     pub tcp_idle_timeout_secs: u64,
     /// Advertised EDNS UDP payload size (RFC 9715 recommends 1232).
@@ -187,6 +199,7 @@ impl Default for ServerConfig {
             ],
             udp_workers: 0,
             tcp_max_connections: 1024,
+            tcp_max_connections_per_ip: 32,
             tcp_idle_timeout_secs: 30,
             max_udp_payload: 1232,
             max_concurrent_queries: 4096,
@@ -281,6 +294,8 @@ impl Default for RecursionConfig {
 pub struct CacheConfig {
     pub enabled: bool,
     pub max_entries: u64,
+    /// Approximate memory budget for cached responses.
+    pub max_bytes: u64,
     /// Lower bound applied to cached TTLs.
     pub min_ttl: u32,
     /// Upper bound applied to cached TTLs.
@@ -294,6 +309,7 @@ impl Default for CacheConfig {
         Self {
             enabled: true,
             max_entries: 100_000,
+            max_bytes: 256 * 1024 * 1024,
             min_ttl: 0,
             max_ttl: 86_400,
             negative_ttl: 300,

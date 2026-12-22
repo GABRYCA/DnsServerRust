@@ -8,6 +8,7 @@ use std::{
 
 use hickory_proto::rr::Name;
 use tdns_proto::{dns::Message, message::RequestView};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -37,6 +38,7 @@ pub struct ServerControl {
     auth: Arc<AuthService>,
     recursion_acl: Option<NetworkAcl>,
     axfr_acl: NetworkAcl,
+    query_limit: Arc<Semaphore>,
     started_at: SystemTime,
     shutdown: CancellationToken,
 }
@@ -77,6 +79,7 @@ impl ServerControl {
         let blocklist = BlockList::new(config.blocklist.clone())?;
         let cache = DnsCache::new(config.cache.clone());
 
+        let query_limit = Arc::new(Semaphore::new(config.server.max_concurrent_queries.max(1)));
         Ok(Arc::new(Self {
             config: Arc::new(config),
             zones: Arc::new(zones),
@@ -88,6 +91,7 @@ impl ServerControl {
             auth,
             recursion_acl,
             axfr_acl,
+            query_limit,
             started_at: SystemTime::now(),
             shutdown: CancellationToken::new(),
         }))
@@ -119,6 +123,11 @@ impl ServerControl {
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// Global bound on in-flight queries, shared by UDP, TCP and DoH.
+    pub fn query_limit(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.query_limit)
     }
 
     pub fn auth(&self) -> &AuthService {

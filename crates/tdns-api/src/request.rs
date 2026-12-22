@@ -70,15 +70,28 @@ fn client_ip(parts: &Parts, config: &Config) -> IpAddr {
         .map(|info| info.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
-    if config.api.trusted_proxies.contains(&peer)
-        && let Some(forwarded) = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .and_then(|value| value.trim().parse::<IpAddr>().ok())
-    {
-        return forwarded;
+    if !config.api.trusted_proxies.contains(&peer) {
+        return peer;
+    }
+    let Some(forwarded) = parts
+        .headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return peer;
+    };
+
+    // Walk from the right: entries appended by trusted proxies are skipped,
+    // the first untrusted address is the client. Anything to its left was
+    // supplied by the client and must never be trusted.
+    for element in forwarded.split(',').rev() {
+        let Ok(address) = element.trim().parse::<IpAddr>() else {
+            return peer;
+        };
+        if config.api.trusted_proxies.contains(&address) {
+            continue;
+        }
+        return address;
     }
     peer
 }
@@ -196,5 +209,13 @@ mod tests {
         config.api.trusted_proxies = vec![ip("127.0.0.1")];
         let parts = parts("127.0.0.1:1234", Some("not-an-ip"));
         assert_eq!(client_ip(&parts, &config), ip("127.0.0.1"));
+    }
+
+    #[test]
+    fn spoofed_leftmost_forwarded_entry_is_ignored() {
+        let mut config = Config::default();
+        config.api.trusted_proxies = vec![ip("127.0.0.1")];
+        let parts = parts("127.0.0.1:1234", Some("1.2.3.4, 203.0.113.9"));
+        assert_eq!(client_ip(&parts, &config), ip("203.0.113.9"));
     }
 }

@@ -183,21 +183,22 @@ impl AuthService {
             {
                 sessions.remove(&oldest);
             }
-            sessions.insert(token.clone(), session);
+            sessions.insert(hash_token(&token), session);
         }
         Ok(token)
     }
 
     pub fn validate_session(&self, token: &str) -> Option<Session> {
         let now = Instant::now();
+        let key = hash_token(token);
         let mut sessions = self.sessions.write().ok()?;
         sessions.retain(|_, session| session.expires > now);
-        sessions.get(token).cloned()
+        sessions.get(&key).cloned()
     }
 
     pub fn logout(&self, token: &str) {
         if let Ok(mut sessions) = self.sessions.write() {
-            sessions.remove(token);
+            sessions.remove(&hash_token(token));
         }
     }
 
@@ -367,10 +368,6 @@ fn persist(path: &Path, file: &AuthFile) -> Result<()> {
     handle.sync_all()?;
     drop(handle);
 
-    #[cfg(windows)]
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
     std::fs::rename(&temp, path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         Error::Auth(format!(

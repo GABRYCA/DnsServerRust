@@ -125,7 +125,6 @@ async fn resolve_after_builtin(
             request,
             builder,
             cached.metadata.response_code,
-            cached.metadata.authentic_data,
             cached.answers,
             cached.authorities,
             cached.additionals,
@@ -135,13 +134,13 @@ async fn resolve_after_builtin(
 
     if control.forwarder().is_configured() {
         match control.forwarder().resolve(request.message()).await {
-            Ok(upstream) => {
+            Ok(mut upstream) => {
+                crate::util::sanitize_forwarded_response(&qname, &mut upstream);
                 control.cache().insert(key, &upstream).await;
                 let message = from_records(
                     request,
                     builder,
                     upstream.metadata.response_code,
-                    upstream.metadata.authentic_data,
                     upstream.answers,
                     upstream.authorities,
                     upstream.additionals,
@@ -169,7 +168,6 @@ async fn resolve_after_builtin(
                     request,
                     builder,
                     upstream.metadata.response_code,
-                    upstream.metadata.authentic_data,
                     upstream.answers,
                     upstream.authorities,
                     upstream.additionals,
@@ -204,13 +202,12 @@ fn from_records(
     request: &RequestView<'_>,
     builder: ResponseBuilder,
     rcode: ResponseCode,
-    authentic_data: bool,
     answers: Vec<Record>,
     authorities: Vec<Record>,
     additionals: Vec<Record>,
 ) -> Message {
-    let ad = authentic_data && (request.dnssec_ok() || request.checking_disabled());
-    let mut builder = builder.rcode(rcode).authentic_data(ad);
+    // No DNSSEC validation is performed, so the AD bit is never set.
+    let mut builder = builder.rcode(rcode);
     for record in answers.into_iter().filter(|record| keep(record, request)) {
         builder.add_answer(record);
     }

@@ -51,6 +51,13 @@ pub async fn query_post(
 }
 
 async fn answer(state: &ApiState, packet: &[u8], ip: IpAddr) -> Result<Response, ApiError> {
+    // DoH is unauthenticated; share the same global query bound as UDP/TCP.
+    let _permit = state
+        .control()
+        .query_limit()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query limiter closed"))?;
     let response = handle_packet(state.control(), packet, ip, Transport::Doh)
         .await
         .ok_or_else(|| ApiError::bad_request("invalid DNS query"))?;

@@ -74,7 +74,7 @@ fn query(qname: &str, qtype: RecordType) -> Message {
     message
 }
 
-async fn udp_query(address: SocketAddr, message: &Message) -> Message {
+async fn udp_query_raw(address: SocketAddr, message: &Message) -> Vec<u8> {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket
         .send_to(&wire::encode(message).unwrap(), address)
@@ -85,7 +85,11 @@ async fn udp_query(address: SocketAddr, message: &Message) -> Message {
         .await
         .expect("response timeout")
         .unwrap();
-    wire::decode(&buffer[..received]).unwrap()
+    buffer[..received].to_vec()
+}
+
+async fn udp_query(address: SocketAddr, message: &Message) -> Message {
+    wire::decode(&udp_query_raw(address, message).await).unwrap()
 }
 
 async fn tcp_query(address: SocketAddr, message: &Message) -> Vec<Message> {
@@ -126,6 +130,41 @@ async fn tcp_query(address: SocketAddr, message: &Message) -> Vec<Message> {
         }
     }
     responses
+}
+
+#[tokio::test]
+async fn truncates_to_the_client_payload_size() {
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    for index in 0..8 {
+        running
+            .control
+            .zones()
+            .add_record(
+                &origin,
+                rr::txt(
+                    name("big.example.com."),
+                    60,
+                    format!("record-{index}-{}", "x".repeat(120)),
+                ),
+            )
+            .unwrap();
+    }
+
+    // A classic 512-byte client must never receive more than 512 bytes.
+    let raw = udp_query_raw(running.udp, &query("big.example.com.", RecordType::TXT)).await;
+    assert!(raw.len() <= 512, "got {} bytes", raw.len());
+    assert!(wire::decode(&raw).unwrap().metadata.truncation);
+
+    // An EDNS client advertising 600 bytes gets at most 600.
+    let mut message = query("big.example.com.", RecordType::TXT);
+    let mut edns = tdns_proto::dns::Edns::new();
+    edns.set_max_payload(600);
+    message.set_edns(edns);
+    let raw = udp_query_raw(running.udp, &message).await;
+    assert!(raw.len() <= 600, "got {} bytes", raw.len());
+    running.stop().await;
 }
 
 #[tokio::test]

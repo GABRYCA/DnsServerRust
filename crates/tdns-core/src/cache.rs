@@ -59,7 +59,8 @@ pub struct DnsCache {
 impl DnsCache {
     pub fn new(config: CacheConfig) -> Self {
         let inner = Cache::builder()
-            .max_capacity(config.max_entries.max(1))
+            .max_capacity(config.max_bytes.max(1))
+            .weigher(weigh)
             .build();
         Self {
             inner,
@@ -165,6 +166,9 @@ impl DnsCache {
             inserted: now,
             expires: now + Duration::from_secs(u64::from(ttl)),
         };
+        if self.inner.entry_count() >= self.config.max_entries {
+            return;
+        }
         self.inner.insert(key, Arc::new(entry)).await;
         self.inserts.fetch_add(1, Ordering::Relaxed);
     }
@@ -184,7 +188,8 @@ impl DnsCache {
     }
 
     fn effective_ttl(&self, message: &Message) -> Option<u32> {
-        let positive = !message.answers.is_empty();
+        let positive =
+            message.metadata.response_code == ResponseCode::NoError && !message.answers.is_empty();
         let raw = if positive {
             message
                 .answers
@@ -207,6 +212,23 @@ impl DnsCache {
     }
 }
 
+fn weigh(key: &CacheKey, entry: &Arc<CacheEntry>) -> u32 {
+    let message = &entry.message;
+    let mut size = 128usize + key.name.len();
+    for question in &message.queries {
+        size += 16 + question.name().len();
+    }
+    for record in message
+        .answers
+        .iter()
+        .chain(message.authorities.iter())
+        .chain(message.additionals.iter())
+    {
+        size += 48 + record.name.len();
+    }
+    u32::try_from(size).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use hickory_proto::op::Query;
@@ -225,6 +247,7 @@ mod tests {
         CacheConfig {
             enabled: true,
             max_entries: 100,
+            max_bytes: 1024 * 1024,
             min_ttl: 0,
             max_ttl: 3600,
             negative_ttl: 300,
@@ -370,6 +393,54 @@ mod tests {
         assert!(cache.get(&key).await.is_some());
         cache.flush().await;
         assert!(cache.get(&key).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nxdomain_with_cname_uses_negative_ttl() {
+        let cache = DnsCache::new(config());
+        let request = request("alias.example.com.", RecordType::A, false);
+        let key = DnsCache::key_for(&request);
+        let mut message = negative("alias.example.com.", 300, 30);
+        message.add_answer(record::cname(
+            name("alias.example.com."),
+            600,
+            name("www.example.com."),
+        ));
+        cache.insert(key.clone(), &message).await;
+        assert!(cache.get(&key).await.is_some());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(cache.get(&key).await.is_none());
+    }
+
+    #[test]
+    fn weigher_grows_with_message_size() {
+        let small_key = CacheKey {
+            name: name("example.com."),
+            qtype: RecordType::A,
+            qclass: DNSClass::IN,
+            dnssec_ok: false,
+            checking_disabled: false,
+        };
+        let now = Instant::now();
+        let small = Arc::new(CacheEntry {
+            message: positive("example.com.", 60),
+            inserted: now,
+            expires: now + Duration::from_secs(60),
+        });
+        let mut large_message = positive("example.com.", 60);
+        for index in 0..20 {
+            large_message.add_answer(record::a(
+                name(&format!("host{index}.example.com.")),
+                60,
+                "192.0.2.1".parse().unwrap(),
+            ));
+        }
+        let large = Arc::new(CacheEntry {
+            message: large_message,
+            inserted: now,
+            expires: now + Duration::from_secs(60),
+        });
+        assert!(weigh(&small_key, &large) > weigh(&small_key, &small));
     }
 
     #[test]

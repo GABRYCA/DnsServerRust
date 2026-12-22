@@ -132,7 +132,12 @@ impl Recursor {
             {
                 break;
             }
-            match response.answers.iter().find_map(cname_target) {
+            match response
+                .answers
+                .iter()
+                .find(|record| record.name.canonical() == current)
+                .and_then(crate::util::cname_target)
+            {
                 Some(target) => current = target.canonical(),
                 None => break,
             }
@@ -174,7 +179,7 @@ impl Recursor {
             );
 
             match response.metadata.response_code {
-                ResponseCode::NXDomain => return Ok(self.sanitize(response, &zone)),
+                ResponseCode::NXDomain => return Ok(self.sanitize(response, &zone, qname)),
                 ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::NotImp => {
                     return Err(Error::Upstream(format!(
                         "authoritative server returned {:?}",
@@ -189,16 +194,16 @@ impl Recursor {
                     record.record_type() == qtype || record.record_type() == RecordType::CNAME
                 })
             {
-                return Ok(self.sanitize(response, &zone));
+                return Ok(self.sanitize(response, &zone, qname));
             }
 
             let Some((child, ns_records)) = find_delegation(&response, &zone, qname) else {
                 // NODATA or a lame response: return it sanitized.
-                return Ok(self.sanitize(response, &zone));
+                return Ok(self.sanitize(response, &zone, qname));
             };
 
             if qtype == RecordType::DS && child == *qname {
-                let mut response = self.sanitize(response, &zone);
+                let mut response = self.sanitize(response, &zone, qname);
                 let ds: Vec<Record> = response
                     .authorities
                     .iter()
@@ -221,7 +226,7 @@ impl Recursor {
                 return Err(Error::Upstream(format!("delegation loop at {child}")));
             }
 
-            let mut addresses = glue_addresses(&response, &ns_records, self.default_port);
+            let mut addresses = glue_addresses(&response, &ns_records, self.default_port, &child);
             if addresses.is_empty() && depth < MAX_NS_RESOLUTION_DEPTH {
                 for target in ns_records.iter().filter_map(ns_target).take(2) {
                     debug!(%target, "resolving nameserver address");
@@ -286,13 +291,15 @@ impl Recursor {
     }
 
     /// Remove records outside the bailiwick of the final authoritative zone.
-    fn sanitize(&self, mut response: Message, zone: &Name) -> Message {
+    fn sanitize(&self, mut response: Message, zone: &Name, qname: &Name) -> Message {
         let zone = zone.canonical();
+        response.answers =
+            crate::util::filter_answer_chain(qname, std::mem::take(&mut response.answers));
         let referenced: HashSet<Name> = response
             .answers
             .iter()
             .chain(response.authorities.iter())
-            .flat_map(referenced_names)
+            .flat_map(crate::util::referenced_names)
             .map(|name| name.canonical())
             .collect();
 
@@ -376,10 +383,17 @@ fn find_delegation(response: &Message, zone: &Name, qname: &Name) -> Option<(Nam
         .max_by_key(|(owner, _)| owner.num_labels())
 }
 
-fn glue_addresses(response: &Message, ns_records: &[Record], port: u16) -> Vec<SocketAddr> {
+fn glue_addresses(
+    response: &Message,
+    ns_records: &[Record],
+    port: u16,
+    child: &Name,
+) -> Vec<SocketAddr> {
+    let child = child.canonical();
     let targets: HashSet<Name> = ns_records
         .iter()
         .filter_map(ns_target)
+        .filter(|target| target.is_subdomain_of(&child))
         .map(|name| name.canonical())
         .collect();
     response
@@ -402,24 +416,6 @@ fn ns_target(record: &Record) -> Option<Name> {
     match &record.data {
         RData::NS(ns) => Some(ns.0.clone()),
         _ => None,
-    }
-}
-
-fn cname_target(record: &Record) -> Option<Name> {
-    match &record.data {
-        RData::CNAME(cname) => Some(cname.0.clone()),
-        _ => None,
-    }
-}
-
-fn referenced_names(record: &Record) -> Vec<Name> {
-    match &record.data {
-        RData::NS(ns) => vec![ns.0.clone()],
-        RData::CNAME(cname) => vec![cname.0.clone()],
-        RData::MX(mx) => vec![mx.exchange.clone()],
-        RData::SRV(srv) => vec![srv.target.clone()],
-        RData::SOA(soa) => vec![soa.mname.clone()],
-        _ => Vec::new(),
     }
 }
 

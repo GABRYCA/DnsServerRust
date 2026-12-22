@@ -193,6 +193,26 @@ impl ZoneData {
                     }
                 }
             }
+            if let Some(cnames) = types.get(&RecordType::CNAME) {
+                if cnames.len() > 1 && cnames.iter().skip(1).any(|r| r.data != cnames[0].data) {
+                    return Err(Error::zone(format!(
+                        "owner {owner} has multiple CNAME targets"
+                    )));
+                }
+                for record_type in types.keys() {
+                    if !matches!(
+                        record_type,
+                        RecordType::CNAME
+                            | RecordType::RRSIG
+                            | RecordType::NSEC
+                            | RecordType::NSEC3
+                    ) {
+                        return Err(Error::zone(format!(
+                            "owner {owner} has a CNAME and a {record_type} record"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -331,9 +351,13 @@ impl Zone {
         }
         if let Ok(wildcard) = Name::from_ascii(format!("*.{}", encloser.to_ascii()))
             && data.existing.contains(&wildcard.canonical())
-            && let Some(answer) = self.answer_at(&data, &wildcard, &qname, qtype, dnssec_ok, true)
         {
-            return answer;
+            if let Some(answer) = self.answer_at(&data, &wildcard, &qname, qtype, dnssec_ok, true) {
+                return answer;
+            }
+            // The wildcard node exists but has no record of this type: this is
+            // NODATA, not NXDOMAIN (RFC 4592).
+            return self.negative(&data, ResponseCode::NoError, dnssec_ok);
         }
 
         self.negative(&data, ResponseCode::NXDomain, dnssec_ok)
@@ -639,10 +663,6 @@ impl Zone {
             handle.write_all(text.as_bytes())?;
             handle.sync_all()?;
         }
-        #[cfg(windows)]
-        if self.file.exists() {
-            fs::remove_file(&self.file)?;
-        }
         fs::rename(&temp, &self.file).map_err(|error| {
             let _ = fs::remove_file(&temp);
             Error::zone(format!(
@@ -660,6 +680,8 @@ pub struct ZoneStore {
     default_ttl: u32,
     default_ns: Name,
     zones: RwLock<HashMap<Name, Arc<Zone>>>,
+    /// Serializes administrative mutations with directory reloads.
+    admin_lock: Mutex<()>,
 }
 
 impl ZoneStore {
@@ -669,6 +691,7 @@ impl ZoneStore {
             default_ttl,
             default_ns: default_ns.canonical(),
             zones: RwLock::new(HashMap::new()),
+            admin_lock: Mutex::new(()),
         }
     }
 
@@ -685,6 +708,10 @@ impl ZoneStore {
     /// Re-read the zone directory and atomically replace the in-memory zones.
     /// Used for `zones.auto_reload`; deleted files remove their zones.
     pub fn reload_dir(&self) -> Result<ZoneLoadReport> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         fs::create_dir_all(&self.dir)?;
         let mut report = ZoneLoadReport::default();
         let mut parsed: HashMap<Name, Arc<Zone>> = HashMap::new();
@@ -763,6 +790,10 @@ impl ZoneStore {
 
     pub fn create(&self, name: &Name) -> Result<ZoneInfo> {
         let name = name.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         if self.find_zone(&name).is_some() {
             return Err(Error::zone(format!("zone {name} already exists")));
         }
@@ -796,6 +827,10 @@ impl ZoneStore {
 
     pub fn delete(&self, name: &Name) -> Result<bool> {
         let name = name.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         let removed = self
             .zones
             .write()
@@ -825,6 +860,10 @@ impl ZoneStore {
 
     /// Add several records in one atomic zone mutation.
     pub fn add_records(&self, zone: &Name, records: &[Record]) -> Result<usize> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         let zone = self
             .find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?;
@@ -855,6 +894,10 @@ impl ZoneStore {
 
     /// Remove several records in one atomic zone mutation.
     pub fn remove_records(&self, zone: &Name, records: &[Record]) -> Result<usize> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         let zone = self
             .find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?;
@@ -865,7 +908,9 @@ impl ZoneStore {
         zone.mutate(|data| {
             removed = 0;
             for record in records {
-                if let Some(types) = data.records.get_mut(&record.name.canonical())
+                let owner = record.name.canonical();
+                let mut owner_is_empty = false;
+                if let Some(types) = data.records.get_mut(&owner)
                     && let Some(records) = types.get_mut(&record.record_type())
                 {
                     let before = records.len();
@@ -874,6 +919,10 @@ impl ZoneStore {
                     if records.is_empty() {
                         types.remove(&record.record_type());
                     }
+                    owner_is_empty = types.is_empty();
+                }
+                if owner_is_empty {
+                    data.records.remove(&owner);
                 }
             }
             Ok(removed > 0)
@@ -883,6 +932,10 @@ impl ZoneStore {
 
     pub fn import(&self, origin: &Name, text: &str) -> Result<ZoneInfo> {
         let origin = origin.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         if self.find_zone(&origin).is_some() {
             return Err(Error::zone(format!("zone {origin} already exists")));
         }
@@ -922,6 +975,10 @@ impl ZoneStore {
     }
 
     pub fn set_serial(&self, zone: &Name, serial: u32) -> Result<()> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
         let zone = self
             .find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?;
@@ -1151,6 +1208,20 @@ ns1.sub IN A 192.0.2.40
         let answer = zone.query(&qname, RecordType::A, false);
         assert_eq!(answer.answers.len(), 1);
         assert_eq!(answer.answers[0].name, qname);
+    }
+
+    #[test]
+    fn wildcard_nodata_is_not_nxdomain() {
+        let zone = sample_zone();
+        let answer = lookup(&zone, "foo.wild.example.com.", RecordType::AAAA);
+        assert_eq!(answer.rcode, ResponseCode::NoError);
+        assert!(answer.answers.is_empty());
+        assert!(
+            answer
+                .authorities
+                .iter()
+                .any(|record| record.record_type() == RecordType::SOA)
+        );
     }
 
     #[test]

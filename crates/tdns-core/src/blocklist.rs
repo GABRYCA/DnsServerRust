@@ -126,11 +126,23 @@ impl BlockList {
         }
 
         for path in &self.config.files {
+            let metadata = match tokio::fs::metadata(path).await {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if metadata.len() > MAX_SOURCE_BYTES as u64 {
+                errors.push(format!("{}: file is too large", path.display()));
+                continue;
+            }
             match tokio::fs::read_to_string(path).await {
-                Ok(text) => {
+                Ok(text) if text.len() <= MAX_SOURCE_BYTES => {
                     sources += 1;
                     parse_text(&text, &path.display().to_string(), &mut data);
                 }
+                Ok(_) => errors.push(format!("{}: file is too large", path.display())),
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
             }
         }
@@ -195,14 +207,19 @@ impl BlockList {
                 "block list is too large ({length} bytes)"
             )));
         }
-        let bytes = response
-            .bytes()
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| Error::Config(format!("cannot read response: {error}")))?;
-        if bytes.len() > MAX_SOURCE_BYTES {
-            return Err(Error::Config("block list is too large".into()));
+            .map_err(|error| Error::Config(format!("cannot read response: {error}")))?
+        {
+            if body.len() + chunk.len() > MAX_SOURCE_BYTES {
+                return Err(Error::Config("block list is too large".into()));
+            }
+            body.extend_from_slice(&chunk);
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
     fn store_stats(&self, stats: BlocklistStats) {

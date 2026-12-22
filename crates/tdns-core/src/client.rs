@@ -41,6 +41,11 @@ pub async fn exchange_udp(
         let received = timeout(remaining, socket.recv(&mut buffer))
             .await
             .map_err(|_| Error::Upstream(format!("timed out waiting for {upstream}")))??;
+        if received == buffer.len() {
+            // The datagram filled the buffer and may have been truncated by
+            // the kernel; retry over TCP rather than silently dropping it.
+            return exchange_tcp(query, upstream, budget).await;
+        }
         if let Ok(response) = wire::decode(&buffer[..received])
             && validate_response(query, &response)
         {
