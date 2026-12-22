@@ -1,0 +1,30 @@
+# Version control, CI and the read-only C# reference checkout
+.git
+.github
+.upstream
+
+# Local build output
+target
+**/target
+
+# Runtime state, generated configuration and secrets (never bake these in)
+data
+tdns.toml
+auth.json
+admin.json
+*.key
+*.pem
+*.pfx
+*.log
+
+# Editor and OS noise
+.idea
+.vs
+.vscode
+.DS_Store
+Thumbs.db
+
+# Not needed by the image build
+docs
+packaging
+docker-compose.yml

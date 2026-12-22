@@ -1,0 +1,50 @@
+name: Upstream sync
+
+on:
+  schedule:
+    # Weekly, Monday 03:00 UTC.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run upstream sync
+        # Equivalent to `cargo xtask upstream-sync`; the repository has no
+        # `[alias] xtask` in .cargo/config.toml.
+        run: cargo run --package xtask -- upstream-sync
+      - name: Create or update pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: main
+          branch: chore/upstream-sync
+          delete-branch: true
+          title: "chore: sync upstream Technitium DNS Server"
+          commit-message: "chore: sync upstream reference"
+          add-paths: |
+            upstream.lock.json
+            docs/upstream-changes.md
+          body: |
+            Automated weekly sync of the read-only C# upstream reference.
+
+            - Updates `upstream.lock.json`
+            - Updates `docs/upstream-changes.md`
+
+            Review the diff before merging.

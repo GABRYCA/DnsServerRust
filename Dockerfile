@@ -1,48 +1,126 @@
-# syntax=docker.io/docker/dockerfile:1
+# syntax=docker/dockerfile:1
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0
+# TechnitiumDNSRust (tdns) container image.
+#
+# Multi-arch: linux/amd64 and linux/arm64. Buildx builds each platform on that
+# platform (QEMU emulation when the host differs), so no cross toolchain is
+# required:
+#
+#   docker buildx build --platform linux/amd64,linux/arm64 -t tdns .
+#
+# The server runs as uid/gid 10001. Binding UDP/TCP port 53 as a non-root user
+# requires the NET_BIND_SERVICE capability:
+#
+#   docker run --cap-add=NET_BIND_SERVICE ...
+#
+# or publish an unprivileged container port instead (e.g. -p 5353:53/udp).
 
-# Add the MS repo to install `libmsquic` to support DNS-over-QUIC:
-ADD --link https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb /
-RUN <<HEREDOC
-  dpkg -i packages-microsoft-prod.deb && rm packages-microsoft-prod.deb
-  # `dnsutils` added to include the `dig` command for troubleshooting:
-  apt-get update && apt-get install -y libmsquic dnsutils iputils-ping curl
-  apt-get clean -y && rm -rf /var/lib/apt/lists/*
+FROM rust:1.100-bookworm AS builder
 
-  # `/etc/dns` is expected to exist the default directory for persisting state:
-  # (Users should volume mount to this location or modify the `CMD` of their container)
-  mkdir /etc/dns
-HEREDOC
+WORKDIR /src
 
-# Project is built outside of Docker, copy over the build directory:
-WORKDIR /opt/technitium/dns
-COPY --link ./DnsServerApp/bin/Release/publish /opt/technitium/dns
+# aws-lc-rs (rustls' default crypto provider) builds AWS-LC with CMake.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends cmake; \
+    rm -rf /var/lib/apt/lists/*
 
-ENTRYPOINT ["/usr/bin/dotnet", "/opt/technitium/dns/DnsServerApp.dll"]
-CMD ["/etc/dns"]
+# 1) Manifests and lockfile first: this layer stays cached until a Cargo.toml
+#    or Cargo.lock changes. rust-toolchain.toml is deliberately not copied;
+#    the builder image pins the toolchain.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/tdns/Cargo.toml crates/tdns/
+COPY crates/tdns-api/Cargo.toml crates/tdns-api/
+COPY crates/tdns-core/Cargo.toml crates/tdns-core/
+COPY crates/tdns-proto/Cargo.toml crates/tdns-proto/
+COPY xtask/Cargo.toml xtask/
 
+# 2) Dummy sources so the workspace resolves and the whole dependency graph
+#    compiles before the real code is copied in.
+RUN set -eux; \
+    mkdir -p crates/tdns/src crates/tdns-api/src crates/tdns-core/src crates/tdns-proto/src xtask/src; \
+    mkdir -p crates/tdns-core/benches; \
+    echo 'fn main() {}' > crates/tdns/src/main.rs; \
+    echo 'fn main() {}' > xtask/src/main.rs; \
+    echo 'fn main() {}' > crates/tdns-core/benches/hot_paths.rs; \
+    : > crates/tdns-api/src/lib.rs; \
+    : > crates/tdns-core/src/lib.rs; \
+    : > crates/tdns-proto/src/lib.rs; \
+    cargo build --locked --release -p tdns --bin tdns
 
-## Only append image metadata below this line:
-EXPOSE \
-  # Standard DNS service
-  53/udp 53/tcp      \
-  # DNS-over-QUIC (UDP) + DNS-over-TLS (TCP)
-  853/udp 853/tcp    \
-  # DNS-over-HTTPS (UDP => HTTP/3) (TCP => HTTP/1.1 + HTTP/2)
-  443/udp 443/tcp    \
-  # DNS-over-HTTP (for when running behind a reverse-proxy that terminates TLS)
-  80/tcp 8053/tcp    \
-  # Technitium web console + API (HTTP / HTTPS)
-  5380/tcp 53443/tcp \
-  # DHCP
-  67/udp
+# 3) Real sources. Only this layer is rebuilt for normal code changes.
+#    COPY can preserve older mtimes, so touch the sources to make sure Cargo
+#    does not reuse the dummy build artifacts.
+COPY crates ./crates
 
-# https://specs.opencontainers.org/image-spec/annotations/
-# https://github.com/opencontainers/image-spec/blob/main/annotations.md
-LABEL org.opencontainers.image.title="Technitium DNS Server"
-LABEL org.opencontainers.image.version=15.6.2
-LABEL org.opencontainers.image.vendor="Technitium"
-LABEL org.opencontainers.image.source="https://github.com/TechnitiumSoftware/DnsServer"
-LABEL org.opencontainers.image.url="https://technitium.com/dns/"
-LABEL org.opencontainers.image.authors="support@technitium.com"
+RUN set -eux; \
+    find crates -name '*.rs' -exec touch {} +; \
+    cargo build --locked --release -p tdns --bin tdns; \
+    mkdir -p /out; \
+    cp target/release/tdns /out/tdns
+
+FROM debian:bookworm-slim AS runtime
+
+ARG VERSION=dev
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="tdns" \
+      org.opencontainers.image.description="TechnitiumDNSRust DNS server" \
+      org.opencontainers.image.source="https://github.com/GABRYCA/DnsServerRust" \
+      org.opencontainers.image.url="https://github.com/GABRYCA/DnsServerRust" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.vendor="TechnitiumDNSRust contributors" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
+# ca-certificates is needed for HTTPS block lists and DNS-over-TLS/HTTPS
+# upstreams.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    groupadd --system --gid 10001 tdns; \
+    useradd --system --uid 10001 --gid tdns --home-dir /etc/tdns --shell /usr/sbin/nologin tdns
+
+# Seed configuration. A named volume mounted at /etc/tdns is initialised with
+# this file on first use; every TDNS_* environment variable overrides it.
+RUN set -eux; \
+    mkdir -p /etc/tdns/zones; \
+    printf '%s\n' \
+      '# tdns configuration. See docs/OPERATIONS.md; TDNS_* env vars override this file.' \
+      '[server]' \
+      'domain = "dns-server"' \
+      'listen = ["0.0.0.0:53", "[::]:53"]' \
+      '' \
+      '[api]' \
+      'enabled = true' \
+      'listen = "0.0.0.0:5380"' \
+      'auth_file = "/etc/tdns/auth.json"' \
+      '' \
+      '[zones]' \
+      'dir = "/etc/tdns/zones"' \
+      '' \
+      '[logging]' \
+      'level = "info"' \
+      'console = true' \
+      > /etc/tdns/tdns.toml; \
+    chown -R tdns:tdns /etc/tdns
+
+COPY --from=builder /out/tdns /usr/local/bin/tdns
+
+USER tdns
+WORKDIR /etc/tdns
+
+# 53/udp + 53/tcp: DNS. 5380/tcp: HTTP API and web console.
+EXPOSE 53/udp
+EXPOSE 53/tcp
+EXPOSE 5380/tcp
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["tdns", "healthcheck", "--url", "http://127.0.0.1:5380/health"]
+
+ENTRYPOINT ["/usr/local/bin/tdns", "serve", "--config", "/etc/tdns/tdns.toml"]
