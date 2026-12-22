@@ -29,6 +29,7 @@ const UPSTREAM_URL: &str = "https://github.com/TechnitiumSoftware/DnsServer";
 const UPSTREAM_DIR: &str = ".upstream/DnsServer";
 /// Lock file, relative to the workspace root.
 const LOCK_FILE: &str = "upstream.lock.json";
+const ROOT_HINTS_FILE: &str = "crates/tdns-core/assets/root.hints";
 /// Generated report, relative to the workspace root.
 const REPORT_FILE: &str = "docs/upstream-changes.md";
 /// Parity matrix referenced by the generated report.
@@ -92,7 +93,8 @@ fn usage() -> String {
         "Usage: cargo xtask <command>
 
 Commands:
-  upstream-sync [--check]  Update {UPSTREAM_DIR} and sync {LOCK_FILE} + {REPORT_FILE}.
+  upstream-sync [--check]  Update {UPSTREAM_DIR} and sync {LOCK_FILE} + {REPORT_FILE}
+                           + the embedded root hints.
                            With --check, only report whether an update is available.
   upstream-status          Compare the locked upstream revision with the local checkout.
   --help, -h, help          Print this message.
@@ -171,7 +173,7 @@ fn upstream_sync(root: &Path, check: bool) -> Result<i32> {
 
     let new_lock = UpstreamLock {
         repository: UPSTREAM_URL.to_string(),
-        commit: latest,
+        commit: latest.clone(),
         version,
         synced_at: utc_now_rfc3339(),
     };
@@ -190,6 +192,23 @@ fn upstream_sync(root: &Path, check: bool) -> Result<i32> {
         &lock_path,
         &format!("{}\n", serde_json::to_string_pretty(&new_lock)?),
     )?;
+
+    // Keep the embedded root hints in step with upstream. Read from the commit
+    // (not the working tree, which stays on the old revision after fetch).
+    match git_stdout(
+        &dir,
+        ["show", &format!("{latest}:DnsServerCore/named.root")],
+    ) {
+        Ok(hints) => {
+            let hints_path = root.join(ROOT_HINTS_FILE);
+            let current = fs::read_to_string(&hints_path).unwrap_or_default();
+            if current != hints {
+                write_text(&hints_path, &hints)?;
+                println!("Wrote `{}`", hints_path.display());
+            }
+        }
+        Err(error) => eprintln!("warning: could not refresh root hints: {error}"),
+    }
 
     println!("Wrote `{}`", lock_path.display());
     println!("Wrote `{}`", report_path.display());

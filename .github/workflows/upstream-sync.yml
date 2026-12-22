@@ -26,9 +26,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run upstream sync
-        # Equivalent to `cargo xtask upstream-sync`; the repository has no
-        # `[alias] xtask` in .cargo/config.toml.
-        run: cargo run --package xtask -- upstream-sync
+        run: cargo xtask upstream-sync
       - name: Create or update pull request
         uses: peter-evans/create-pull-request@v7
         with:
@@ -41,6 +39,7 @@ jobs:
           add-paths: |
             upstream.lock.json
             docs/upstream-changes.md
+            crates/tdns-core/assets/root.hints
           body: |
             Automated weekly sync of the read-only C# upstream reference.
 

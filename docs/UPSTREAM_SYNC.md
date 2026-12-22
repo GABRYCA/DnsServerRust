@@ -27,6 +27,10 @@ first sync performs a partial clone (`--filter=blob:none`) so later fetches are
 cheap. The reference checkout is only used for reading C# source, zone files,
 root hints and documentation while porting behaviour.
 
+`upstream-sync` also refreshes the embedded root hints
+(`crates/tdns-core/assets/root.hints`) from the upstream `named.root`, so root
+server address changes arrive with the same automated PR.
+
 ## Automated PRs
 
 `.github/workflows/upstream-sync.yml` runs weekly (and on demand). When
