@@ -165,11 +165,15 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
     if control.config().zones.auto_reload {
         let control = Arc::clone(&control);
         tasks.spawn(async move {
+            let shutdown = control.shutdown().clone();
             let mut last = zone_dir_snapshot(control.zones().dir());
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 let current = zone_dir_snapshot(control.zones().dir());
                 if current == last {
                     continue;
@@ -184,6 +188,7 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
                     Err(error) => error!(%error, "zone auto-reload failed"),
                 }
             }
+            Ok(())
         });
     }
 
@@ -191,13 +196,17 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
     if control.blocklist().enabled() && refresh > 0 {
         let control = Arc::clone(&control);
         tasks.spawn(async move {
+            let shutdown = control.shutdown().clone();
             let mut ticker = tokio::time::interval(Duration::from_secs(refresh));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // The first tick completes immediately; the initial load already
             // happened during startup.
             ticker.tick().await;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 match control.reload_blocklist().await {
                     Ok(stats) => info!(
                         rules = stats.blocked_rules,
@@ -207,6 +216,7 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
                     Err(error) => error!(%error, "block list refresh failed"),
                 }
             }
+            Ok(())
         });
     }
 
