@@ -1,0 +1,226 @@
+# Installing tdns
+
+`tdns` is the TechnitiumDNSRust DNS server. This guide covers the supported
+installation methods:
+
+- [Ubuntu/Debian install script](#ubuntudebian-install-script)
+- [Docker](#docker)
+- [Docker Desktop on Windows](#docker-desktop-on-windows)
+- [ARM64 images with buildx](#arm64-images-with-buildx)
+- [From source](#from-source)
+
+After installing, see [OPERATIONS.md](OPERATIONS.md) for configuration,
+permissions, health checks, logs and troubleshooting.
+
+## Ubuntu/Debian install script
+
+The script targets Ubuntu and Debian (systemd). It must run as root.
+
+```sh
+# Download, inspect, then run (never pipe a remote script straight into sh)
+curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/main/scripts/install.sh
+less install.sh
+sudo sh install.sh
+```
+
+Install a specific release instead of the latest:
+
+```sh
+sudo VERSION=v0.1.0 sh install.sh
+```
+
+What it does:
+
+1. Detects `x86_64` or `aarch64` with `uname -m`.
+2. Resolves the release (latest via the GitHub API, or `VERSION`).
+3. Downloads `tdns-<version>-<target>.tar.gz` from GitHub Releases and verifies
+   its SHA-256 checksum when the release publishes one.
+4. Installs `/usr/local/bin/tdns`.
+5. Creates the `tdns` system user/group (idempotent) and the directories
+   `/etc/tdns` (with `zones/`) and `/var/log/tdns`.
+6. Writes a sample `/etc/tdns/tdns.toml` **only if it does not exist**.
+7. Installs `packaging/systemd/tdns.service` and runs `systemctl daemon-reload`.
+
+Start it and check the result:
+
+```sh
+sudo systemctl enable --now tdns
+systemctl status tdns
+journalctl -u tdns -n 50 --no-pager
+tdns healthcheck --url http://127.0.0.1:5380/health
+```
+
+The web console/API is at <http://127.0.0.1:5380> by default. If no admin
+password was configured, the generated password is printed in the startup logs.
+
+Prerequisites: `curl` or `wget`, `tar`, `sha256sum` (coreutils), `passwd`
+(`useradd`/`groupadd`) and systemd.
+
+## Docker
+
+The image is multi-arch (`linux/amd64`, `linux/arm64`), runs as uid/gid `10001`
+and needs `NET_BIND_SERVICE` to bind port 53.
+
+### Compose (recommended)
+
+```sh
+git clone https://github.com/GABRYCA/DnsServerRust.git
+cd DnsServerRust
+# Optionally set TDNS_ADMIN_PASSWORD in docker-compose.yml
+docker compose up -d --build
+docker compose logs -f tdns
+```
+
+The web console/API is on <http://127.0.0.1:5380>, DNS on port 53, and state
+lives in the `tdns-data` volume mounted at `/etc/tdns`.
+
+### docker build / docker run
+
+```sh
+docker build -t tdns .
+docker run -d --name tdns \
+  --restart unless-stopped \
+  --cap-add NET_BIND_SERVICE \
+  -p 53:53/udp -p 53:53/tcp -p 5380:5380 \
+  -v tdns-data:/etc/tdns \
+  tdns
+```
+
+Or use a published image:
+
+```sh
+docker run -d --name tdns \
+  --restart unless-stopped \
+  --cap-add NET_BIND_SERVICE \
+  -p 53:53/udp -p 53:53/tcp -p 5380:5380 \
+  -v tdns-data:/etc/tdns \
+  ghcr.io/gabryca/dnsserverrust:latest
+```
+
+Edit the configuration inside the volume by copying it out and back:
+
+```sh
+docker cp tdns:/etc/tdns/tdns.toml ./tdns.toml
+# edit ./tdns.toml
+docker cp ./tdns.toml tdns:/etc/tdns/tdns.toml
+docker restart tdns
+```
+
+## Docker Desktop on Windows
+
+1. Install Docker Desktop with the WSL2 backend and start it.
+2. Clone the repository in PowerShell or a WSL shell.
+3. From the repository directory:
+
+   ```powershell
+   docker compose up -d --build
+   docker compose logs -f tdns
+   ```
+
+4. Open <http://localhost:5380> for the web console.
+
+Notes for Windows:
+
+- Port 53 is sometimes occupied by another service or by a DNS container.
+  Check with `netstat -ano | findstr :53`; if needed change the host side of the
+  mapping (for example `"5353:53/udp"`) and query `127.0.0.1:5353`.
+- The `tdns-data` volume stores configuration and zones; it survives
+  `docker compose down` and is only removed with `docker compose down -v`.
+- To use the DNS server from Windows itself, point the adapter's DNS at
+  `127.0.0.1` (or the WSL address when the container runs there).
+- Windows Firewall may ask for permission the first time the ports are
+  published; allow private networks only.
+
+## ARM64 images with buildx
+
+The Dockerfile builds on the target platform, so an ARM64 build works with
+buildx + QEMU/binfmt. Docker Desktop already provides binfmt; on a Linux host
+install it once:
+
+```sh
+docker run --privileged --rm tonistiigi/binfmt --install arm64
+```
+
+Build a local ARM64 image:
+
+```sh
+docker buildx create --name multiarch --driver docker-container --use
+docker buildx build --platform linux/arm64 -t tdns:arm64 --load .
+```
+
+Build and push both architectures:
+
+```sh
+docker login ghcr.io
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/gabryca/dnsserverrust:dev \
+  --push .
+```
+
+Cross-platform builds are emulated and therefore much slower; prefer a native
+ARM64 host (or a native arm64 runner in CI) when possible. The release
+workflow and `scripts/install.sh` already handle ARM64 for Raspberry Pi OS
+64-bit and other aarch64 distributions.
+
+## From source
+
+Requirements:
+
+- Rust 1.88 or newer (the workspace `rust-version`); `rust-toolchain.toml`
+  selects the stable channel.
+- A C toolchain and CMake for `aws-lc-rs` (the rustls crypto provider):
+  `build-essential cmake` on Debian/Ubuntu, Visual Studio Build Tools + CMake +
+  NASM on Windows, Xcode command line tools + CMake on macOS.
+
+```sh
+git clone https://github.com/GABRYCA/DnsServerRust.git
+cd DnsServerRust
+cargo build --locked --release -p tdns --bin tdns
+```
+
+The binary is `target/release/tdns` (`tdns.exe` on Windows). Run it directly:
+
+```sh
+./target/release/tdns serve --config ./tdns.toml
+```
+
+Or install it like the script does:
+
+```sh
+sudo install -m 0755 target/release/tdns /usr/local/bin/tdns
+getent group tdns >/dev/null || sudo groupadd --system tdns
+id -u tdns >/dev/null 2>&1 || sudo useradd --system --gid tdns --home-dir /etc/tdns --shell /usr/sbin/nologin tdns
+sudo install -d -m 0750 -o tdns -g tdns /etc/tdns /etc/tdns/zones /var/log/tdns
+sudo install -m 0644 packaging/systemd/tdns.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tdns
+```
+
+For a development run with logging:
+
+```sh
+RUST_LOG=debug cargo run -p tdns -- serve --config tdns.toml
+```
+
+## Verifying the install
+
+```sh
+tdns healthcheck --url http://127.0.0.1:5380/health
+dig @127.0.0.1 example.com
+```
+
+If the API is disabled the health check cannot succeed; enable it in
+`tdns.toml` or test DNS directly with `dig`.
+
+## Uninstalling
+
+```sh
+sudo systemctl disable --now tdns
+sudo rm /etc/systemd/system/tdns.service
+sudo systemctl daemon-reload
+sudo rm /usr/local/bin/tdns
+# Keep /etc/tdns if you want to preserve configuration, zones and credentials.
+```
+
+For Docker: `docker compose down -v` (the `-v` also deletes the data volume).

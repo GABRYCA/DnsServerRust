@@ -1,0 +1,420 @@
+# Operations guide
+
+This document covers deploying, configuring and running TechnitiumDNSRust
+(`tdns`), the Rust rewrite of Technitium DNS Server.
+
+- [Ports](#ports)
+- [Files and directories](#files-and-directories)
+- [Configuration](#configuration)
+- [Docker](#docker)
+- [systemd](#systemd)
+- [Permissions](#permissions)
+- [Health checks](#health-checks)
+- [Logs](#logs)
+- [Upgrade and rollback](#upgrade-and-rollback)
+- [ARM64 notes](#arm64-notes)
+- [Troubleshooting](#troubleshooting)
+
+## Ports
+
+| Port | Protocol | Purpose | Default bind |
+| ---- | -------- | ------- | ------------ |
+| 53 | UDP + TCP | DNS service | `0.0.0.0:53`, `[::]:53` |
+| 5380 | TCP | HTTP API and web console | `127.0.0.1:5380` on a host, `0.0.0.0:5380` in the container image |
+
+Outbound connections are also needed for recursion, forwarders, block lists and
+DNS-over-TLS/HTTPS upstreams (typically 53, 853 and 443).
+
+Binding port 53 as a non-root user requires `CAP_NET_BIND_SERVICE`. Both the
+systemd unit and the container image are set up for this.
+
+## Files and directories
+
+| Path | Contents |
+| ---- | -------- |
+| `/etc/tdns/tdns.toml` | Main configuration file |
+| `/etc/tdns/zones/` | BIND-format zone files (`zones.dir`) |
+| `/etc/tdns/auth.json` | Hashed admin password and API token (mode 0600) |
+| `/var/log/tdns/` | Log files when `logging.file` is set to this directory |
+
+The install script and the container image use the same layout. In Docker the
+whole `/etc/tdns` directory is the `tdns-data` named volume.
+
+## Configuration
+
+`tdns` reads a TOML file (`--config /etc/tdns/tdns.toml`, or `TDNS_CONFIG`) and
+then applies `TDNS_*` environment variables. `tdns check-config --config <path>`
+validates a file without starting the server, and `tdns config-init --config
+<path>` writes a sample one (`--force` overwrites). Precedence:
+
+```
+built-in defaults  <  TOML file  <  TDNS_* environment variables
+```
+
+Sections are optional; omitted sections use their defaults. Unknown keys are
+rejected, so a typo in the configuration file makes startup fail instead of
+being silently ignored.
+
+### Example `tdns.toml`
+
+```toml
+[server]
+# Identity used in SOA MNAME and the API.
+domain = "dns-server"
+# DNS listeners. Use specific interface addresses if port 53 is already taken.
+listen = ["0.0.0.0:53", "[::]:53"]
+udp_workers = 0                     # 0 = one per CPU
+tcp_max_connections = 1024
+tcp_idle_timeout_secs = 30
+max_udp_payload = 1232
+max_concurrent_queries = 4096
+query_timeout_ms = 10000             # overall budget per client query
+
+[recursion]
+# allow | deny | allowOnlyForPrivateNetworks | useSpecifiedNetworkAcl
+mode = "allowOnlyForPrivateNetworks"
+network_acl = []
+# Upstream resolvers; leave empty for iterative resolution.
+forwarders = ["1.1.1.1:53", "9.9.9.9:53"]
+forwarder_protocol = "udp"           # udp | tcp
+timeout_ms = 2000
+retries = 2
+prefer_ipv6 = false
+# root_hints = "/etc/tdns/root.hints"
+
+[cache]
+enabled = true
+max_entries = 100000
+min_ttl = 0
+max_ttl = 86400
+negative_ttl = 300
+
+[zones]
+dir = "/etc/tdns/zones"
+auto_reload = true
+default_ttl = 300
+allow_axfr_from = []                # empty denies AXFR/IXFR
+
+[blocklist]
+enabled = false
+files = []
+urls = []
+allowlist = []
+block_ttl = 30
+mode = "nxDomain"                   # nxDomain | address | refused
+block_a = "0.0.0.0"
+block_aaaa = "::"
+refresh_interval_secs = 86400
+txt_report = false
+
+[api]
+enabled = true
+listen = "127.0.0.1:5380"
+auth_file = "/etc/tdns/auth.json"
+session_ttl_secs = 28800
+trusted_proxies = []
+
+[logging]
+level = "info"                      # tracing filter, e.g. "info,tdns_core=debug"
+console = true
+file = "/var/log/tdns"               # a directory enables daily rotation
+format = "text"                     # text | json
+query_log = false                   # privacy-sensitive
+```
+
+### Environment variables
+
+| Variable | Overrides |
+| -------- | --------- |
+| `TDNS_LISTEN` | `server.listen` (comma-separated addresses) |
+| `TDNS_SERVER_DOMAIN` | `server.domain` |
+| `TDNS_UDP_WORKERS` | `server.udp_workers` |
+| `TDNS_MAX_UDP_PAYLOAD` | `server.max_udp_payload` |
+| `TDNS_QUERY_TIMEOUT_MS` | `server.query_timeout_ms` |
+| `TDNS_RECURSION` | `recursion.mode` |
+| `TDNS_RECURSION_NETWORK_ACL` | `recursion.network_acl` (comma-separated) |
+| `TDNS_FORWARDERS` | `recursion.forwarders` (comma-separated) |
+| `TDNS_FORWARDER_PROTOCOL` | `recursion.forwarder_protocol` |
+| `TDNS_CACHE_ENABLED` | `cache.enabled` |
+| `TDNS_ZONES_DIR` | `zones.dir` |
+| `TDNS_BLOCKLIST_ENABLED` | `blocklist.enabled` |
+| `TDNS_BLOCKLIST_FILES` | `blocklist.files` (comma-separated) |
+| `TDNS_BLOCKLIST_URLS` | `blocklist.urls` (comma-separated) |
+| `TDNS_API_ENABLED` | `api.enabled` |
+| `TDNS_API_LISTEN` | `api.listen` |
+| `TDNS_LOG_LEVEL` | `logging.level` |
+| `TDNS_ADMIN_PASSWORD` | Sets the admin password at startup and persists its hash |
+
+There is no environment override for `api.auth_file` or `logging.file`; edit
+the TOML file instead.
+
+### Admin password
+
+- If `TDNS_ADMIN_PASSWORD` is set, it becomes the admin password on startup.
+- Otherwise, if `auth.json` has no password yet, a random one is generated and
+  printed in the startup logs.
+- `auth.json` only stores hashes. To reset a forgotten password, stop the
+  service, back up/remove `auth.json` (or set `TDNS_ADMIN_PASSWORD`) and start
+  again.
+
+## Docker
+
+The image supports `linux/amd64` and `linux/arm64`, runs as uid/gid `10001` and
+exposes 53/udp, 53/tcp and 5380/tcp.
+
+### Compose
+
+```sh
+docker compose up -d --build
+docker compose logs -f tdns
+docker compose down            # keeps the tdns-data volume
+```
+
+`docker-compose.yml` publishes 53/udp, 53/tcp and 5380/tcp, mounts the
+`tdns-data` volume at `/etc/tdns`, adds `NET_BIND_SERVICE` and defines the health
+check. Set `TDNS_ADMIN_PASSWORD` in the `environment` section (or let tdns
+generate one) before exposing the API.
+
+### docker run
+
+```sh
+docker run -d --name tdns \
+  --restart unless-stopped \
+  --cap-add NET_BIND_SERVICE \
+  -p 53:53/udp -p 53:53/tcp -p 5380:5380 \
+  -v tdns-data:/etc/tdns \
+  ghcr.io/gabryca/dnsserverrust:latest
+```
+
+The API listens on `0.0.0.0:5380` inside the image so the published port works.
+Because of that, protect port 5380 with a firewall or a reverse proxy and set a
+strong admin password. If you change `api.listen` to loopback inside the
+container, the published API port stops working.
+
+The image contains a seed `/etc/tdns/tdns.toml`; Docker copies it into the
+named volume the first time the volume is used. To change it, copy it out,
+edit it and copy it back:
+
+```sh
+docker cp tdns:/etc/tdns/tdns.toml ./tdns.toml
+# edit ./tdns.toml
+docker cp ./tdns.toml tdns:/etc/tdns/tdns.toml
+docker restart tdns
+```
+
+Keep the file readable by the container user (uid 10001), for example mode
+`0644`. If it ends up owned by another uid with `0600`, fix it with
+`docker exec -u 0 tdns chown 10001:10001 /etc/tdns/tdns.toml`.
+
+Alternatively start a throwaway container with an editor:
+`docker run --rm -it -v tdns-data:/etc/tdns debian:bookworm-slim sh`.
+
+## systemd
+
+The unit is in `packaging/systemd/tdns.service` and is installed by
+`scripts/install.sh`. Manual installation:
+
+```sh
+sudo install -m 0755 target/release/tdns /usr/local/bin/tdns
+sudo install -m 0644 packaging/systemd/tdns.service /etc/systemd/system/tdns.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tdns
+```
+
+The unit runs as `User=tdns` / `Group=tdns`, grants only
+`CAP_NET_BIND_SERVICE` (both bounding and ambient), and uses `ProtectSystem=strict`
+with `ReadWritePaths=/etc/tdns /var/log/tdns`. It restarts on failure and allows
+65536 open file descriptors.
+
+Useful commands:
+
+```sh
+systemctl status tdns
+systemctl restart tdns
+journalctl -u tdns -f
+systemctl cat tdns
+```
+
+## Permissions
+
+- **Port 53:** `CAP_NET_BIND_SERVICE` is required for a non-root process. The
+  systemd unit uses `AmbientCapabilities`; Docker uses `--cap-add`. Do not set
+  file capabilities on the binary as well.
+- **Host files:** `/etc/tdns` is `0750 tdns:tdns`, `tdns.toml` is
+  `0640 root:tdns`, `auth.json` is `0600` and written by tdns.
+- **Container:** uid/gid `10001`. The named volume is seeded from the image
+  with the right ownership. If an old volume is root-owned, fix it once:
+  `docker run --rm -v tdns-data:/etc/tdns --user 0 debian:bookworm-slim chown -R 10001:10001 /etc/tdns`.
+
+## Health checks
+
+The health endpoint is `GET /health` on the API listener:
+
+```sh
+tdns healthcheck --url http://127.0.0.1:5380/health
+curl -fsS http://127.0.0.1:5380/health
+```
+
+- Docker: the image defines `HEALTHCHECK` with the same command. Check it with
+  `docker inspect --format '{{.State.Health.Status}}' tdns`.
+- systemd: `systemctl is-active tdns` and `journalctl -u tdns`.
+- DNS: `dig @127.0.0.1 example.com` (or `nslookup example.com 127.0.0.1`).
+
+If the API is disabled, the health check cannot succeed; enable the API or use a
+different liveness check.
+
+## Logs
+
+- **Console:** stdout/stderr. systemd captures it in the journal
+  (`journalctl -u tdns`), Docker in `docker logs tdns`.
+- **File:** set `logging.file`. If it points to a directory such as
+  `/var/log/tdns`, logs rotate daily; a file path writes a single file.
+- **Format:** `text` for humans, `json` for log shippers.
+- **Query log:** `logging.query_log = true` logs every query. It is
+  privacy-sensitive and off by default.
+- **Level:** `logging.level` or `TDNS_LOG_LEVEL`, e.g.
+  `"info,tdns_core=debug"`.
+
+## Upgrade and rollback
+
+### Install script (systemd)
+
+```sh
+# Upgrade to a specific release (configuration is preserved)
+sudo VERSION=v0.2.0 sh install.sh
+sudo systemctl restart tdns
+
+# Roll back
+sudo VERSION=v0.1.0 sh install.sh
+sudo systemctl restart tdns
+```
+
+Without `VERSION`, the script installs the latest GitHub release. It never
+overwrites an existing `/etc/tdns/tdns.toml`.
+
+### Docker
+
+```sh
+# Back up state first
+docker run --rm -v tdns-data:/etc/tdns -v "$PWD":/backup debian:bookworm-slim \
+  tar -czf /backup/tdns-backup.tar.gz -C /etc/tdns .
+
+docker compose build --pull
+docker compose up -d
+
+# Or, when docker-compose.yml pins a published image tag:
+# docker compose pull
+# docker compose up -d
+```
+
+Roll back by pinning an older tag in `docker-compose.yml` (or `docker run`),
+for example `ghcr.io/gabryca/dnsserverrust:0.1.0`, and running
+`docker compose up -d` again. The `tdns-data` volume is untouched.
+
+### Manual backup/restore
+
+```sh
+sudo systemctl stop tdns
+sudo tar -czf tdns-backup.tar.gz /etc/tdns
+sudo systemctl start tdns
+
+# restore
+sudo systemctl stop tdns
+sudo tar -xzf tdns-backup.tar.gz -C /
+sudo systemctl start tdns
+```
+
+## ARM64 notes
+
+- Published images are multi-arch (`linux/amd64` and `linux/arm64`). Docker
+  selects the right one automatically; force it with
+  `docker pull --platform linux/arm64 ghcr.io/gabryca/dnsserverrust:latest`.
+- `scripts/install.sh` detects `aarch64`/`arm64` and downloads the
+  `aarch64-unknown-linux-gnu` release archive.
+- Release binaries are linked against glibc. Very old distributions may need
+  the container image or a build from source.
+- Building locally on ARM64 is native and fast. Building `linux/amd64` from an
+  ARM64 host (or the reverse) uses QEMU emulation and is much slower:
+  `docker buildx build --platform linux/arm64 -t tdns:arm64 .`
+- Raspberry Pi: use a 64-bit OS (Raspberry Pi OS 64-bit, Ubuntu arm64) with a
+  Pi 4/5 or better; `armv7` 32-bit is not supported by the release artifacts.
+
+## Troubleshooting
+
+### Port 53 already in use
+
+Symptom: `Error: cannot bind 0.0.0.0:53: ...` (often `address already in use`).
+
+```sh
+sudo ss -lntup | grep ':53 '
+```
+
+Common culprits are `systemd-resolved` (stub listener on 127.0.0.53),
+`dnsmasq`, `unbound`, or Docker with another DNS container. Either stop the
+other resolver or disable the systemd-resolved stub listener
+(`DNSStubListener=no` in `/etc/systemd/resolved.conf`, then
+`systemctl restart systemd-resolved`), or bind tdns to specific addresses.
+
+### Permission denied binding port 53
+
+- systemd: make sure the unit is the one from this repository
+  (`systemctl cat tdns | grep Capability`).
+- Docker: add `cap_add: [NET_BIND_SERVICE]` or run with
+  `--cap-add NET_BIND_SERVICE`.
+- Alternatively publish a high port: `-p 5353:53/udp`.
+
+### API unreachable (connection refused)
+
+- On a host install the API binds `127.0.0.1:5380` by default; connect from the
+  same machine or change `api.listen`.
+- In Docker, keep `api.listen = "0.0.0.0:5380"` and publish 5380.
+- Check `api.enabled = true` and the firewall.
+
+### Forgot the admin password
+
+```sh
+sudo systemctl stop tdns
+sudo mv /etc/tdns/auth.json /etc/tdns/auth.json.bak
+sudo systemctl start tdns   # a new password is generated and logged
+# or: TDNS_ADMIN_PASSWORD="new password" in the unit environment
+```
+
+### Container restarts or is unhealthy
+
+```sh
+docker compose logs tdns
+docker inspect --format '{{.State.Health.Status}}' tdns
+docker compose exec tdns ls -la /etc/tdns
+```
+
+Frequent causes: an invalid TOML file, a root-owned volume
+(see [Permissions](#permissions)), port 53 already bound on the host, or the
+API disabled while the health check still expects it.
+
+### Zones do not resolve
+
+- Confirm `zones.dir` contains BIND-format zone files and the directory is
+  readable by the `tdns` user.
+- Watch the logs for parse errors; a broken zone file is usually reported at
+  startup or on reload.
+- `allow_axfr_from` must list the client for zone transfers; empty denies them.
+
+### Recursion is refused
+
+The default `allowOnlyForPrivateNetworks` only recurses for loopback, private,
+link-local and ULA clients. Public clients get REFUSED. Use
+`useSpecifiedNetworkAcl` with `recursion.network_acl` or `allow`, but never
+expose an open resolver to the internet.
+
+### Clock/TLS errors for block lists
+
+HTTPS block-list downloads fail if the system clock is wrong or
+`ca-certificates` is missing. Sync the clock and install `ca-certificates`
+(the container image already includes it).
+
+### High CPU or memory
+
+- Lower `cache.max_entries` if memory grows.
+- Keep `query_log = false` unless needed.
+- Reduce `server.max_concurrent_queries` on small devices.
+- Check block-list refresh intervals and log level (`debug` is expensive).
