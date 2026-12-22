@@ -322,12 +322,14 @@ fn zone_dir_snapshot(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
 fn file_writer(path: &Path) -> (tracing_appender::non_blocking::NonBlocking, WorkerGuard) {
     let appender = if path.extension().is_some() {
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let _ = std::fs::create_dir_all(directory);
         let filename = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "tdns.log".into());
         tracing_appender::rolling::never(directory, filename)
     } else {
+        let _ = std::fs::create_dir_all(path);
         tracing_appender::rolling::daily(path, "tdns.log")
     };
     tracing_appender::non_blocking(appender)

@@ -35,6 +35,11 @@ pub async fn login(
     ClientIp(ip): ClientIp,
     ApiJson(body): ApiJson<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let _permit = state
+        .login_limit()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("login limiter closed"))?;
     let token = state
         .control()
         .auth()

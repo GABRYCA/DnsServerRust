@@ -29,6 +29,7 @@ use axum::{
     routing::{get, post},
 };
 use tdns_core::control::ServerControl;
+use tokio::sync::Semaphore;
 use tower_http::trace::TraceLayer;
 
 pub use error::ApiError;
@@ -40,15 +41,25 @@ const API_BODY_LIMIT: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct ApiState {
     control: Arc<ServerControl>,
+    /// Bounds concurrent Argon2 verifications so a login flood cannot burn
+    /// every CPU and all the password-hashing memory at once.
+    login_limit: Arc<Semaphore>,
 }
 
 impl ApiState {
     pub fn new(control: Arc<ServerControl>) -> Self {
-        Self { control }
+        Self {
+            control,
+            login_limit: Arc::new(Semaphore::new(2)),
+        }
     }
 
     fn control(&self) -> &ServerControl {
         &self.control
+    }
+
+    fn login_limit(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.login_limit)
     }
 }
 
