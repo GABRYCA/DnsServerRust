@@ -393,3 +393,22 @@ async fn healthcheck(url: &str) -> Result<()> {
         bail!("health check failed: {status}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zone_snapshot_detects_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("example.com.zone");
+        std::fs::write(&file, "$ORIGIN example.com.\n").unwrap();
+        let first = zone_dir_snapshot(dir.path());
+        assert_eq!(first.len(), 1);
+
+        std::fs::write(&file, "$ORIGIN example.com.\nwww IN A 192.0.2.1\n").unwrap();
+        let second = zone_dir_snapshot(dir.path());
+        assert_ne!(first, second);
+        assert_eq!(second[0].0, file);
+    }
+}
