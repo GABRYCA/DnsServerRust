@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tdns",
+    "crates/tdns-api",
+    "crates/tdns-core",
+    "crates/tdns-proto",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.88"
+authors = ["TechnitiumDNSRust contributors"]
+repository = "https://github.com/GABRYCA/DnsServerRust"
+
+[workspace.dependencies]
+# Internal crates
+tdns-api = { path = "crates/tdns-api" }
+tdns-core = { path = "crates/tdns-core" }
+tdns-proto = { path = "crates/tdns-proto" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release-debug]
+inherits = "release"
+debug = true
+strip = "none"
+
+[profile.bench]
+inherits = "release"
+debug = true

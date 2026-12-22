@@ -1,0 +1,29 @@
+[package]
+name = "tdns"
+description = "TechnitiumDNSRust DNS server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tdns"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tdns-api = { workspace = true }
+tdns-core = { workspace = true }
+tdns-proto = { workspace = true }
+tokio = { version = "1.55.0", features = ["full"] }
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json", "fmt"] }
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"

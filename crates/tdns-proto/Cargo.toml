@@ -1,0 +1,16 @@
+[package]
+name = "tdns-proto"
+description = "DNS wire-format primitives for TechnitiumDNSRust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+hickory-proto = "0.26.4"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1.12.0"

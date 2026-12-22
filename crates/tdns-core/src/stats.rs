@@ -1,0 +1,385 @@
+//! Lock-free query statistics and Prometheus exposition.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde::Serialize;
+use tdns_proto::dns::{RecordType, ResponseCode};
+
+/// Where a query was answered from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuerySource {
+    Authoritative,
+    Cache,
+    Forwarder,
+    Recursor,
+    Blocked,
+    Refused,
+    Error,
+    Other,
+}
+
+impl QuerySource {
+    pub const ALL: [Self; 8] = [
+        Self::Authoritative,
+        Self::Cache,
+        Self::Forwarder,
+        Self::Recursor,
+        Self::Blocked,
+        Self::Refused,
+        Self::Error,
+        Self::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Authoritative => "authoritative",
+            Self::Cache => "cache",
+            Self::Forwarder => "forwarder",
+            Self::Recursor => "recursor",
+            Self::Blocked => "blocked",
+            Self::Refused => "refused",
+            Self::Error => "error",
+            Self::Other => "other",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(Self::ALL.len() - 1)
+    }
+}
+
+/// A lock-free ring of per-second query counters.
+///
+/// Each slot packs `(unix_second << 32) | count` in one atomic, so recording a
+/// query is a single CAS loop without locks.
+#[derive(Debug)]
+struct QpsRing {
+    buckets: Vec<AtomicU64>,
+}
+
+impl QpsRing {
+    const LEN: usize = 300;
+
+    fn new() -> Self {
+        Self {
+            buckets: (0..Self::LEN).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn record(&self, now: u64) {
+        let bucket = &self.buckets[(now as usize) % Self::LEN];
+        let mut current = bucket.load(Ordering::Relaxed);
+        loop {
+            let (second, count) = unpack(current);
+            let next = if second == now {
+                pack(now, count.saturating_add(1))
+            } else {
+                pack(now, 1)
+            };
+            match bucket.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn sum(&self, now: u64, window_secs: u64) -> u64 {
+        let start = now.saturating_sub(window_secs.saturating_sub(1));
+        self.buckets
+            .iter()
+            .map(|bucket| unpack(bucket.load(Ordering::Relaxed)))
+            .filter(|(second, _)| *second >= start && *second <= now)
+            .map(|(_, count)| count)
+            .sum()
+    }
+}
+
+fn pack(second: u64, count: u64) -> u64 {
+    (second << 32) | (count & 0xFFFF_FFFF)
+}
+
+fn unpack(value: u64) -> (u64, u64) {
+    (value >> 32, value & 0xFFFF_FFFF)
+}
+
+fn qtype_bucket(record_type: RecordType) -> usize {
+    match record_type {
+        RecordType::A => 0,
+        RecordType::AAAA => 1,
+        RecordType::CNAME => 2,
+        RecordType::MX => 3,
+        RecordType::TXT => 4,
+        RecordType::NS => 5,
+        RecordType::SOA => 6,
+        RecordType::PTR => 7,
+        RecordType::SRV => 8,
+        RecordType::HTTPS => 9,
+        RecordType::SVCB => 10,
+        RecordType::DS => 11,
+        RecordType::DNSKEY => 12,
+        RecordType::RRSIG => 13,
+        RecordType::NSEC => 14,
+        RecordType::NSEC3 => 15,
+        RecordType::AXFR | RecordType::IXFR => 16,
+        RecordType::ANY => 17,
+        _ => 18,
+    }
+}
+
+const QTYPE_LABELS: [&str; 19] = [
+    "A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "PTR", "SRV", "HTTPS", "SVCB", "DS", "DNSKEY",
+    "RRSIG", "NSEC", "NSEC3", "AXFR", "ANY", "OTHER",
+];
+
+/// Runtime query statistics.
+#[derive(Debug)]
+pub struct Stats {
+    started_at: Instant,
+    started_unix: u64,
+    total: AtomicU64,
+    rcodes: Vec<AtomicU64>,
+    sources: Vec<AtomicU64>,
+    qtypes: Vec<AtomicU64>,
+    blocked: AtomicU64,
+    ring: QpsRing,
+}
+
+impl Stats {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            started_unix: unix_now(),
+            total: AtomicU64::new(0),
+            rcodes: (0..4096).map(|_| AtomicU64::new(0)).collect(),
+            sources: (0..QuerySource::ALL.len())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            qtypes: (0..QTYPE_LABELS.len()).map(|_| AtomicU64::new(0)).collect(),
+            blocked: AtomicU64::new(0),
+            ring: QpsRing::new(),
+        }
+    }
+
+    /// Record one answered query. This is the only hot-path method.
+    pub fn record(&self, source: QuerySource, rcode: ResponseCode, qtype: RecordType) {
+        let now = unix_now();
+        self.total.fetch_add(1, Ordering::Relaxed);
+        self.ring.record(now);
+        let rcode_index = usize::from(u16::from(rcode) & 0x0FFF);
+        self.rcodes[rcode_index].fetch_add(1, Ordering::Relaxed);
+        self.sources[source.index()].fetch_add(1, Ordering::Relaxed);
+        self.qtypes[qtype_bucket(qtype)].fetch_add(1, Ordering::Relaxed);
+        if source == QuerySource::Blocked {
+            self.blocked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn uptime(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    pub fn snapshot(&self, cache: crate::cache::CacheStats) -> StatsSnapshot {
+        let now = unix_now();
+        let mut by_rcode = Vec::new();
+        for (index, counter) in self.rcodes.iter().enumerate() {
+            let count = counter.load(Ordering::Relaxed);
+            if count > 0 {
+                let rcode: ResponseCode = (index as u16).into();
+                by_rcode.push((rcode_label(rcode), count));
+            }
+        }
+        by_rcode.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+
+        let mut by_qtype = Vec::new();
+        for (index, counter) in self.qtypes.iter().enumerate() {
+            let count = counter.load(Ordering::Relaxed);
+            if count > 0 {
+                by_qtype.push((QTYPE_LABELS[index].to_owned(), count));
+            }
+        }
+        by_qtype.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+
+        StatsSnapshot {
+            started_unix: self.started_unix,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            total_queries: self.total.load(Ordering::Relaxed),
+            blocked_queries: self.blocked.load(Ordering::Relaxed),
+            qps_1m: self.ring.sum(now, 60) as f64 / 60.0,
+            qps_5m: self.ring.sum(now, 300) as f64 / 300.0,
+            by_source: QuerySource::ALL
+                .iter()
+                .map(|source| {
+                    (
+                        source.as_str().to_owned(),
+                        self.sources[source.index()].load(Ordering::Relaxed),
+                    )
+                })
+                .collect(),
+            by_rcode,
+            by_qtype,
+            cache,
+        }
+    }
+
+    /// Prometheus text exposition format.
+    pub fn prometheus(&self, cache: crate::cache::CacheStats) -> String {
+        use std::fmt::Write;
+
+        let snapshot = self.snapshot(cache);
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(out, "# HELP tdns_uptime_seconds Server uptime.");
+        let _ = writeln!(out, "# TYPE tdns_uptime_seconds gauge");
+        let _ = writeln!(out, "tdns_uptime_seconds {}", snapshot.uptime_secs);
+        let _ = writeln!(out, "# HELP tdns_queries_total DNS queries answered.");
+        let _ = writeln!(out, "# TYPE tdns_queries_total counter");
+        let _ = writeln!(out, "tdns_queries_total {}", snapshot.total_queries);
+        let _ = writeln!(
+            out,
+            "# HELP tdns_queries_by_source_total Queries by answering subsystem."
+        );
+        let _ = writeln!(out, "# TYPE tdns_queries_by_source_total counter");
+        for (source, count) in &snapshot.by_source {
+            let _ = writeln!(
+                out,
+                "tdns_queries_by_source_total{{source=\"{source}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP tdns_queries_by_rcode_total Queries by DNS response code."
+        );
+        let _ = writeln!(out, "# TYPE tdns_queries_by_rcode_total counter");
+        for (rcode, count) in &snapshot.by_rcode {
+            let _ = writeln!(
+                out,
+                "tdns_queries_by_rcode_total{{rcode=\"{}\"}} {count}",
+                rcode.replace('"', "")
+            );
+        }
+        let _ = writeln!(out, "# HELP tdns_blocked_queries_total Blocked queries.");
+        let _ = writeln!(out, "# TYPE tdns_blocked_queries_total counter");
+        let _ = writeln!(
+            out,
+            "tdns_blocked_queries_total {}",
+            snapshot.blocked_queries
+        );
+        let _ = writeln!(out, "# HELP tdns_cache_hits_total Cache hits.");
+        let _ = writeln!(out, "# TYPE tdns_cache_hits_total counter");
+        let _ = writeln!(out, "tdns_cache_hits_total {}", snapshot.cache.hits);
+        let _ = writeln!(out, "# HELP tdns_cache_misses_total Cache misses.");
+        let _ = writeln!(out, "# TYPE tdns_cache_misses_total counter");
+        let _ = writeln!(out, "tdns_cache_misses_total {}", snapshot.cache.misses);
+        let _ = writeln!(out, "# HELP tdns_cache_entries Cached responses.");
+        let _ = writeln!(out, "# TYPE tdns_cache_entries gauge");
+        let _ = writeln!(out, "tdns_cache_entries {}", snapshot.cache.entries);
+        out
+    }
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Stable uppercase mnemonic for a response code, suitable for metrics.
+fn rcode_label(rcode: ResponseCode) -> String {
+    match rcode {
+        ResponseCode::NoError => "NOERROR".into(),
+        ResponseCode::FormErr => "FORMERR".into(),
+        ResponseCode::ServFail => "SERVFAIL".into(),
+        ResponseCode::NXDomain => "NXDOMAIN".into(),
+        ResponseCode::NotImp => "NOTIMP".into(),
+        ResponseCode::Refused => "REFUSED".into(),
+        ResponseCode::BADVERS => "BADVERS".into(),
+        other => format!("RCODE{}", u16::from(other)),
+    }
+}
+
+/// Serializable dashboard snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatsSnapshot {
+    pub started_unix: u64,
+    pub uptime_secs: u64,
+    pub total_queries: u64,
+    pub blocked_queries: u64,
+    pub qps_1m: f64,
+    pub qps_5m: f64,
+    pub by_source: Vec<(String, u64)>,
+    pub by_rcode: Vec<(String, u64)>,
+    pub by_qtype: Vec<(String, u64)>,
+    pub cache: crate::cache::CacheStats,
+}
+
+/// Shared statistics handle.
+pub type StatsHandle = Arc<Stats>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_queries() {
+        let stats = Stats::new();
+        stats.record(QuerySource::Cache, ResponseCode::NoError, RecordType::A);
+        stats.record(QuerySource::Cache, ResponseCode::NoError, RecordType::AAAA);
+        stats.record(QuerySource::Blocked, ResponseCode::NXDomain, RecordType::A);
+        let snapshot = stats.snapshot(crate::cache::CacheStats::default());
+        assert_eq!(snapshot.total_queries, 3);
+        assert_eq!(snapshot.blocked_queries, 1);
+        assert!(
+            snapshot
+                .by_rcode
+                .iter()
+                .any(|(code, count)| code == "NXDOMAIN" && *count == 1)
+        );
+        assert!(
+            snapshot
+                .by_qtype
+                .iter()
+                .any(|(code, count)| code == "A" && *count == 2)
+        );
+    }
+
+    #[test]
+    fn qps_ring_rolls_over() {
+        let ring = QpsRing::new();
+        for _ in 0..10 {
+            ring.record(1000);
+        }
+        assert_eq!(ring.sum(1000, 60), 10);
+        for _ in 0..5 {
+            ring.record(1061);
+        }
+        assert_eq!(ring.sum(1061, 60), 5);
+        assert_eq!(ring.sum(1061, 120), 15);
+    }
+
+    #[test]
+    fn prometheus_output_is_well_formed() {
+        let stats = Stats::new();
+        stats.record(QuerySource::Forwarder, ResponseCode::NoError, RecordType::A);
+        let text = stats.prometheus(crate::cache::CacheStats::default());
+        assert!(text.contains("tdns_queries_total 1"));
+        assert!(text.contains("tdns_queries_by_source_total{source=\"forwarder\"} 1"));
+        assert!(text.contains("tdns_queries_by_rcode_total{rcode=\"NOERROR\"} 1"));
+        assert!(text.lines().all(|line| !line.ends_with(' ')));
+    }
+}

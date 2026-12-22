@@ -1,0 +1,131 @@
+//! HTTP API and web console for TechnitiumDNSRust.
+//!
+//! The API is built on [`axum`] and exposes:
+//!
+//! - a JSON management API under `/api` (bearer-token authenticated),
+//! - a DNS-over-HTTPS endpoint at `/dns-query` (RFC 8484),
+//! - Prometheus metrics at `/metrics`,
+//! - an embedded single-page web console at `/`.
+//!
+//! The only state shared with the DNS engine is
+//! [`tdns_core::control::ServerControl`], which is cheap to clone behind an
+//! [`Arc`].
+
+mod admin;
+mod doh;
+mod error;
+mod public;
+mod request;
+mod status;
+mod util;
+mod zones;
+
+use std::{net::SocketAddr, sync::Arc};
+
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    middleware,
+    routing::{get, post},
+};
+use tdns_core::control::ServerControl;
+use tower_http::trace::TraceLayer;
+
+pub use error::ApiError;
+
+/// Largest body accepted by the JSON API (zone imports can be large).
+const API_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Shared state for every HTTP handler.
+#[derive(Debug, Clone)]
+pub struct ApiState {
+    control: Arc<ServerControl>,
+}
+
+impl ApiState {
+    pub fn new(control: Arc<ServerControl>) -> Self {
+        Self { control }
+    }
+
+    fn control(&self) -> &ServerControl {
+        &self.control
+    }
+}
+
+/// Build the complete HTTP application.
+///
+/// The returned router expects `ConnectInfo<SocketAddr>` to be provided by the
+/// server so that client addresses are available to handlers.
+pub fn router(state: ApiState) -> Router {
+    let protected = Router::new()
+        .route("/api/logout", post(admin::logout))
+        .route("/api/status", get(status::status))
+        .route("/api/dashboard/stats", get(status::dashboard_stats))
+        .route("/api/settings", get(status::settings))
+        .route("/api/zones", get(zones::list).post(zones::create))
+        .route(
+            "/api/zones/{zone}",
+            get(zones::detail).delete(zones::delete),
+        )
+        .route(
+            "/api/zones/{zone}/records",
+            get(zones::records)
+                .post(zones::add_record)
+                .delete(zones::remove_record),
+        )
+        .route("/api/zones/{zone}/export", get(zones::export))
+        .route("/api/zones/{zone}/import", post(zones::import))
+        .route("/api/cache/flush", post(admin::flush_cache))
+        .route("/api/blocklist", get(admin::blocklist))
+        .route("/api/blocklist/reload", post(admin::reload_blocklist))
+        .route(
+            "/api/auth/token",
+            post(admin::create_token).delete(admin::revoke_token),
+        )
+        .route("/api/auth/password", post(admin::change_password))
+        .route("/api/dnsClient/resolve", get(admin::resolve))
+        .route("/metrics", get(status::metrics))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            request::require_auth,
+        ));
+
+    Router::new()
+        .route("/", get(public::index))
+        .route("/health", get(public::health))
+        .route(
+            "/api/login",
+            post(public::login).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/dns-query",
+            get(doh::query_get)
+                .post(doh::query_post)
+                .layer(DefaultBodyLimit::max(65_535)),
+        )
+        .merge(protected)
+        .fallback(not_found)
+        .layer(middleware::from_fn(request::security_headers))
+        .layer(TraceLayer::new_for_http())
+        .layer(DefaultBodyLimit::max(API_BODY_LIMIT))
+        .with_state(state)
+}
+
+async fn not_found() -> ApiError {
+    ApiError::not_found("not found")
+}
+
+/// Serve the API on `listener` until the server's shutdown token is cancelled.
+pub async fn serve(
+    control: Arc<ServerControl>,
+    listener: tokio::net::TcpListener,
+) -> std::io::Result<()> {
+    let state = ApiState::new(control);
+    let shutdown = state.control().shutdown().clone();
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move { shutdown.cancelled().await })
+    .await
+}

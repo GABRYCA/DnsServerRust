@@ -1,0 +1,425 @@
+//! Request inspection and response construction.
+
+use crate::dns::{Edns, Message, MessageType, OpCode, Query, Record, ResponseCode};
+use crate::error::{ProtoError, Result};
+use crate::record::{decrement_ttl, min_ttl};
+
+/// Transport over which a DNS message was received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    Tcp,
+    Doh,
+}
+
+impl Transport {
+    /// Largest DNS message this transport can carry.
+    pub fn max_message_size(self, udp_payload: u16) -> usize {
+        match self {
+            Self::Udp => usize::from(udp_payload.max(512)),
+            Self::Tcp | Self::Doh => usize::from(u16::MAX),
+        }
+    }
+
+    pub fn is_stream(self) -> bool {
+        matches!(self, Self::Tcp | Self::Doh)
+    }
+}
+
+/// A validated view over an incoming DNS request.
+#[derive(Debug)]
+pub struct RequestView<'a> {
+    message: &'a Message,
+}
+
+impl<'a> RequestView<'a> {
+    /// Validate `message` as a standard query.
+    pub fn new(message: &'a Message) -> Result<Self> {
+        if message.metadata.message_type != MessageType::Query {
+            return Err(ProtoError::InvalidRequest("message is a response".into()));
+        }
+        if message.queries.len() != 1 {
+            return Err(ProtoError::InvalidRequest(format!(
+                "expected exactly one question, got {}",
+                message.queries.len()
+            )));
+        }
+        Ok(Self { message })
+    }
+
+    pub fn message(&self) -> &'a Message {
+        self.message
+    }
+
+    pub fn id(&self) -> u16 {
+        self.message.metadata.id
+    }
+
+    pub fn op_code(&self) -> OpCode {
+        self.message.metadata.op_code
+    }
+
+    pub fn question(&self) -> &'a Query {
+        // RequestView::new guarantees exactly one question.
+        &self.message.queries[0]
+    }
+
+    pub fn recursion_desired(&self) -> bool {
+        self.message.metadata.recursion_desired
+    }
+
+    pub fn checking_disabled(&self) -> bool {
+        self.message.metadata.checking_disabled
+    }
+
+    pub fn edns(&self) -> Option<&'a Edns> {
+        self.message.edns.as_ref()
+    }
+
+    pub fn dnssec_ok(&self) -> bool {
+        self.edns()
+            .map(|edns| edns.flags().dnssec_ok)
+            .unwrap_or(false)
+    }
+
+    pub fn edns_version(&self) -> u8 {
+        self.edns().map(Edns::version).unwrap_or(0)
+    }
+
+    /// UDP payload size negotiated with this client.
+    pub fn max_payload(&self, server_max: u16) -> u16 {
+        match self.edns() {
+            Some(edns) => edns.max_payload().min(server_max).max(512),
+            None => 512,
+        }
+    }
+}
+
+/// Builds a DNS response based on an incoming request.
+#[derive(Debug)]
+pub struct ResponseBuilder {
+    id: u16,
+    op_code: OpCode,
+    recursion_desired: bool,
+    checking_disabled: bool,
+    question: Option<Query>,
+    edns_requested: bool,
+    dnssec_ok: bool,
+    max_payload: u16,
+    rcode: ResponseCode,
+    authoritative: bool,
+    recursion_available: bool,
+    authentic_data: bool,
+    answers: Vec<Record>,
+    authorities: Vec<Record>,
+    additionals: Vec<Record>,
+}
+
+impl ResponseBuilder {
+    /// Start a response for `request`.
+    pub fn from_request(request: &RequestView<'_>, recursion_available: bool) -> Self {
+        Self {
+            id: request.id(),
+            op_code: request.op_code(),
+            recursion_desired: request.recursion_desired(),
+            checking_disabled: request.checking_disabled(),
+            question: Some(request.question().clone()),
+            edns_requested: request.edns().is_some(),
+            dnssec_ok: request.dnssec_ok(),
+            max_payload: request.max_payload(4096),
+            rcode: ResponseCode::NoError,
+            authoritative: false,
+            recursion_available,
+            authentic_data: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        }
+    }
+
+    /// Start a response that only echoes the request header (used for errors
+    /// where the question could not be parsed).
+    pub fn from_raw(message: &Message, rcode: ResponseCode) -> Self {
+        Self {
+            id: message.metadata.id,
+            op_code: message.metadata.op_code,
+            recursion_desired: message.metadata.recursion_desired,
+            checking_disabled: message.metadata.checking_disabled,
+            question: message.queries.first().cloned(),
+            edns_requested: message.edns.is_some(),
+            dnssec_ok: message
+                .edns
+                .as_ref()
+                .map(|edns| edns.flags().dnssec_ok)
+                .unwrap_or(false),
+            max_payload: message
+                .edns
+                .as_ref()
+                .map(Edns::max_payload)
+                .unwrap_or(512)
+                .max(512),
+            rcode,
+            authoritative: false,
+            recursion_available: false,
+            authentic_data: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        }
+    }
+
+    /// Limit the EDNS payload size advertised in the response.
+    pub fn with_max_payload(mut self, max_payload: u16) -> Self {
+        self.max_payload = self.max_payload.min(max_payload).max(512);
+        self
+    }
+
+    pub fn rcode(mut self, rcode: ResponseCode) -> Self {
+        self.rcode = rcode;
+        self
+    }
+
+    pub fn authoritative(mut self, authoritative: bool) -> Self {
+        self.authoritative = authoritative;
+        self
+    }
+
+    pub fn recursion_available(mut self, available: bool) -> Self {
+        self.recursion_available = available;
+        self
+    }
+
+    pub fn authentic_data(mut self, authentic: bool) -> Self {
+        self.authentic_data = authentic;
+        self
+    }
+
+    pub fn add_answer(&mut self, record: Record) -> &mut Self {
+        self.answers.push(record);
+        self
+    }
+
+    pub fn add_authority(&mut self, record: Record) -> &mut Self {
+        self.authorities.push(record);
+        self
+    }
+
+    pub fn add_additional(&mut self, record: Record) -> &mut Self {
+        self.additionals.push(record);
+        self
+    }
+
+    pub fn answers(&self) -> &[Record] {
+        &self.answers
+    }
+
+    pub fn authorities(&self) -> &[Record] {
+        &self.authorities
+    }
+
+    /// Materialize the response message.
+    pub fn message(&self) -> Message {
+        let mut metadata = crate::dns::Metadata::response_from_request(&self.request_metadata());
+        metadata.recursion_available = self.recursion_available;
+        metadata.authoritative = self.authoritative;
+        metadata.authentic_data = self.authentic_data;
+        metadata.response_code = self.rcode;
+
+        let mut message = Message::new(self.id, MessageType::Response, self.op_code);
+        message.metadata = metadata;
+        message.queries = self.question.clone().into_iter().collect();
+        message.answers = self.answers.clone();
+        message.authorities = self.authorities.clone();
+        message.additionals = self.additionals.clone();
+
+        if self.edns_requested {
+            let mut edns = Edns::new();
+            edns.set_max_payload(self.max_payload);
+            edns.set_version(0);
+            edns.set_dnssec_ok(self.dnssec_ok);
+            edns.set_rcode_high(self.rcode.high());
+            message.edns = Some(edns);
+        }
+
+        message
+    }
+
+    fn request_metadata(&self) -> crate::dns::Metadata {
+        let mut metadata = crate::dns::Metadata::new(self.id, MessageType::Query, self.op_code);
+        metadata.recursion_desired = self.recursion_desired;
+        metadata.checking_disabled = self.checking_disabled;
+        metadata
+    }
+
+    /// Encode the response, truncating it for the given transport if needed.
+    pub fn build(self, transport: Transport) -> Result<Vec<u8>> {
+        encode_truncated(&self.message(), transport, self.max_payload)
+    }
+}
+
+/// Encode `message` for `transport`, truncating record sections until it fits
+/// and setting the TC bit when anything had to be removed.
+pub fn encode_truncated(
+    message: &Message,
+    transport: Transport,
+    udp_payload: u16,
+) -> Result<Vec<u8>> {
+    let limit = transport.max_message_size(udp_payload);
+    let mut message = message.clone();
+    let mut encoded = crate::wire::encode(&message)?;
+    if encoded.len() <= limit {
+        return Ok(encoded);
+    }
+
+    message.metadata.truncation = true;
+    loop {
+        let removed = message
+            .additionals
+            .pop()
+            .or_else(|| message.authorities.pop())
+            .or_else(|| message.answers.pop());
+        if removed.is_none() {
+            break;
+        }
+        encoded = crate::wire::encode(&message)?;
+        if encoded.len() <= limit {
+            return Ok(encoded);
+        }
+    }
+
+    // Even the bare header + question may be too large (for example a very
+    // long question name with a tiny EDNS buffer). Drop non-essential pieces.
+    message.authorities.clear();
+    message.answers.clear();
+    encoded = crate::wire::encode(&message)?;
+    Ok(encoded)
+}
+
+/// Adjusts every TTL in a cached message by the elapsed time.
+pub fn age_message(message: &mut Message, elapsed_secs: u32) {
+    for record in message
+        .answers
+        .iter_mut()
+        .chain(message.authorities.iter_mut())
+        .chain(message.additionals.iter_mut())
+    {
+        decrement_ttl(record, elapsed_secs);
+    }
+}
+
+/// Smallest TTL in a message, if it has any records.
+pub fn message_min_ttl(message: &Message) -> Option<u32> {
+    min_ttl(
+        message
+            .answers
+            .iter()
+            .chain(message.authorities.iter())
+            .chain(message.additionals.iter()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{Name, RecordType};
+    use crate::record;
+
+    fn request() -> Message {
+        let mut message = Message::query();
+        message.metadata.id = 0x1234;
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(
+            Name::from_ascii("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        message
+    }
+
+    #[test]
+    fn rejects_responses() {
+        let mut message = request();
+        message.metadata.message_type = MessageType::Response;
+        assert!(RequestView::new(&message).is_err());
+    }
+
+    #[test]
+    fn rejects_multiple_questions() {
+        let mut message = request();
+        message.add_query(Query::query(
+            Name::from_ascii("example.net.").unwrap(),
+            RecordType::A,
+        ));
+        assert!(RequestView::new(&message).is_err());
+    }
+
+    #[test]
+    fn builds_a_response_with_matching_id_and_question() {
+        let message = request();
+        let view = RequestView::new(&message).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.add_answer(record::a(
+            Name::from_ascii("example.com.").unwrap(),
+            60,
+            "192.0.2.1".parse().unwrap(),
+        ));
+        let bytes = builder.build(Transport::Udp).unwrap();
+        let response = crate::wire::decode(&bytes).unwrap();
+        assert_eq!(response.metadata.id, 0x1234);
+        assert_eq!(response.metadata.message_type, MessageType::Response);
+        assert!(response.metadata.recursion_available);
+        assert_eq!(response.queries.len(), 1);
+        assert_eq!(response.answers.len(), 1);
+    }
+
+    #[test]
+    fn negotiates_edns_payload_size() {
+        let mut message = request();
+        assert_eq!(RequestView::new(&message).unwrap().max_payload(1232), 512);
+
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096);
+        message.set_edns(edns);
+        assert_eq!(RequestView::new(&message).unwrap().max_payload(1232), 1232);
+
+        let mut edns = Edns::new();
+        edns.set_max_payload(600);
+        message.set_edns(edns);
+        assert_eq!(RequestView::new(&message).unwrap().max_payload(1232), 600);
+    }
+
+    #[test]
+    fn truncates_large_udp_responses() {
+        let message = request();
+        let view = RequestView::new(&message).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        for i in 0..100u32 {
+            builder.add_answer(record::txt(
+                Name::from_ascii("example.com.").unwrap(),
+                60,
+                format!("padding-{i}-{}", "x".repeat(40)),
+            ));
+        }
+        let bytes = builder.build(Transport::Udp).unwrap();
+        assert!(bytes.len() <= 512);
+        let response = crate::wire::decode(&bytes).unwrap();
+        assert!(response.metadata.truncation);
+    }
+
+    #[test]
+    fn tcp_responses_are_not_truncated_at_512() {
+        let message = request();
+        let view = RequestView::new(&message).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        for i in 0..100u32 {
+            builder.add_answer(record::txt(
+                Name::from_ascii("example.com.").unwrap(),
+                60,
+                format!("padding-{i}-{}", "x".repeat(40)),
+            ));
+        }
+        let bytes = builder.build(Transport::Tcp).unwrap();
+        assert!(bytes.len() > 512);
+        let response = crate::wire::decode(&bytes).unwrap();
+        assert!(!response.metadata.truncation);
+    }
+}

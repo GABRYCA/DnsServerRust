@@ -1,0 +1,395 @@
+//! `tdns` command-line entry point.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use tdns_core::{
+    auth::AuthService,
+    config::{Config, LogFormat, LoggingConfig},
+    server::DnsServer,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
+use tracing::{error, info};
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tdns",
+    version,
+    about = "TechnitiumDNSRust - a fast, memory-safe DNS server",
+    long_about = None
+)]
+struct Cli {
+    /// Configuration file (TOML).
+    #[arg(short, long, global = true, env = "TDNS_CONFIG")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the DNS server and HTTP API.
+    Serve,
+    /// Validate the configuration file and exit.
+    CheckConfig,
+    /// Write a sample configuration file.
+    ConfigInit {
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the version and build information.
+    Version,
+    /// Query the HTTP health endpoint (used by Docker).
+    Healthcheck {
+        #[arg(long, default_value = "http://127.0.0.1:5380/health")]
+        url: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the Tokio runtime")?;
+    runtime.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Serve => serve(cli.config.as_deref()).await,
+        Command::CheckConfig => {
+            let config = Config::load(cli.config.as_deref())?;
+            println!("configuration is valid");
+            println!("  DNS listeners: {:?}", config.server.listen);
+            println!("  recursion mode: {:?}", config.recursion.mode);
+            println!("  forwarders: {:?}", config.recursion.forwarders);
+            println!("  zones directory: {}", config.zones.dir.display());
+            println!(
+                "  API: {} ({})",
+                config.api.listen,
+                if config.api.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            Ok(())
+        }
+        Command::ConfigInit { force } => {
+            let path = cli.config.unwrap_or_else(|| PathBuf::from("tdns.toml"));
+            if path.exists() && !force {
+                bail!(
+                    "{} already exists; pass --force to overwrite",
+                    path.display()
+                );
+            }
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, Config::sample_toml())
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            println!("wrote sample configuration to {}", path.display());
+            Ok(())
+        }
+        Command::Version => {
+            println!("tdns {}", env!("CARGO_PKG_VERSION"));
+            println!("TechnitiumDNSRust (GPL-3.0-or-later)");
+            Ok(())
+        }
+        Command::Healthcheck { url } => healthcheck(&url).await,
+    }
+}
+
+async fn serve(config_path: Option<&Path>) -> Result<()> {
+    let config = Config::load(config_path)?;
+    let _logging_guard = init_logging(&config.logging)?;
+
+    let api_enabled = config.api.enabled;
+    let api_listen = config.api.listen;
+
+    let auth_init = AuthService::load(&config.api)?;
+    if let Some(password) = &auth_init.generated_password {
+        eprintln!("======================================================================");
+        eprintln!(" Generated admin password: {password}");
+        eprintln!(" Store it safely and change it from the API or with TDNS_ADMIN_PASSWORD.");
+        eprintln!("======================================================================");
+    }
+    let auth = Arc::new(auth_init.service);
+
+    let server = DnsServer::bind(config, auth).await?;
+    let control = Arc::clone(server.control());
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "starting TechnitiumDNSRust"
+    );
+
+    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+    tasks.spawn(async move { server.run().await.map_err(anyhow::Error::from) });
+
+    if api_enabled {
+        let listener = match TcpListener::bind(api_listen).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                control.shutdown().cancel();
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Err(anyhow::anyhow!(error)
+                    .context(format!("cannot bind API listener {api_listen}")));
+            }
+        };
+        info!(address = %api_listen, "HTTP API listening");
+        let control = Arc::clone(&control);
+        tasks.spawn(async move {
+            tdns_api::serve(control, listener)
+                .await
+                .map_err(anyhow::Error::from)
+        });
+    }
+
+    if control.config().zones.auto_reload {
+        let control = Arc::clone(&control);
+        tasks.spawn(async move {
+            let mut last = zone_dir_snapshot(control.zones().dir());
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let current = zone_dir_snapshot(control.zones().dir());
+                if current == last {
+                    continue;
+                }
+                last = current;
+                match control.zones().reload_dir() {
+                    Ok(report) => info!(
+                        loaded = report.loaded,
+                        failed = report.failed.len(),
+                        "zones reloaded from disk"
+                    ),
+                    Err(error) => error!(%error, "zone auto-reload failed"),
+                }
+            }
+        });
+    }
+
+    let refresh = control.config().blocklist.refresh_interval_secs;
+    if control.blocklist().enabled() && refresh > 0 {
+        let control = Arc::clone(&control);
+        tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(refresh));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // The first tick completes immediately; the initial load already
+            // happened during startup.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match control.reload_blocklist().await {
+                    Ok(stats) => info!(
+                        rules = stats.blocked_rules,
+                        errors = stats.errors.len(),
+                        "block list refreshed"
+                    ),
+                    Err(error) => error!(%error, "block list refresh failed"),
+                }
+            }
+        });
+    }
+
+    tokio::select! {
+        _ = shutdown_signal() => {
+            info!("shutdown requested");
+        }
+        joined = tasks.join_next() => {
+            match joined {
+                Some(Ok(Ok(()))) => info!("service stopped"),
+                Some(Ok(Err(error))) => error!(%error, "service stopped with an error"),
+                Some(Err(error)) => error!(%error, "service task failed"),
+                None => {}
+            }
+        }
+    }
+
+    control.shutdown().cancel();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => error!(%error, "service stopped with an error"),
+            Err(error) => error!(%error, "service task failed"),
+        }
+    }
+    info!("stopped");
+    Ok(())
+}
+
+fn init_logging(config: &LoggingConfig) -> Result<Option<WorkerGuard>> {
+    let filter = EnvFilter::try_new(&config.level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let registry = tracing_subscriber::registry().with(filter);
+
+    let (file_writer, guard) = match &config.file {
+        Some(path) => {
+            let (writer, guard) = file_writer(path);
+            (Some(writer), Some(guard))
+        }
+        None => (None, None),
+    };
+
+    match (config.console, file_writer) {
+        (true, Some(writer)) => {
+            if config.format == LogFormat::Json {
+                registry
+                    .with(tracing_subscriber::fmt::layer().json())
+                    .with(tracing_subscriber::fmt::layer().json().with_writer(writer))
+                    .try_init()
+                    .ok();
+            } else {
+                registry
+                    .with(tracing_subscriber::fmt::layer())
+                    .with(tracing_subscriber::fmt::layer().with_writer(writer))
+                    .try_init()
+                    .ok();
+            }
+        }
+        (true, None) => {
+            if config.format == LogFormat::Json {
+                registry
+                    .with(tracing_subscriber::fmt::layer().json())
+                    .try_init()
+                    .ok();
+            } else {
+                registry
+                    .with(tracing_subscriber::fmt::layer())
+                    .try_init()
+                    .ok();
+            }
+        }
+        (false, Some(writer)) => {
+            if config.format == LogFormat::Json {
+                registry
+                    .with(tracing_subscriber::fmt::layer().json().with_writer(writer))
+                    .try_init()
+                    .ok();
+            } else {
+                registry
+                    .with(tracing_subscriber::fmt::layer().with_writer(writer))
+                    .try_init()
+                    .ok();
+            }
+        }
+        (false, None) => {}
+    }
+    Ok(guard)
+}
+
+/// Snapshot of zone files (path, size, mtime) used to detect on-disk changes.
+fn zone_dir_snapshot(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut snapshot: Vec<(PathBuf, u64, u64)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("zone"))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let metadata = entry.metadata().ok()?;
+            let modified = metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            Some((path, metadata.len(), modified))
+        })
+        .collect();
+    snapshot.sort();
+    snapshot
+}
+
+fn file_writer(path: &Path) -> (tracing_appender::non_blocking::NonBlocking, WorkerGuard) {
+    let appender = if path.extension().is_some() {
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tdns.log".into());
+        tracing_appender::rolling::never(directory, filename)
+    } else {
+        tracing_appender::rolling::daily(path, "tdns.log")
+    };
+    tracing_appender::non_blocking(appender)
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(error) => {
+                error!(%error, "cannot install SIGTERM handler; waiting for Ctrl+C");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Minimal HTTP/1.1 health check so the container image needs no curl.
+async fn healthcheck(url: &str) -> Result<()> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("only http:// health URLs are supported, got {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        bail!("health URL has no host: {url}");
+    }
+
+    let exchange = async {
+        let mut stream = TcpStream::connect(authority)
+            .await
+            .with_context(|| format!("cannot connect to {authority}"))?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: tdns-healthcheck\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        stream.flush().await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok::<String, anyhow::Error>(response)
+    };
+
+    let response = tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .map_err(|_| anyhow::anyhow!("health check timed out"))??;
+    let status = response.lines().next().unwrap_or_default();
+    if status.contains(" 200 ") {
+        Ok(())
+    } else {
+        bail!("health check failed: {status}")
+    }
+}

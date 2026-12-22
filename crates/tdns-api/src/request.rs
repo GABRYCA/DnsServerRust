@@ -1,0 +1,200 @@
+//! Request extraction, authentication middleware and security headers.
+
+use std::{
+    convert::Infallible,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
+
+use axum::{
+    Json,
+    extract::{
+        ConnectInfo, FromRequest, FromRequestParts, Request, State, rejection::JsonRejection,
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    middleware::Next,
+    response::Response,
+};
+use serde::de::DeserializeOwned;
+use tdns_core::config::Config;
+
+use crate::{ApiState, error::ApiError};
+
+/// Bearer token presented on an authenticated request.
+#[derive(Debug, Clone)]
+pub struct AuthToken(pub String);
+
+/// Client address, honouring `X-Forwarded-For` only from trusted proxies.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
+
+impl FromRequestParts<ApiState> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(client_ip(parts, state.control().config())))
+    }
+}
+
+/// JSON body extractor that reports rejections as [`ApiError`] JSON.
+#[derive(Debug, Clone, Copy)]
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(ApiError::payload_too_large("request body too large"))
+            }
+            Err(rejection) => Err(ApiError::bad_request(rejection.body_text())),
+        }
+    }
+}
+
+/// The peer address, or the first `X-Forwarded-For` entry when the peer is a
+/// configured trusted proxy.
+fn client_ip(parts: &Parts, config: &Config) -> IpAddr {
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+    if config.api.trusted_proxies.contains(&peer)
+        && let Some(forwarded) = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+    {
+        return forwarded;
+    }
+    peer
+}
+
+/// Extract a bearer token from the `Authorization` header.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Reject requests without a valid session or API token.
+///
+/// Comparison happens inside [`tdns_core::auth::AuthService`], which uses
+/// constant-time checks for the API token. Tokens are never logged.
+pub async fn require_auth(
+    State(state): State<ApiState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let token = bearer_token(request.headers())
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+    if !state.control().auth().authenticate(&token) {
+        return Err(ApiError::unauthorized("invalid or expired token"));
+    }
+    request.extensions_mut().insert(AuthToken(token));
+    Ok(next.run(request).await)
+}
+
+/// Add hardening headers and prevent caching of API responses.
+pub async fn security_headers(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_owned();
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+
+    if path.starts_with("/api") || path == "/metrics" {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+
+    if path == "/" {
+        headers.insert(
+            header::HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+                 style-src 'self' 'unsafe-inline'; connect-src 'self'; \
+                 img-src 'self' data:; base-uri 'none'; form-action 'none'; \
+                 frame-ancestors 'none'",
+            ),
+        );
+    }
+
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+
+    fn parts(peer: &str, forwarded: Option<&str>) -> Parts {
+        let mut builder = Request::builder().uri("/");
+        if let Some(value) = forwarded {
+            builder = builder.header("x-forwarded-for", value);
+        }
+        let request = builder.body(()).expect("request");
+        let (mut parts, _) = request.into_parts();
+        parts
+            .extensions
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().expect("peer")));
+        parts
+    }
+
+    fn ip(value: &str) -> IpAddr {
+        value.parse().expect("ip")
+    }
+
+    #[test]
+    fn forwarded_for_is_ignored_from_untrusted_peers() {
+        let config = Config::default();
+        assert!(config.api.trusted_proxies.is_empty());
+        let parts = parts("127.0.0.1:1234", Some("203.0.113.9"));
+        assert_eq!(client_ip(&parts, &config), ip("127.0.0.1"));
+    }
+
+    #[test]
+    fn forwarded_for_is_honoured_from_trusted_proxies() {
+        let mut config = Config::default();
+        config.api.trusted_proxies = vec![ip("127.0.0.1")];
+        let parts = parts("127.0.0.1:1234", Some("203.0.113.9, 127.0.0.1"));
+        assert_eq!(client_ip(&parts, &config), ip("203.0.113.9"));
+    }
+
+    #[test]
+    fn unparsable_forwarded_for_falls_back_to_peer() {
+        let mut config = Config::default();
+        config.api.trusted_proxies = vec![ip("127.0.0.1")];
+        let parts = parts("127.0.0.1:1234", Some("not-an-ip"));
+        assert_eq!(client_ip(&parts, &config), ip("127.0.0.1"));
+    }
+}

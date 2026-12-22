@@ -1,0 +1,25 @@
+[package]
+name = "tdns-api"
+description = "HTTP API and web console for TechnitiumDNSRust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tdns-core = { workspace = true }
+tdns-proto = { workspace = true }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt"] }
+tower-http = { version = "0.7.1", features = ["trace"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

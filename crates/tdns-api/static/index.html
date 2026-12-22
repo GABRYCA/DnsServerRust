@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TechnitiumDNSRust Console</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0c0f13;
+    --panel: #141a21;
+    --panel-2: #10151b;
+    --border: #232c38;
+    --text: #dde4ec;
+    --muted: #8a97a8;
+    --accent: #5eb1ef;
+    --accent-dim: #1d3a52;
+    --ok: #57c98b;
+    --warn: #e5b567;
+    --danger: #e5646e;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    background: radial-gradient(1200px 500px at 20% -10%, #152234 0%, var(--bg) 55%);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 20px 24px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: .2px; }
+  .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  .version { color: var(--muted); font-weight: 400; font-size: 12px; }
+  main { max-width: 1080px; margin: 0 auto; padding: 8px 24px 40px; }
+  #login-view { display: flex; justify-content: center; padding-top: 8vh; }
+  .panel {
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+  }
+  .login { width: min(420px, 100%); }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  p { margin: 0 0 12px; }
+  .muted { color: var(--muted); }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  input {
+    width: 100%;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 9px 11px;
+    font: inherit;
+    outline: none;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+  button {
+    background: #1a2330;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 13px;
+    font: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button:hover { border-color: #35455a; background: #202b3a; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #06121d; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { color: var(--danger); border-color: #4a2a30; }
+  button.danger:hover { background: #2a171b; }
+  button.ghost { background: transparent; }
+  .login button { width: 100%; margin-top: 12px; }
+  .error { color: var(--danger); min-height: 1.4em; margin: 10px 0 0; font-size: 13px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .card .label { font-size: 11px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); }
+  .card .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .inline { display: flex; gap: 8px; flex: 1; min-width: 240px; }
+  .inline input { flex: 1; }
+  .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+  .panel-head h2 { margin: 0; }
+  .zone-list, .record-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .zone-list li { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .zone-list button.zone { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .zone-list button.zone.active { border-color: var(--accent); color: var(--accent); }
+  .zone-list .muted { font-size: 12px; }
+  .record-list li {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    overflow-wrap: anywhere;
+  }
+  .status-line { min-height: 1.5em; color: var(--muted); font-size: 13px; }
+  .status-line.ok { color: var(--ok); }
+  .status-line.error { color: var(--danger); }
+  .warn { color: var(--warn); }
+  code {
+    display: block;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  #token-box { margin-top: 12px; }
+  #token-box p { margin-bottom: 8px; font-size: 13px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>TechnitiumDNSRust <span class="version" id="version"></span></div>
+  <div class="row" id="session" hidden>
+    <span class="muted" id="uptime"></span>
+    <button class="ghost" id="logout" type="button">Log out</button>
+  </div>
+</header>
+
+<main id="login-view">
+  <form class="panel login" id="login-form">
+    <h1>Admin login</h1>
+    <p class="muted">Sign in with the admin password to manage this server.</p>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required autofocus>
+    <button class="primary" type="submit">Sign in</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</main>
+
+<main id="app-view" hidden>
+  <section class="cards">
+    <div class="card"><span class="label">Queries</span><span class="value" id="stat-queries">&ndash;</span></div>
+    <div class="card"><span class="label">QPS (1m)</span><span class="value" id="stat-qps">&ndash;</span></div>
+    <div class="card"><span class="label">Cache hit ratio</span><span class="value" id="stat-cache">&ndash;</span></div>
+    <div class="card"><span class="label">Blocked</span><span class="value" id="stat-blocked">&ndash;</span></div>
+  </section>
+
+  <section class="panel">
+    <h2>Server</h2>
+    <div class="row">
+      <button id="flush-cache" type="button">Flush cache</button>
+      <button id="reload-blocklist" type="button">Reload blocklist</button>
+      <button id="create-token" type="button">Create API token</button>
+      <span class="muted" id="blocklist-info"></span>
+    </div>
+    <div id="token-box" hidden>
+      <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
+      <code id="token-value"></code>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Zones</h2>
+      <form class="inline" id="create-zone-form">
+        <input id="new-zone" placeholder="example.com" aria-label="New zone name" required>
+        <button class="primary" type="submit">Create zone</button>
+      </form>
+    </div>
+    <ul id="zone-list" class="zone-list"></ul>
+  </section>
+
+  <section class="panel" id="zone-panel" hidden>
+    <div class="panel-head">
+      <h2 id="zone-title">Zone</h2>
+      <div class="row">
+        <button id="export-zone" type="button">Export</button>
+        <button class="danger" id="delete-zone" type="button">Delete zone</button>
+      </div>
+    </div>
+    <ul id="record-list" class="record-list"></ul>
+    <form class="inline" id="add-record-form">
+      <input id="new-record" placeholder="www 300 IN A 192.0.2.1" aria-label="BIND record line" required>
+      <button class="primary" type="submit">Add record</button>
+    </form>
+  </section>
+
+  <p class="status-line" id="message" role="status"></p>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const TOKEN_KEY = 'tdns.token';
+  let token = sessionStorage.getItem(TOKEN_KEY);
+  let selectedZone = null;
+  let statsTimer = null;
+
+  function setMessage(text, kind) {
+    const element = $('message');
+    element.textContent = text || '';
+    element.className = 'status-line' + (kind ? ' ' + kind : '');
+  }
+
+  async function api(path, options) {
+    options = options || {};
+    const headers = Object.assign({}, options.headers);
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+    const response = await fetch(path, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body,
+    });
+    if (response.status === 401 && path !== '/api/login') {
+      signOut('Session expired, sign in again.');
+      throw new Error('Session expired, sign in again');
+    }
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = text; }
+    }
+    if (!response.ok) {
+      let detail = response.statusText;
+      if (data && typeof data === 'object' && typeof data.error === 'string') detail = data.error;
+      else if (typeof data === 'string' && data) detail = data;
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  function formatCount(value) {
+    return new Intl.NumberFormat().format(value || 0);
+  }
+
+  function formatDuration(secs) {
+    secs = Math.max(0, Math.floor(secs || 0));
+    const days = Math.floor(secs / 86400);
+    const hours = Math.floor((secs % 86400) / 3600);
+    const minutes = Math.floor((secs % 3600) / 60);
+    if (days) return days + 'd ' + hours + 'h';
+    if (hours) return hours + 'h ' + minutes + 'm';
+    if (minutes) return minutes + 'm';
+    return secs + 's';
+  }
+
+  function showLogin() {
+    $('login-view').hidden = false;
+    $('app-view').hidden = true;
+    $('session').hidden = true;
+    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+  }
+
+  function showApp() {
+    $('login-view').hidden = true;
+    $('app-view').hidden = false;
+    $('session').hidden = false;
+    refreshAll();
+    if (!statsTimer) statsTimer = setInterval(loadStats, 5000);
+  }
+
+  function signOut(message) {
+    token = null;
+    sessionStorage.removeItem(TOKEN_KEY);
+    selectedZone = null;
+    $('zone-panel').hidden = true;
+    $('token-box').hidden = true;
+    showLogin();
+    $('login-error').textContent = message || '';
+  }
+
+  async function loadHealth() {
+    try {
+      const response = await fetch('/health');
+      if (!response.ok) return;
+      const health = await response.json();
+      $('version').textContent = 'v' + health.version;
+    } catch (_) { /* the console still works without the version badge */ }
+  }
+
+  async function loadStats() {
+    try {
+      const stats = await api('/api/dashboard/stats');
+      $('stat-queries').textContent = formatCount(stats.total_queries);
+      $('stat-qps').textContent = (stats.qps_1m || 0).toFixed(2);
+      const hits = stats.cache ? stats.cache.hits : 0;
+      const misses = stats.cache ? stats.cache.misses : 0;
+      const lookups = hits + misses;
+      $('stat-cache').textContent = lookups ? ((hits / lookups) * 100).toFixed(1) + '%' : '\u2013';
+      $('stat-blocked').textContent = formatCount(stats.blocked_queries);
+      $('uptime').textContent = 'up ' + formatDuration(stats.uptime_secs);
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  }
+
+  async function loadBlocklistInfo() {
+    try {
+      const stats = await api('/api/blocklist');
+      $('blocklist-info').textContent =
+        formatCount(stats.blocked_rules) + ' rules from ' + formatCount(stats.sources) + ' sources';
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  }
+
+  async function loadZones() {
+    try {
+      const zones = await api('/api/zones');
+      const list = $('zone-list');
+      list.replaceChildren();
+      if (!zones.length) {
+        const item = document.createElement('li');
+        item.className = 'muted';
+        item.textContent = 'No zones yet.';
+        list.append(item);
+        return;
+      }
+      for (const zone of zones) {
+        const item = document.createElement('li');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'zone' + (zone.name === selectedZone ? ' active' : '');
+        button.textContent = zone.name;
+        button.addEventListener('click', () => { selectZone(zone.name); });
+        const meta = document.createElement('span');
+        meta.className = 'muted';
+        meta.textContent = zone.kind + ' \u00b7 serial ' + zone.serial + ' \u00b7 ' + zone.records + ' records';
+        item.append(button, meta);
+        list.append(item);
+      }
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  }
+
+  async function selectZone(name) {
+    try {
+      const detail = await api('/api/zones/' + encodeURIComponent(name));
+      selectedZone = name;
+      $('zone-panel').hidden = false;
+      $('zone-title').textContent = detail.name;
+      const list = $('record-list');
+      list.replaceChildren();
+      if (!detail.records.length) {
+        const item = document.createElement('li');
+        item.className = 'muted';
+        item.textContent = 'No records.';
+        list.append(item);
+      } else {
+        for (const record of detail.records) {
+          const item = document.createElement('li');
+          item.textContent = record;
+          list.append(item);
+        }
+      }
+      await loadZones();
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  }
+
+  function refreshAll() {
+    loadStats();
+    loadZones();
+    loadBlocklistInfo();
+  }
+
+  $('login-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    $('login-error').textContent = '';
+    try {
+      const data = await api('/api/login', {
+        method: 'POST',
+        body: JSON.stringify({ password: $('password').value }),
+      });
+      token = data.token;
+      sessionStorage.setItem(TOKEN_KEY, token);
+      $('password').value = '';
+      showApp();
+    } catch (error) {
+      $('login-error').textContent = error.message;
+    }
+  });
+
+  $('logout').addEventListener('click', async () => {
+    try { await api('/api/logout', { method: 'POST' }); } catch (_) { /* token may already be gone */ }
+    signOut();
+  });
+
+  $('flush-cache').addEventListener('click', async () => {
+    try {
+      await api('/api/cache/flush', { method: 'POST' });
+      setMessage('Cache flushed.', 'ok');
+      await loadStats();
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  $('reload-blocklist').addEventListener('click', async () => {
+    try {
+      const stats = await api('/api/blocklist/reload', { method: 'POST' });
+      setMessage('Blocklist reloaded: ' + formatCount(stats.blocked_rules) + ' rules from ' + formatCount(stats.sources) + ' sources.', 'ok');
+      await loadBlocklistInfo();
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  $('create-token').addEventListener('click', async () => {
+    try {
+      const data = await api('/api/auth/token', { method: 'POST' });
+      $('token-box').hidden = false;
+      $('token-value').textContent = data.token;
+      setMessage('API token created. Any previous API token is now invalid.', 'ok');
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  $('create-zone-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    try {
+      await api('/api/zones', {
+        method: 'POST',
+        body: JSON.stringify({ name: $('new-zone').value }),
+      });
+      $('new-zone').value = '';
+      setMessage('Zone created.', 'ok');
+      await loadZones();
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  $('add-record-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!selectedZone) return;
+    try {
+      const result = await api('/api/zones/' + encodeURIComponent(selectedZone) + '/records', {
+        method: 'POST',
+        body: JSON.stringify({ record: $('new-record').value }),
+      });
+      $('new-record').value = '';
+      setMessage('Added ' + result.added + ' record(s).', 'ok');
+      await selectZone(selectedZone);
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  $('export-zone').addEventListener('click', async () => {
+    if (!selectedZone) return;
+    try {
+      const text = await api('/api/zones/' + encodeURIComponent(selectedZone) + '/export');
+      const blob = new Blob([text], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = selectedZone.replace(/\.$/, '') + '.zone';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMessage('Zone exported.', 'ok');
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  $('delete-zone').addEventListener('click', async () => {
+    if (!selectedZone) return;
+    if (!confirm('Delete zone ' + selectedZone + '?')) return;
+    try {
+      await api('/api/zones/' + encodeURIComponent(selectedZone), { method: 'DELETE' });
+      selectedZone = null;
+      $('zone-panel').hidden = true;
+      setMessage('Zone deleted.', 'ok');
+      await loadZones();
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  loadHealth();
+  if (token) showApp(); else showLogin();
+})();
+</script>
+</body>
+</html>
