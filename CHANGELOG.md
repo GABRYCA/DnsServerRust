@@ -55,6 +55,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Admin credentials are stored as Argon2id hashes; tokens as SHA-256 hashes.
 - `$INCLUDE` is rejected in zone text, preventing API-supplied zone data from
   reading arbitrary files.
+- UDP responses honour the client's negotiated EDNS payload (or 512 without
+  EDNS), bounding amplification; DoH shares the global query concurrency limit;
+  TCP connections are capped per client and HTTP connections have a cap and a
+  fixed lifetime.
+- `X-Forwarded-For` is only trusted from configured proxies and is read
+  right-to-left, so client-supplied entries cannot spoof the address used for
+  login lockout or recursion policy.
+- The recursor only uses in-bailiwick glue and only follows CNAMEs whose owner
+  matches the resolved name, and answer/authority/additional sections are
+  filtered before caching.
+- The response cache is bounded by approximate bytes as well as entry count,
+  and remote block-list bodies are streamed with a hard size limit.
+- The AD bit is never set when the server has not validated DNSSEC.
+- Transient UDP/TCP socket errors no longer stop the DNS service.
 
 [Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0

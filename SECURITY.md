@@ -49,6 +49,12 @@ crates.io, and traffic analysis.
 - Encrypted client transports (DoT/DoQ/DoH3): DoH is served over plain HTTP unless a TLS
   terminating reverse proxy is used; DNS over UDP/TCP travels in clear text.
 - TSIG: zone transfers are ACL-gated but not cryptographically authenticated.
+- Per-client DNS rate limiting (RRL/QPM) is not implemented yet; recursion
+  ACLs, concurrency caps and the overall query timeout are the current
+  mitigations. Use a firewall for a public-facing authoritative service.
+- The HTTP listener caps connections, concurrent requests and connection
+  lifetime, but header-read timeouts are best enforced by a reverse proxy when
+  the API is exposed beyond loopback.
 
 ## Hardening defaults
 

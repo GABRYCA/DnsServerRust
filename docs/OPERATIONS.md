@@ -65,6 +65,7 @@ domain = "dns-server"
 listen = ["0.0.0.0:53", "[::]:53"]
 udp_workers = 0                     # 0 = one per CPU
 tcp_max_connections = 1024
+tcp_max_connections_per_ip = 32
 tcp_idle_timeout_secs = 30
 max_udp_payload = 1232
 max_concurrent_queries = 4096
@@ -85,6 +86,7 @@ prefer_ipv6 = false
 [cache]
 enabled = true
 max_entries = 100000
+max_bytes = 268435456               # approximate memory budget
 min_ttl = 0
 max_ttl = 86400
 negative_ttl = 300

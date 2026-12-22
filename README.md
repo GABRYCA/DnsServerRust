@@ -96,7 +96,10 @@ TOML (`tdns.toml`), with `TDNS_*` environment overrides
 [server]
 domain = "dns-server"
 listen = ["0.0.0.0:53", "[::]:53"]
+tcp_max_connections = 1024
+tcp_max_connections_per_ip = 32
 max_udp_payload = 1232
+query_timeout_ms = 10000
 
 [recursion]
 mode = "allowOnlyForPrivateNetworks"   # allow | deny | allowOnlyForPrivateNetworks | useSpecifiedNetworkAcl
@@ -106,6 +109,7 @@ forwarders = []                       # e.g. ["9.9.9.9:53"]; empty = iterate fro
 [cache]
 enabled = true
 max_entries = 100000
+max_bytes = 268435456
 
 [zones]
 dir = "data/zones"
@@ -133,7 +137,8 @@ and reloads atomically. Block lists refresh every `blocklist.refresh_interval_se
 ## API and DoH
 
 The API is bearer-token authenticated (Authorization: Bearer <session-or-api-token>); there are no
-cookies or query-string tokens.
+cookies or query-string tokens. Full reference with request/response examples:
+[docs/API.md](docs/API.md).
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -147,7 +152,8 @@ cookies or query-string tokens.
 | GET | `/api/zones/{zone}/export` | Export a zone file |
 | POST | `/api/zones/{zone}/import` | Import a new zone |
 | POST | `/api/cache/flush` | Flush the response cache |
-| GET/POST | `/api/blocklist`, `/api/blocklist/reload` | Block-list stats / reload |
+| GET | `/api/blocklist` | Block-list stats |
+| POST | `/api/blocklist/reload` | Reload block lists |
 | POST/DELETE | `/api/auth/token` | Create / revoke the API token |
 | POST | `/api/auth/password` | Change the admin password |
 | GET | `/api/dnsClient/resolve?name=&type=` | Resolve through the server pipeline |

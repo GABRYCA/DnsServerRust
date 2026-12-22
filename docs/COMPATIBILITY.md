@@ -80,7 +80,7 @@ Status values:
 | Positive response caching | Implemented | TTL clamped to `min_ttl`/`max_ttl`, aged on read. |
 | Negative caching | Implemented | SOA minimum capped by `negative_ttl`. |
 | Cache key incl. DO/CD flags | Implemented | |
-| Bounded size | Implemented | Moka, `cache.max_entries`. |
+| Bounded size | Implemented | Moka, `cache.max_entries` plus an approximate `cache.max_bytes` weight. |
 | Flush / stats | Implemented | `POST /api/cache/flush`, `GET /api/dashboard/stats`. |
 | Prefetch, serve-stale | Roadmap | |
 

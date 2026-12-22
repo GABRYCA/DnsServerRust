@@ -101,15 +101,16 @@ IXFR falls back to a full AXFR response today; incremental transfer and NOTIFY a
 
 - **Runtime:** tokio, multi-threaded. Each UDP socket is served by `server.udp_workers` receive loops
   (`0` = one per available CPU, clamped to 64); each TCP listener has its own accept loop.
-- **Backpressure:** a `Semaphore` bounds concurrent queries (`server.max_concurrent_queries`, UDP drops
-  the datagram when exhausted) and another bounds TCP connections (`server.tcp_max_connections`).
+- **Backpressure:** a `Semaphore` on `ServerControl` bounds concurrent queries across
+  UDP, TCP and DoH (`server.max_concurrent_queries`; UDP drops the datagram when exhausted) and
+  another bounds TCP connections globally and per client.
 - **Zones:** `ZoneStore` keeps an `RwLock<HashMap<Name, Arc<Zone>>>`. Each `Zone` holds its data in an
   `ArcSwap` snapshot: readers are lock-free, writers serialize on a per-zone `Mutex` and publish a new
   snapshot atomically after writing the zone file.
 - **Block list:** rules live in an `ArcSwap`; a reload builds a complete new rule set and swaps it in,
   so queries never see a partially loaded list.
-- **Cache:** `moka::future::Cache`, bounded by `cache.max_entries`, with per-entry expiry and TTL
-  ageing on read.
+- **Cache:** `moka::future::Cache`, bounded by both `cache.max_entries` and an approximate
+  `cache.max_bytes` weight, with per-entry expiry and TTL ageing on read.
 - **Stats:** atomics only, including a 300-slot ring of per-second counters for QPS.
 - **Shared state:** everything a handler needs is reachable through `Arc<ServerControl>`.
 - **Shutdown:** a `CancellationToken`; `DnsServer::run` aborts the listener tasks when it fires.
@@ -123,7 +124,7 @@ IXFR falls back to a full AXFR response today; incremental transfer and NOTIFY a
 | Upstream trust | The forwarder only accepts responses that match the query ID, question and source socket; malformed or spoofed datagrams are ignored until the deadline. |
 | Admin access | Argon2id password hashes; 256-bit session tokens and API token stored as SHA-256 hashes; session TTL; lockout after repeated failures; bearer-token middleware on every management route. |
 | Untrusted input | All wire parsing goes through hickory-proto; zone files and block lists are parsed with explicit size/rule caps; unknown TOML keys are rejected. |
-| DNSSEC | Not validated. The AD bit is only passed through from upstream when the client signals DNSSEC; DNSSEC records are filtered for clients that did not ask for them. |
+| DNSSEC | Not validated, so the AD bit is never set. DNSSEC records are passed through when the client asks (DO bit) and filtered otherwise. |
 
 Recursion is a policy decision per client address (`ServerControl::recursion_allowed`), not a global
 flag, so a single instance can serve authority publicly while recursing only for LAN clients.
