@@ -245,6 +245,7 @@ impl Zone {
         file: PathBuf,
         kind: ZoneKind,
     ) -> Result<Self> {
+        reject_includes(text)?;
         let origin = expected_origin.map(Name::canonical);
         let (parsed_origin, record_map) = Parser::new(text, path, origin.clone())
             .parse()
@@ -992,11 +993,30 @@ fn unix_serial() -> u32 {
         .as_secs() as u32
 }
 
+/// `$INCLUDE` lets a zone file read arbitrary paths from disk. Zone text can
+/// arrive through the HTTP API, so it is never allowed.
+fn reject_includes(text: &str) -> Result<()> {
+    for (index, line) in text.lines().enumerate() {
+        if line
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("$INCLUDE")
+        {
+            return Err(Error::zone(format!(
+                "$INCLUDE is not allowed (line {})",
+                index + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Parse one or more BIND-format record lines relative to `origin`.
 ///
 /// This is used by the HTTP API to accept records in the same syntax as zone
 /// files, which supports every record type hickory can parse.
 pub fn parse_records(origin: &Name, text: &str) -> Result<Vec<Record>> {
+    reject_includes(text)?;
     let origin = origin.canonical();
     let zone_text = format!("$ORIGIN {origin}\n$TTL 300\n{text}\n");
     let (_, record_map) = Parser::new(&zone_text, None, Some(origin))
@@ -1343,6 +1363,15 @@ ns1.sub IN A 192.0.2.40
     #[test]
     fn parse_records_rejects_empty_input() {
         assert!(parse_records(&name("example.com."), "").is_err());
+    }
+
+    #[test]
+    fn include_directives_are_rejected() {
+        assert!(parse_records(&name("example.com."), "$INCLUDE C:\\Windows\\win.ini").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1.example.com. hostmaster.example.com. 1 3600 600 604800 300\n@ IN NS ns1.example.com.\n$INCLUDE C:\\Windows\\win.ini\n";
+        assert!(store.import(&name("example.com."), text).is_err());
     }
 
     #[test]

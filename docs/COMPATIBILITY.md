@@ -46,6 +46,7 @@ Status values:
 | Stub / forwarder zones | Roadmap | |
 | TSIG-protected transfers | Roadmap | AXFR is ACL-gated but unsigned. |
 | Zone journal / dynamic updates | Roadmap | |
+| `$INCLUDE` in zone files | Not supported | Rejected on purpose: zone text can arrive through the API, and `$INCLUDE` reads arbitrary paths. |
 
 ### DNS service
 
