@@ -36,7 +36,16 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counters.
 - Docker multi-arch image, Compose file, systemd unit, Linux install script and
   GitHub Actions CI/release workflows.
-- `cargo xtask upstream-sync` to track the official Technitium repository.
+- `cargo xtask upstream-sync` to track the official Technitium repository,
+  including the embedded root hints.
+
+### Fixed
+
+- Overall query timeout (`server.query_timeout_ms`) so slow upstreams cannot pin
+  concurrency permits indefinitely.
+- `tdns serve` now stops zone-reload and block-list refresh tasks on shutdown.
+- Zone record changes from the API are applied in one atomic mutation.
+- Concurrent login password verifications are bounded.
 
 ### Security
 
@@ -44,6 +53,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - API binds to loopback by default and requires a bearer token.
 - Zone transfer is denied unless an ACL is configured.
 - Admin credentials are stored as Argon2id hashes; tokens as SHA-256 hashes.
+- `$INCLUDE` is rejected in zone text, preventing API-supplied zone data from
+  reading arbitrary files.
 
 [Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0
