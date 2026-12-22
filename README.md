@@ -182,7 +182,8 @@ cargo bench -p tdns-core --no-run
 
 Unit tests sit next to the code; `crates/tdns-core/tests/server.rs` runs real UDP/TCP queries against
 an ephemeral server, `crates/tdns-api/tests/api.rs` drives the HTTP router, and
-`crates/tdns/tests/cli.rs` covers the CLI.
+`crates/tdns/tests/cli.rs` covers the CLI. Benchmarks and current numbers are in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Project layout
 
