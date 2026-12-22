@@ -14,7 +14,7 @@ pub async fn status(State(state): State<ApiState>) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "domain": config.server.domain,
-        "started_at": control.unix_started_at(),
+        "started_at_unix": control.unix_started_at(),
         "uptime_secs": control.uptime_secs(),
         "listen": config.server.listen,
         "api_listen": config.api.listen,

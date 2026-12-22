@@ -17,7 +17,7 @@ use crate::{ApiState, error::ApiError, request::ApiJson, util::parse_name};
 pub(crate) struct ZoneSummary {
     name: String,
     kind: &'static str,
-    records: usize,
+    record_count: usize,
     serial: u32,
     file: String,
 }
@@ -27,7 +27,7 @@ impl ZoneSummary {
         Self {
             name: info.name.to_string(),
             kind: info.kind.as_str(),
-            records: info.record_count,
+            record_count: info.record_count,
             serial: info.serial,
             file: info.file.display().to_string(),
         }

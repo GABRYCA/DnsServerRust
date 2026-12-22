@@ -44,6 +44,6 @@ pub async fn login(
         .control()
         .auth()
         .login(&body.password, ip)
-        .map_err(|_| ApiError::unauthorized("invalid credentials"))?;
+        .map_err(|error| ApiError::unauthorized(error.to_string()))?;
     Ok(Json(json!({ "status": "ok", "token": token })))
 }

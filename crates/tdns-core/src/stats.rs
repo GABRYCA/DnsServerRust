@@ -210,7 +210,7 @@ impl Stats {
         by_qtype.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 
         StatsSnapshot {
-            started_unix: self.started_unix,
+            started_at_unix: self.started_unix,
             uptime_secs: self.started_at.elapsed().as_secs(),
             total_queries: self.total.load(Ordering::Relaxed),
             blocked_queries: self.blocked.load(Ordering::Relaxed),
@@ -316,7 +316,7 @@ fn rcode_label(rcode: ResponseCode) -> String {
 /// Serializable dashboard snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatsSnapshot {
-    pub started_unix: u64,
+    pub started_at_unix: u64,
     pub uptime_secs: u64,
     pub total_queries: u64,
     pub blocked_queries: u64,
