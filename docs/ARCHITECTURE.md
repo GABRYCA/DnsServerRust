@@ -114,6 +114,9 @@ IXFR falls back to a full AXFR response today; incremental transfer and NOTIFY a
 - **Stats:** atomics only, including a 300-slot ring of per-second counters for QPS.
 - **Shared state:** everything a handler needs is reachable through `Arc<ServerControl>`.
 - **Shutdown:** a `CancellationToken`; `DnsServer::run` aborts the listener tasks when it fires.
+- **HTTP API:** axum over a wrapped listener that caps connections at 1024 with a five-minute
+  absolute lifetime, plus a request concurrency limit; the query semaphore is shared with DNS
+  transports, so unauthenticated DoH cannot bypass backpressure.
 
 ## Security boundaries
 
