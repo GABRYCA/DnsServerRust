@@ -124,7 +124,7 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
     let api_listen = config.api.listen;
 
     let auth_init = AuthService::load(&config.api)?;
-    if let Some(password) = &auth_init.generated_password {
+    if api_enabled && let Some(password) = &auth_init.generated_password {
         eprintln!("======================================================================");
         eprintln!(" Generated admin password: {password}");
         eprintln!(" Store it safely and change it from the API or with TDNS_ADMIN_PASSWORD.");
