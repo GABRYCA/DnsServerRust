@@ -819,39 +819,64 @@ impl ZoneStore {
     }
 
     pub fn add_record(&self, zone: &Name, record: Record) -> Result<()> {
+        self.add_records(zone, std::slice::from_ref(&record))
+            .map(|_| ())
+    }
+
+    /// Add several records in one atomic zone mutation.
+    pub fn add_records(&self, zone: &Name, records: &[Record]) -> Result<usize> {
         let zone = self
             .find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?;
         let origin = zone.origin.clone();
-        if !record.name.is_subdomain_of(&origin) {
-            return Err(Error::zone(format!(
-                "record owner {} is outside zone {origin}",
-                record.name
-            )));
+        for record in records {
+            if !record.name.is_subdomain_of(&origin) {
+                return Err(Error::zone(format!(
+                    "record owner {} is outside zone {origin}",
+                    record.name
+                )));
+            }
+        }
+        if records.is_empty() {
+            return Ok(0);
         }
         zone.mutate(|data| {
-            data.insert(record);
+            for record in records {
+                data.insert(record.clone());
+            }
             Ok(true)
-        })
+        })?;
+        Ok(records.len())
     }
 
     pub fn remove_record(&self, zone: &Name, record: &Record) -> Result<bool> {
+        Ok(self.remove_records(zone, std::slice::from_ref(record))? > 0)
+    }
+
+    /// Remove several records in one atomic zone mutation.
+    pub fn remove_records(&self, zone: &Name, records: &[Record]) -> Result<usize> {
         let zone = self
             .find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?;
-        let mut removed = false;
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
         zone.mutate(|data| {
-            if let Some(types) = data.records.get_mut(&record.name.canonical())
-                && let Some(records) = types.get_mut(&record.record_type())
-            {
-                let before = records.len();
-                records.retain(|existing| existing.data != record.data);
-                removed = records.len() != before;
-                if records.is_empty() {
-                    types.remove(&record.record_type());
+            removed = 0;
+            for record in records {
+                if let Some(types) = data.records.get_mut(&record.name.canonical())
+                    && let Some(records) = types.get_mut(&record.record_type())
+                {
+                    let before = records.len();
+                    records.retain(|existing| existing.data != record.data);
+                    removed += before - records.len();
+                    if records.is_empty() {
+                        types.remove(&record.record_type());
+                    }
                 }
             }
-            Ok(removed)
+            Ok(removed > 0)
         })?;
         Ok(removed)
     }
@@ -1275,6 +1300,39 @@ ns1.sub IN A 192.0.2.40
             .find(|record| record.record_type() == RecordType::SOA)
             .unwrap();
         assert!(store.remove_record(&origin, &soa).is_err());
+    }
+
+    #[test]
+    fn batch_record_updates_are_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+
+        let good = rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap());
+        let second = rr::a(name("api.example.com."), 60, "192.0.2.2".parse().unwrap());
+        let outside = rr::a(name("www.other.com."), 60, "192.0.2.3".parse().unwrap());
+
+        assert!(
+            store
+                .add_records(&origin, &[good.clone(), outside])
+                .is_err()
+        );
+        assert!(
+            !store
+                .records(&origin)
+                .unwrap()
+                .iter()
+                .any(|record| record.name == good.name && record.data == good.data)
+        );
+
+        assert_eq!(
+            store
+                .add_records(&origin, &[good.clone(), second.clone()])
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.remove_records(&origin, &[good, second]).unwrap(), 2);
     }
 
     #[test]

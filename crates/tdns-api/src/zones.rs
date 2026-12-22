@@ -128,10 +128,8 @@ pub async fn add_record(
     let name = parse_name(&zone)?;
     require_zone(&state, &name)?;
     let records = zone::parse_records(&name, &body.record)?;
-    for record in &records {
-        state.control().zones().add_record(&name, record.clone())?;
-    }
-    Ok(Json(json!({ "added": records.len() })))
+    let added = state.control().zones().add_records(&name, &records)?;
+    Ok(Json(json!({ "added": added })))
 }
 
 /// `DELETE /api/zones/{zone}/records`
@@ -143,12 +141,7 @@ pub async fn remove_record(
     let name = parse_name(&zone)?;
     require_zone(&state, &name)?;
     let records = zone::parse_records(&name, &body.record)?;
-    let mut removed = 0;
-    for record in &records {
-        if state.control().zones().remove_record(&name, record)? {
-            removed += 1;
-        }
-    }
+    let removed = state.control().zones().remove_records(&name, &records)?;
     Ok(Json(json!({ "removed": removed })))
 }
 
