@@ -178,6 +178,11 @@ impl ServerControl {
                     timeout_ms = self.config.server.query_timeout_ms,
                     "query timed out"
                 );
+                self.stats.record(
+                    crate::stats::QuerySource::Error,
+                    tdns_proto::dns::ResponseCode::ServFail,
+                    request.question().query_type(),
+                );
                 tdns_proto::message::ResponseBuilder::from_request(
                     request,
                     self.recursion_allowed(peer),
