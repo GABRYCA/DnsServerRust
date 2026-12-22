@@ -53,8 +53,8 @@ On first start an admin password is generated and printed once. Open
 docker compose up -d --build
 ```
 
-The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and 5380/tcp are
-published; `NET_BIND_SERVICE` lets the non-root container bind port 53.
+The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
+`127.0.0.1:5380/tcp` are published; the API is kept on loopback.
 
 ### Ubuntu / Debian (including ARM64)
 

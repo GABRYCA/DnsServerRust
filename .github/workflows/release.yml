@@ -27,52 +27,63 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             binary: tdns
-            cross: false
+            docker: linux/amd64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
             binary: tdns
-            cross: true
+            docker: linux/arm64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             binary: tdns.exe
-            cross: false
+            docker: ""
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             binary: tdns
-            cross: false
+            docker: ""
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             binary: tdns
-            cross: false
+            docker: ""
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.docker }}
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !matrix.docker }}
         with:
           key: ${{ matrix.target }}
-      - name: Install cross
-        if: matrix.cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.docker
+      - uses: docker/setup-buildx-action@v3
+        if: matrix.docker
       - name: Build (native)
-        if: ${{ !matrix.cross }}
+        if: ${{ !matrix.docker }}
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --locked --release -p tdns --bin tdns --target "$TARGET"
-      - name: Build (cross)
-        if: matrix.cross
+      - name: Build (docker, pinned glibc)
+        if: matrix.docker
         shell: bash
         env:
+          PLATFORM: ${{ matrix.docker }}
           TARGET: ${{ matrix.target }}
-        run: cross build --locked --release -p tdns --bin tdns --target "$TARGET"
+        run: |
+          set -euo pipefail
+          rm -rf docker-bin
+          docker buildx build --platform "$PLATFORM" --target binary \
+            --output type=local,dest=docker-bin .
+          mkdir -p "target/$TARGET/release"
+          cp docker-bin/tdns "target/$TARGET/release/tdns"
       - name: Stage package
         shell: bash
         env:
@@ -143,6 +154,7 @@ jobs:
 
   docker:
     name: Docker image
+    needs: [build, release]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -163,9 +175,10 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/gabryca/dnsserverrust
+          flavor: |
+            latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=tag
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - name: Build and push
         uses: docker/build-push-action@v6

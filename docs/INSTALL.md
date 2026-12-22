@@ -18,7 +18,7 @@ The script targets Ubuntu and Debian (systemd). It must run as root.
 
 ```sh
 # Download, inspect, then run (never pipe a remote script straight into sh)
-curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/main/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/master/scripts/install.sh
 less install.sh
 sudo sh install.sh
 ```
@@ -34,7 +34,8 @@ What it does:
 1. Detects `x86_64` or `aarch64` with `uname -m`.
 2. Resolves the release (latest via the GitHub API, or `VERSION`).
 3. Downloads `tdns-<version>-<target>.tar.gz` from GitHub Releases and verifies
-   its SHA-256 checksum when the release publishes one.
+   its SHA-256 checksum (refuses to install unverified unless
+   `ALLOW_UNVERIFIED=1`).
 4. Installs `/usr/local/bin/tdns`.
 5. Creates the `tdns` system user/group (idempotent) and the directories
    `/etc/tdns` (with `zones/`) and `/var/log/tdns`.
@@ -56,10 +57,15 @@ password was configured, the generated password is printed in the startup logs.
 Prerequisites: `curl` or `wget`, `tar`, `sha256sum` (coreutils), `passwd`
 (`useradd`/`groupadd`) and systemd.
 
+Linux release binaries are built in the Debian 12 container, so they require
+glibc **2.36+** (Debian 12+, Ubuntu 23.04+). On older distributions use the
+multi-arch Docker image or build from source.
+
 ## Docker
 
-The image is multi-arch (`linux/amd64`, `linux/arm64`), runs as uid/gid `10001`
-and needs `NET_BIND_SERVICE` to bind port 53.
+The image is multi-arch (`linux/amd64`, `linux/arm64`) and runs as uid/gid `10001`.
+Docker's default `net.ipv4.ip_unprivileged_port_start=0` lets it bind port 53 without
+extra capabilities; the API is published on loopback only.
 
 ### Compose (recommended)
 
@@ -80,8 +86,8 @@ lives in the `tdns-data` volume mounted at `/etc/tdns`.
 docker build -t tdns .
 docker run -d --name tdns \
   --restart unless-stopped \
-  --cap-add NET_BIND_SERVICE \
-  -p 53:53/udp -p 53:53/tcp -p 5380:5380 \
+
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:5380:5380 \
   -v tdns-data:/etc/tdns \
   tdns
 ```
@@ -91,8 +97,8 @@ Or use a published image:
 ```sh
 docker run -d --name tdns \
   --restart unless-stopped \
-  --cap-add NET_BIND_SERVICE \
-  -p 53:53/udp -p 53:53/tcp -p 5380:5380 \
+
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:5380:5380 \
   -v tdns-data:/etc/tdns \
   ghcr.io/gabryca/dnsserverrust:latest
 ```
@@ -123,7 +129,9 @@ Notes for Windows:
 
 - Port 53 is sometimes occupied by another service or by a DNS container.
   Check with `netstat -ano | findstr :53`; if needed change the host side of the
-  mapping (for example `"5353:53/udp"`) and query `127.0.0.1:5353`.
+  mapping (for example `"5353:53/udp"`) and query `127.0.0.1:5353`. To change
+  the port tdns listens on inside the container, set
+  `TDNS_LISTEN=0.0.0.0:5353` and map `53:5353/udp`/`53:5353/tcp`.
 - The `tdns-data` volume stores configuration and zones; it survives
   `docker compose down` and is only removed with `docker compose down -v`.
 - To use the DNS server from Windows itself, point the adapter's DNS at
@@ -192,6 +200,9 @@ sudo install -m 0755 target/release/tdns /usr/local/bin/tdns
 getent group tdns >/dev/null || sudo groupadd --system tdns
 id -u tdns >/dev/null 2>&1 || sudo useradd --system --gid tdns --home-dir /etc/tdns --shell /usr/sbin/nologin tdns
 sudo install -d -m 0750 -o tdns -g tdns /etc/tdns /etc/tdns/zones /var/log/tdns
+sudo /usr/local/bin/tdns config-init --config /etc/tdns/tdns.toml
+sudo chown root:tdns /etc/tdns/tdns.toml && sudo chmod 0640 /etc/tdns/tdns.toml
+# edit /etc/tdns/tdns.toml if port 53 is already in use
 sudo install -m 0644 packaging/systemd/tdns.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now tdns
@@ -200,7 +211,7 @@ sudo systemctl enable --now tdns
 For a development run with logging:
 
 ```sh
-RUST_LOG=debug cargo run -p tdns -- serve --config tdns.toml
+TDNS_LOG_LEVEL=debug cargo run -p tdns -- serve --config tdns.toml
 ```
 
 ## Verifying the install

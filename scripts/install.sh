@@ -106,9 +106,14 @@ download "$URL" "$TMP_DIR/$ARCHIVE" || die "download failed: $URL"
 
 if download "${URL}.sha256" "$TMP_DIR/$ARCHIVE.sha256" 2>/dev/null; then
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found (install coreutils)"
-    (cd "$TMP_DIR" && sha256sum -c "$ARCHIVE.sha256")
+    grep -Eq "[[:space:]]${ARCHIVE}$" "$TMP_DIR/$ARCHIVE.sha256" ||
+        die "checksum file does not cover $ARCHIVE"
+    (cd "$TMP_DIR" && sha256sum --check --strict "$ARCHIVE.sha256") ||
+        die "checksum verification failed for $ARCHIVE"
+elif [ "${ALLOW_UNVERIFIED:-0}" = "1" ]; then
+    warn "no SHA-256 checksum published for $ARCHIVE; installing unverified (ALLOW_UNVERIFIED=1)"
 else
-    warn "no SHA-256 checksum published for $ARCHIVE; skipping verification"
+    die "no SHA-256 checksum published for $ARCHIVE; refusing to install unverified (set ALLOW_UNVERIFIED=1 to override)"
 fi
 
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
@@ -140,7 +145,7 @@ if [ ! -e "$CONFIG_DIR/tdns.toml" ]; then
     cat > "$CONFIG_DIR/tdns.toml" <<'EOF'
 # tdns configuration (TechnitiumDNSRust).
 # Precedence: built-in defaults < this file < TDNS_* environment variables.
-# Full reference: https://github.com/GABRYCA/DnsServerRust/blob/main/docs/OPERATIONS.md
+# Full reference: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/OPERATIONS.md
 
 [server]
 # Identity used in SOA MNAME and the API.
@@ -184,13 +189,14 @@ if command -v systemctl >/dev/null 2>&1; then
     SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     UNIT_SOURCE="$SCRIPT_DIR/../packaging/systemd/tdns.service"
     if [ -f "$UNIT_SOURCE" ]; then
-        install -m 0644 "$UNIT_SOURCE" "$SYSTEMD_DIR/tdns.service"
+        sed "s|/usr/local/bin/tdns|$PREFIX/bin/$BIN_NAME|g" "$UNIT_SOURCE" > "$TMP_DIR/tdns.service"
     else
         info "downloading the systemd unit"
         download "https://raw.githubusercontent.com/${REPO}/${VERSION}/packaging/systemd/tdns.service" \
-            "$TMP_DIR/tdns.service" || die "cannot download the systemd unit"
-        install -m 0644 "$TMP_DIR/tdns.service" "$SYSTEMD_DIR/tdns.service"
+            "$TMP_DIR/tdns.service.upstream" || die "cannot download the systemd unit"
+        sed "s|/usr/local/bin/tdns|$PREFIX/bin/$BIN_NAME|g" "$TMP_DIR/tdns.service.upstream" > "$TMP_DIR/tdns.service"
     fi
+    install -m 0644 "$TMP_DIR/tdns.service" "$SYSTEMD_DIR/tdns.service"
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
     else

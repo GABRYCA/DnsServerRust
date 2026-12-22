@@ -8,12 +8,11 @@
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 -t tdns .
 #
-# The server runs as uid/gid 10001. Binding UDP/TCP port 53 as a non-root user
-# requires the NET_BIND_SERVICE capability:
-#
-#   docker run --cap-add=NET_BIND_SERVICE ...
-#
-# or publish an unprivileged container port instead (e.g. -p 5353:53/udp).
+# The server runs as uid/gid 10001. Docker normally allows non-root processes to
+# bind port 53 (net.ipv4.ip_unprivileged_port_start=0), so no capability is
+# needed. If your runtime restricts privileged ports, set
+# `--sysctl net.ipv4.ip_unprivileged_port_start=0`, or make tdns listen on a
+# high port and map it (TDNS_LISTEN=0.0.0.0:5353 with -p 53:5353/udp).
 
 FROM rust:1.100-bookworm AS builder
 
@@ -87,7 +86,7 @@ RUN set -eux; \
 # Seed configuration. A named volume mounted at /etc/tdns is initialised with
 # this file on first use; every TDNS_* environment variable overrides it.
 RUN set -eux; \
-    mkdir -p /etc/tdns/zones; \
+    mkdir -p /etc/tdns/zones /var/log/tdns; \
     printf '%s\n' \
       '# tdns configuration. See docs/OPERATIONS.md; TDNS_* env vars override this file.' \
       '[server]' \
@@ -106,7 +105,7 @@ RUN set -eux; \
       'level = "info"' \
       'console = true' \
       > /etc/tdns/tdns.toml; \
-    chown -R tdns:tdns /etc/tdns
+    chown -R tdns:tdns /etc/tdns /var/log/tdns
 
 COPY --from=builder /out/tdns /usr/local/bin/tdns
 
@@ -124,3 +123,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["tdns", "healthcheck", "--url", "http://127.0.0.1:5380/health"]
 
 ENTRYPOINT ["/usr/local/bin/tdns", "serve", "--config", "/etc/tdns/tdns.toml"]
+
+# Binary export stage used by the release workflow:
+#   docker buildx build --platform linux/arm64 --target binary --output type=local,dest=out .
+FROM scratch AS binary
+COPY --from=builder /out/tdns /tdns

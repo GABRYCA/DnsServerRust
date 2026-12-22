@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     tags: ["v*"]
   pull_request:
 
@@ -82,6 +82,7 @@ jobs:
 
   docker:
     name: Docker (linux/amd64, linux/arm64)
+    needs: [fmt, msrv, clippy, test, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -103,17 +104,17 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/gabryca/dnsserverrust
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=branch
-            type=ref,event=tag
             type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-      - name: Build (push on main/tags)
+      - name: Build (push on master only)
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |

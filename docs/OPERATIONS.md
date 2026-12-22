@@ -25,8 +25,9 @@ This document covers deploying, configuring and running TechnitiumDNSRust
 Outbound connections are also needed for recursion, forwarders, block lists and
 DNS-over-TLS/HTTPS upstreams (typically 53, 853 and 443).
 
-Binding port 53 as a non-root user requires `CAP_NET_BIND_SERVICE`. Both the
-systemd unit and the container image are set up for this.
+Binding port 53 as a non-root user on a host requires `CAP_NET_BIND_SERVICE`
+(the systemd unit provides it). Docker normally sets
+`net.ipv4.ip_unprivileged_port_start=0`, so the container needs no capability.
 
 ## Files and directories
 
@@ -172,8 +173,8 @@ docker compose logs -f tdns
 docker compose down            # keeps the tdns-data volume
 ```
 
-`docker-compose.yml` publishes 53/udp, 53/tcp and 5380/tcp, mounts the
-`tdns-data` volume at `/etc/tdns`, adds `NET_BIND_SERVICE` and defines the health
+`docker-compose.yml` publishes 53/udp, 53/tcp and `127.0.0.1:5380/tcp`, mounts the
+`tdns-data` volume at `/etc/tdns`, drops all capabilities and defines the health
 check. Set `TDNS_ADMIN_PASSWORD` in the `environment` section (or let tdns
 generate one) before exposing the API.
 
@@ -182,8 +183,8 @@ generate one) before exposing the API.
 ```sh
 docker run -d --name tdns \
   --restart unless-stopped \
-  --cap-add NET_BIND_SERVICE \
-  -p 53:53/udp -p 53:53/tcp -p 5380:5380 \
+
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:5380:5380 \
   -v tdns-data:/etc/tdns \
   ghcr.io/gabryca/dnsserverrust:latest
 ```
@@ -218,6 +219,11 @@ The unit is in `packaging/systemd/tdns.service` and is installed by
 
 ```sh
 sudo install -m 0755 target/release/tdns /usr/local/bin/tdns
+getent group tdns >/dev/null || sudo groupadd --system tdns
+id -u tdns >/dev/null 2>&1 || sudo useradd --system --gid tdns --home-dir /etc/tdns --shell /usr/sbin/nologin tdns
+sudo install -d -m 0750 -o tdns -g tdns /etc/tdns /etc/tdns/zones /var/log/tdns
+sudo /usr/local/bin/tdns config-init --config /etc/tdns/tdns.toml
+sudo chown root:tdns /etc/tdns/tdns.toml && sudo chmod 0640 /etc/tdns/tdns.toml
 sudo install -m 0644 packaging/systemd/tdns.service /etc/systemd/system/tdns.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now tdns
@@ -225,7 +231,7 @@ sudo systemctl enable --now tdns
 
 The unit runs as `User=tdns` / `Group=tdns`, grants only
 `CAP_NET_BIND_SERVICE` (both bounding and ambient), and uses `ProtectSystem=strict`
-with `ReadWritePaths=/etc/tdns /var/log/tdns`. It restarts on failure and allows
+with `LogsDirectory=tdns` and `ReadWritePaths=/etc/tdns`. It restarts on failure and allows
 65536 open file descriptors.
 
 Useful commands:
@@ -239,9 +245,12 @@ systemctl cat tdns
 
 ## Permissions
 
-- **Port 53:** `CAP_NET_BIND_SERVICE` is required for a non-root process. The
-  systemd unit uses `AmbientCapabilities`; Docker uses `--cap-add`. Do not set
-  file capabilities on the binary as well.
+- **Port 53:** `CAP_NET_BIND_SERVICE` is required for a non-root process on a
+  host. The systemd unit uses `AmbientCapabilities`. Docker normally sets
+  `net.ipv4.ip_unprivileged_port_start=0`, so the container binds 53 without
+  capabilities; if your runtime does not, add
+  `--sysctl net.ipv4.ip_unprivileged_port_start=0` or make tdns listen on a
+  high port. Do not set file capabilities on the binary as well.
 - **Host files:** `/etc/tdns` is `0750 tdns:tdns`, `tdns.toml` is
   `0640 root:tdns`, `auth.json` is `0600` and written by tdns.
 - **Container:** uid/gid `10001`. The named volume is seeded from the image
@@ -333,8 +342,8 @@ sudo systemctl start tdns
   `docker pull --platform linux/arm64 ghcr.io/gabryca/dnsserverrust:latest`.
 - `scripts/install.sh` detects `aarch64`/`arm64` and downloads the
   `aarch64-unknown-linux-gnu` release archive.
-- Release binaries are linked against glibc. Very old distributions may need
-  the container image or a build from source.
+- Release binaries are linked against glibc 2.36 (Debian 12). Older
+  distributions need the container image or a build from source.
 - Building locally on ARM64 is native and fast. Building `linux/amd64` from an
   ARM64 host (or the reverse) uses QEMU emulation and is much slower:
   `docker buildx build --platform linux/arm64 -t tdns:arm64 .`
@@ -361,9 +370,11 @@ other resolver or disable the systemd-resolved stub listener
 
 - systemd: make sure the unit is the one from this repository
   (`systemctl cat tdns | grep Capability`).
-- Docker: add `cap_add: [NET_BIND_SERVICE]` or run with
-  `--cap-add NET_BIND_SERVICE`.
-- Alternatively publish a high port: `-p 5353:53/udp`.
+- Docker: Docker normally allows unprivileged binding to 53. If not, run with
+  `--sysctl net.ipv4.ip_unprivileged_port_start=0`.
+- Alternatively keep the host mapping on 53 and change the *container* port:
+  `TDNS_LISTEN=0.0.0.0:5353` with `-p 53:5353/udp -p 53:5353/tcp` (changing only
+  the host side of `-p` is not enough).
 
 ### API unreachable (connection refused)
 
@@ -378,7 +389,7 @@ other resolver or disable the systemd-resolved stub listener
 sudo systemctl stop tdns
 sudo mv /etc/tdns/auth.json /etc/tdns/auth.json.bak
 sudo systemctl start tdns   # a new password is generated and logged
-# or: TDNS_ADMIN_PASSWORD="new password" in the unit environment
+# or add Environment=TDNS_ADMIN_PASSWORD=... via: sudo systemctl edit tdns
 ```
 
 ### Container restarts or is unhealthy

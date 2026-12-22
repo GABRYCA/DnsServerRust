@@ -11,12 +11,15 @@ Type=simple
 User=tdns
 Group=tdns
 WorkingDirectory=/etc/tdns
+ExecStartPre=/usr/local/bin/tdns check-config --config /etc/tdns/tdns.toml
 ExecStart=/usr/local/bin/tdns serve --config /etc/tdns/tdns.toml
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
 LimitNOFILE=65536
 UMask=0027
+LogsDirectory=tdns
+LogsDirectoryMode=0750
 
 # Binding UDP/TCP 53 unprivileged needs exactly this capability.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -27,7 +30,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/etc/tdns /var/log/tdns
+ReadWritePaths=/etc/tdns
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectClock=yes

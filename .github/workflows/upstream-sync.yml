@@ -30,8 +30,10 @@ jobs:
       - name: Create or update pull request
         uses: peter-evans/create-pull-request@v7
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          base: main
+          # A PAT/App token is needed if the PR should trigger CI (events from
+          # GITHUB_TOKEN do not). Falls back to GITHUB_TOKEN.
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          base: master
           branch: chore/upstream-sync
           delete-branch: true
           title: "chore: sync upstream Technitium DNS Server"
@@ -45,5 +47,6 @@ jobs:
 
             - Updates `upstream.lock.json`
             - Updates `docs/upstream-changes.md`
+            - Refreshes `crates/tdns-core/assets/root.hints`
 
             Review the diff before merging.
