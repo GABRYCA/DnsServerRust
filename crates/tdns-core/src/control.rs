@@ -165,8 +165,28 @@ impl ServerControl {
     }
 
     /// Full query pipeline, shared by the DNS transports and DoH.
+    ///
+    /// The whole resolution is bounded by `server.query_timeout_ms` so a slow
+    /// or malicious upstream cannot pin a concurrency permit indefinitely.
     pub async fn resolve(&self, request: &RequestView<'_>, peer: IpAddr) -> Message {
-        crate::pipeline::resolve(self, request, peer).await
+        let budget = std::time::Duration::from_millis(self.config.server.query_timeout_ms.max(1));
+        match tokio::time::timeout(budget, crate::pipeline::resolve(self, request, peer)).await {
+            Ok(message) => message,
+            Err(_) => {
+                warn!(
+                    qname = %request.question().name(),
+                    timeout_ms = self.config.server.query_timeout_ms,
+                    "query timed out"
+                );
+                tdns_proto::message::ResponseBuilder::from_request(
+                    request,
+                    self.recursion_allowed(peer),
+                )
+                .with_max_payload(self.config.server.max_udp_payload)
+                .rcode(tdns_proto::dns::ResponseCode::ServFail)
+                .message()
+            }
+        }
     }
 
     pub fn unix_started_at(&self) -> u64 {

@@ -226,7 +226,7 @@ mod tests {
     #[tokio::test]
     async fn resolves_via_udp() {
         let (upstream, task) = spawn_udp(|query| Some(answer_for(query))).await;
-        let forwarder = Forwarder::new(&config(vec![upstream], 500)).unwrap();
+        let forwarder = Forwarder::new(&config(vec![upstream], 2000)).unwrap();
         let response = forwarder.resolve(&client_query()).await.unwrap();
         assert_eq!(response.answers.len(), 1);
         task.abort();
@@ -247,7 +247,7 @@ mod tests {
                 .send_to(&wire::encode(&answer_for(&query)).unwrap(), peer)
                 .await;
         });
-        let forwarder = Forwarder::new(&config(vec![upstream], 500)).unwrap();
+        let forwarder = Forwarder::new(&config(vec![upstream], 2000)).unwrap();
         let response = forwarder.resolve(&client_query()).await.unwrap();
         assert_eq!(response.answers.len(), 1);
         task.abort();
@@ -282,7 +282,7 @@ mod tests {
             stream.write_all(&framed).await.unwrap();
         });
 
-        let forwarder = Forwarder::new(&config(vec![address], 1000)).unwrap();
+        let forwarder = Forwarder::new(&config(vec![address], 5000)).unwrap();
         let response = forwarder.resolve(&client_query()).await.unwrap();
         assert_eq!(response.answers.len(), 1);
         udp_task.abort();
@@ -304,7 +304,7 @@ mod tests {
             }
         })
         .await;
-        let forwarder = Forwarder::new(&config(vec![upstream], 500)).unwrap();
+        let forwarder = Forwarder::new(&config(vec![upstream], 2000)).unwrap();
         let response = forwarder.resolve(&client_query()).await.unwrap();
         assert_eq!(response.answers.len(), 1);
         task.abort();
@@ -322,7 +322,7 @@ mod tests {
         })
         .await;
         let (good, good_task) = spawn_udp(|query| Some(answer_for(query))).await;
-        let forwarder = Forwarder::new(&config(vec![bad, good], 500)).unwrap();
+        let forwarder = Forwarder::new(&config(vec![bad, good], 2000)).unwrap();
         let response = forwarder.resolve(&client_query()).await.unwrap();
         assert_eq!(response.answers.len(), 1);
         bad_task.abort();

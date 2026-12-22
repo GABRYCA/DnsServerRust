@@ -9,6 +9,7 @@ tcp_max_connections = 1024
 tcp_idle_timeout_secs = 30
 max_udp_payload = 1232
 max_concurrent_queries = 4096
+query_timeout_ms = 10000
 
 [recursion]
 mode = "allowOnlyForPrivateNetworks"

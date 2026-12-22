@@ -62,6 +62,9 @@ impl Config {
         if let Some(value) = env_str("TDNS_MAX_UDP_PAYLOAD") {
             self.server.max_udp_payload = parse_value(&value, "TDNS_MAX_UDP_PAYLOAD")?;
         }
+        if let Some(value) = env_str("TDNS_QUERY_TIMEOUT_MS") {
+            self.server.query_timeout_ms = parse_value(&value, "TDNS_QUERY_TIMEOUT_MS")?;
+        }
         if let Some(value) = env_str("TDNS_RECURSION") {
             self.recursion.mode = RecursionMode::from_str(&value)
                 .map_err(|err| Error::Config(format!("TDNS_RECURSION: {err}")))?;
@@ -118,6 +121,11 @@ impl Config {
                 "server.tcp_max_connections must be greater than zero".into(),
             ));
         }
+        if self.server.query_timeout_ms == 0 {
+            return Err(Error::Config(
+                "server.query_timeout_ms must be greater than zero".into(),
+            ));
+        }
         if self.recursion.mode == RecursionMode::UseSpecifiedNetworkAcl {
             NetworkAcl::parse(&self.recursion.network_acl)?;
         }
@@ -165,6 +173,8 @@ pub struct ServerConfig {
     pub max_udp_payload: u16,
     /// Upper bound on queries processed concurrently.
     pub max_concurrent_queries: usize,
+    /// Overall time budget for resolving one client query.
+    pub query_timeout_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -180,6 +190,7 @@ impl Default for ServerConfig {
             tcp_idle_timeout_secs: 30,
             max_udp_payload: 1232,
             max_concurrent_queries: 4096,
+            query_timeout_ms: 10_000,
         }
     }
 }
