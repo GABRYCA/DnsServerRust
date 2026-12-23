@@ -57,6 +57,7 @@
 
 use std::{
     collections::HashSet,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -197,6 +198,133 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Version of the durable cluster state file.
+pub const CLUSTER_STATE_VERSION: u32 = 1;
+
+/// Default location of the durable cluster state file.
+pub const DEFAULT_CLUSTER_STATE_FILE: &str = "data/cluster-state.json";
+
+/// Durable record of this node's cluster role.
+///
+/// The state file is the record of a promotion or a step-down: at startup it
+/// overrides `[cluster] role` and `primary_url`. Writes are atomic (temporary
+/// file plus rename) with 0600 permissions and happen only when a field
+/// actually changed. It carries no secret today, but it names cluster peers,
+/// so it is kept private anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterState {
+    pub version: u32,
+    pub role: ClusterRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_url: Option<String>,
+    /// Bumped on every change, so observers can detect a transition even
+    /// when the role returns to a previous value.
+    pub generation: u64,
+    /// Unix time of the last change (0 when never persisted).
+    pub updated_unix: u64,
+}
+
+impl ClusterState {
+    /// The state described by the configuration, used when no state file
+    /// exists yet.
+    pub fn from_config(cfg: &ClusterConfig) -> Self {
+        Self {
+            version: CLUSTER_STATE_VERSION,
+            role: cfg.role,
+            primary_url: cfg.primary_url.clone(),
+            generation: 0,
+            updated_unix: 0,
+        }
+    }
+
+    /// Where the state of this node is persisted.
+    pub fn path(cfg: &ClusterConfig) -> PathBuf {
+        cfg.state_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CLUSTER_STATE_FILE))
+    }
+
+    /// Read the state file, or `None` when it does not exist.
+    ///
+    /// An unreadable or malformed file is an error: silently falling back to
+    /// the configured role could turn a demoted primary back into one.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Error::Config(format!(
+                    "cannot read cluster state {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let state: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            Error::Config(format!("invalid cluster state {}: {error}", path.display()))
+        })?;
+        if state.version > CLUSTER_STATE_VERSION {
+            return Err(Error::Config(format!(
+                "cluster state {} has version {}, newer than supported ({CLUSTER_STATE_VERSION})",
+                path.display(),
+                state.version
+            )));
+        }
+        Ok(Some(state))
+    }
+
+    /// Persist the state atomically, unless the file already holds exactly it.
+    /// Returns whether the file was written.
+    pub fn save(&self, path: &Path) -> Result<bool> {
+        match Self::load(path) {
+            Ok(Some(existing)) if existing == *self => return Ok(false),
+            Ok(_) => {}
+            // Replace an unreadable file: refusing would brick the node.
+            Err(error) => warn!(%error, "replacing unreadable cluster state file"),
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|error| Error::Config(format!("cannot serialize cluster state: {error}")))?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut handle = options.open(&temp)?;
+            use std::io::Write;
+            handle.write_all(&json)?;
+            handle.sync_all()?;
+        }
+        std::fs::rename(&temp, path).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            Error::Config(format!(
+                "cannot write cluster state {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(true)
+    }
+
+    /// The successor state of a role and/or primary URL change.
+    pub fn transition(&self, role: ClusterRole, primary_url: Option<String>) -> Self {
+        Self {
+            version: CLUSTER_STATE_VERSION,
+            role,
+            primary_url,
+            generation: self.generation.wrapping_add(1),
+            updated_unix: unix_now(),
+        }
+    }
 }
 
 /// Export the current configuration of `control` as a snapshot.
@@ -501,8 +629,8 @@ fn http_client() -> ClusterResult<reqwest::Client> {
         .map_err(ClusterError::Client)
 }
 
-fn primary_base(cfg: &ClusterConfig) -> ClusterResult<&str> {
-    let url = cfg.primary_url.as_deref().ok_or_else(|| {
+fn primary_base(url: Option<&str>) -> ClusterResult<&str> {
+    let url = url.ok_or_else(|| {
         ClusterError::Config("cluster.primary_url is required on a secondary".into())
     })?;
     let url = url.trim().trim_end_matches('/');
@@ -530,16 +658,19 @@ fn authed(client: &reqwest::Client, url: &str, cfg: &ClusterConfig) -> reqwest::
 
 /// Pull the primary's configuration once.
 ///
-/// `last_hash` is the hash of the snapshot already applied (kept by the
-/// caller across calls); it is sent as `If-None-Match`, so an unchanged
-/// primary answers `304 Not Modified` without transferring anything.
-/// Returns the outcome and the current configuration hash.
+/// The primary URL comes from the live cluster state (a step-down or an
+/// `updatePrimary` changes it without a restart); `cfg` supplies the shared
+/// cluster token. `last_hash` is the hash of the snapshot already applied
+/// (kept by the caller across calls); it is sent as `If-None-Match`, so an
+/// unchanged primary answers `304 Not Modified` without transferring
+/// anything. Returns the outcome and the current configuration hash.
 pub async fn sync_once(
     control: &ServerControl,
     cfg: &ClusterConfig,
     last_hash: Option<&str>,
 ) -> ClusterResult<(SyncOutcome, Option<String>)> {
-    let base = primary_base(cfg)?;
+    let primary_url = control.cluster_primary_url();
+    let base = primary_base(primary_url.as_deref())?;
     let client = http_client()?;
 
     let url = state_url(base);
@@ -645,17 +776,17 @@ pub async fn sync_once(
 
 /// One heartbeat: `GET /api/cluster/state`, body discarded. A failure only
 /// means the primary is unreachable right now.
-async fn send_heartbeat(client: &reqwest::Client, cfg: &ClusterConfig) -> ClusterResult<()> {
-    let base = primary_base(cfg)?;
+async fn send_heartbeat(client: &reqwest::Client, control: &ServerControl) -> ClusterResult<()> {
+    let primary_url = control.cluster_primary_url();
+    let base = primary_base(primary_url.as_deref())?;
     let url = state_url(base);
-    let response =
-        authed(client, &url, cfg)
-            .send()
-            .await
-            .map_err(|source| ClusterError::Request {
-                url: url.clone(),
-                source,
-            })?;
+    let response = authed(client, &url, &control.config().cluster)
+        .send()
+        .await
+        .map_err(|source| ClusterError::Request {
+            url: url.clone(),
+            source,
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(ClusterError::Http { status, url });
@@ -674,10 +805,10 @@ impl ServerControl {
     /// the cluster is enabled with the secondary role.
     pub async fn run_cluster_sync(self: Arc<Self>) {
         let cfg = self.config().cluster.clone();
-        if !cfg.enabled || cfg.role != ClusterRole::Secondary {
+        if !cfg.enabled || self.cluster_role() != ClusterRole::Secondary {
             return;
         }
-        if cfg.primary_url.is_none() {
+        if self.cluster_primary_url().is_none() {
             warn!(
                 "cluster is enabled as secondary but cluster.primary_url is missing; not syncing"
             );
@@ -698,7 +829,7 @@ impl ServerControl {
         let mut next_poll = Instant::now();
         let mut next_heartbeat = Instant::now() + heartbeat_interval;
         info!(
-            primary = cfg.primary_url.as_deref().unwrap_or_default(),
+            primary = self.cluster_primary_url().unwrap_or_default(),
             "cluster sync started (secondary)"
         );
 
@@ -734,7 +865,7 @@ impl ServerControl {
                         + if retry { Duration::from_secs(60) } else { poll_interval };
                 }
                 _ = tokio::time::sleep_until(next_heartbeat) => {
-                    if let Err(error) = send_heartbeat(&client, &cfg).await {
+                    if let Err(error) = send_heartbeat(&client, &self).await {
                         warn!(%error, "cluster heartbeat failed");
                     }
                     next_heartbeat = Instant::now() + heartbeat_interval;
@@ -1068,5 +1199,82 @@ mod tests {
         reloaded.load_dir().unwrap();
         assert!(reloaded.find_zone(&managed).unwrap().meta().cluster_managed);
         assert!(!reloaded.find_zone(&local).unwrap().meta().cluster_managed);
+    }
+
+    #[test]
+    fn cluster_state_roundtrip_and_writes_only_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster-state.json");
+        let state = ClusterState::from_config(&ClusterConfig::default());
+        assert_eq!(state.role, ClusterRole::Primary);
+        assert_eq!(state.generation, 0);
+
+        // The first save creates the file; saving the same state again does
+        // not touch it.
+        assert!(state.save(&path).unwrap());
+        assert!(!state.save(&path).unwrap());
+        assert_eq!(ClusterState::load(&path).unwrap(), Some(state.clone()));
+
+        // A transition bumps the generation and is persisted.
+        let next = state.transition(ClusterRole::Secondary, Some("http://127.0.0.1:5380".into()));
+        assert_eq!(next.generation, state.generation + 1);
+        assert!(next.updated_unix > 0);
+        assert!(next.save(&path).unwrap());
+        let loaded = ClusterState::load(&path).unwrap().unwrap();
+        assert_eq!(loaded.role, ClusterRole::Secondary);
+        assert_eq!(loaded.primary_url.as_deref(), Some("http://127.0.0.1:5380"));
+
+        // A missing file is not an error; a corrupt one is.
+        assert_eq!(
+            ClusterState::load(&dir.path().join("missing.json")).unwrap(),
+            None
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(ClusterState::load(&path).is_err());
+    }
+
+    #[test]
+    fn cluster_state_file_overrides_the_configured_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = ClusterConfig {
+            enabled: true,
+            role: ClusterRole::Primary,
+            state_file: Some(dir.path().join("cluster-state.json")),
+            ..ClusterConfig::default()
+        };
+        let persisted = ClusterState::from_config(&cluster)
+            .transition(ClusterRole::Secondary, Some("http://127.0.0.1:5380".into()));
+        persisted.save(&ClusterState::path(&cluster)).unwrap();
+
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.recursion.mode = RecursionMode::Deny;
+        config.cluster = cluster;
+        let auth = Arc::new(AuthService::load(&config.api).unwrap().service);
+        let control = ServerControl::new(config, auth).unwrap();
+
+        // The file wins over the configured primary role.
+        assert_eq!(control.cluster_role(), ClusterRole::Secondary);
+        assert_eq!(
+            control.cluster_primary_url().as_deref(),
+            Some("http://127.0.0.1:5380")
+        );
+        assert_eq!(
+            control.effective_config().cluster.role,
+            ClusterRole::Secondary
+        );
+
+        // A runtime transition is published and persisted.
+        let next = control
+            .cluster_state()
+            .transition(ClusterRole::Primary, None);
+        assert!(control.set_cluster_state(next.clone()).unwrap());
+        assert!(!control.set_cluster_state(next.clone()).unwrap());
+        assert_eq!(control.cluster_role(), ClusterRole::Primary);
+        assert_eq!(
+            ClusterState::load(&ClusterState::path(&control.config().cluster)).unwrap(),
+            Some(next)
+        );
     }
 }

@@ -146,7 +146,8 @@ pub async fn enforce_secondary_read_only(
 ) -> Result<Response, ApiError> {
     use tdns_core::config::ClusterRole;
 
-    let config = state.control().config();
+    let control = state.control();
+    let config = control.config();
     let cluster = &config.cluster;
     let mutating = matches!(
         *request.method(),
@@ -155,15 +156,17 @@ pub async fn enforce_secondary_read_only(
             | axum::http::Method::PATCH
             | axum::http::Method::DELETE
     );
+    // The role is read from the runtime state: a promotion or step-down
+    // takes effect without a restart.
     if cluster.enabled
-        && cluster.role == ClusterRole::Secondary
+        && control.cluster_role() == ClusterRole::Secondary
         && cluster.secondary_read_only
         && mutating
     {
         let path = request.uri().path();
         let node_local = matches!(
             path,
-            "/api/logout" | "/api/auth/token" | "/api/auth/password"
+            "/api/logout" | "/api/auth/token" | "/api/auth/password" | "/api/cluster/promote"
         );
         if !node_local {
             return Err(ApiError::conflict(

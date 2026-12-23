@@ -1426,6 +1426,20 @@ pub struct ClusterConfig {
     /// Required on an enabled secondary and ignored on a primary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_url: Option<String>,
+    /// Durable cluster state file. It records the role and primary URL after
+    /// a promotion or a step-down and, when present, overrides `role` and
+    /// `primary_url` at startup. Defaults to `data/cluster-state.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_file: Option<PathBuf>,
+    /// This node's own API base URL, e.g. `https://dns2.example:5380`. It is
+    /// announced to the former primary when this node is promoted, and to the
+    /// secondaries when a primary steps down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_url: Option<String>,
+    /// API base URLs of the secondary nodes. A primary pushes cluster
+    /// notifications (and a new primary URL after a step-down) to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_urls: Vec<String>,
     /// Informational cluster name in v1; it is not used for discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_domain: Option<String>,
@@ -1472,6 +1486,9 @@ impl Default for ClusterConfig {
             enabled: false,
             role: ClusterRole::Primary,
             primary_url: None,
+            state_file: None,
+            self_url: None,
+            secondary_urls: Vec::new(),
             cluster_domain: None,
             poll_interval_secs: 900,
             heartbeat_interval_secs: 30,
@@ -1518,6 +1535,12 @@ impl ClusterConfig {
             // A dormant secondary may keep an incomplete or stale URL.
             return Ok(());
         }
+        if let Some(url) = &self.self_url {
+            validate_api_url("cluster.self_url", url)?;
+        }
+        for url in &self.secondary_urls {
+            validate_api_url("cluster.secondary_urls", url)?;
+        }
         if self.zone_sync == ClusterZoneSync::Catalog {
             if self.catalog_zone_name().is_none() {
                 return Err(Error::Config(
@@ -1537,23 +1560,23 @@ impl ClusterConfig {
                 "cluster.primary_url is required when cluster is enabled with role \"secondary\""
                     .into(),
             )),
-            (_, Some(url)) => validate_primary_url(url),
+            (_, Some(url)) => validate_api_url("cluster.primary_url", url),
             (ClusterRole::Primary, None) => Ok(()),
         }
     }
 }
 
-/// Validate the primary URL and refuse plain HTTP to a non-local host, which
-/// would leak the API token and zone data over the network in clear text.
-fn validate_primary_url(value: &str) -> Result<()> {
-    let url = reqwest::Url::parse(value.trim()).map_err(|error| {
-        Error::Config(format!("invalid cluster.primary_url {value:?}: {error}"))
-    })?;
+/// Validate a peer API base URL and refuse plain HTTP to a non-local host,
+/// which would leak the API token and zone data over the network in clear
+/// text. `key` names the configuration field in errors.
+pub(crate) fn validate_api_url(key: &str, value: &str) -> Result<()> {
+    let url = reqwest::Url::parse(value.trim())
+        .map_err(|error| Error::Config(format!("invalid {key} {value:?}: {error}")))?;
     match url.scheme() {
         "http" | "https" => {}
         other => {
             return Err(Error::Config(format!(
-                "cluster.primary_url must use http or https, got {other:?}"
+                "{key} must use http or https, got {other:?}"
             )));
         }
     }
@@ -1567,7 +1590,7 @@ fn validate_primary_url(value: &str) -> Result<()> {
                 .unwrap_or(false);
         if !local {
             return Err(Error::Config(format!(
-                "cluster.primary_url {value:?} uses plain HTTP to a non-local host; use https"
+                "{key} {value:?} uses plain HTTP to a non-local host; use https"
             )));
         }
     }

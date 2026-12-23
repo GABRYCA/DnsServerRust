@@ -50,6 +50,11 @@ async fn start(mut config: Config) -> Running {
     config.api.auth_file = dir.path().join("auth.json");
     config.server.listen = vec!["127.0.0.1:0".parse().unwrap()];
     config.logging.console = false;
+    // Keep a cluster test from reading or writing the state file of the
+    // checkout it runs in.
+    if config.cluster.enabled && config.cluster.state_file.is_none() {
+        config.cluster.state_file = Some(dir.path().join("cluster-state.json"));
+    }
 
     let auth = Arc::new(AuthService::load(&config.api).unwrap().service);
     let server = DnsServer::bind(config, auth).await.unwrap();

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tdns_core::{
     auth::AuthService,
-    config::{ClusterRole, Config, LogFormat, LoggingConfig},
+    config::{Config, LogFormat, LoggingConfig},
     dhcp::DhcpServer,
     server::DnsServer,
 };
@@ -156,9 +156,9 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
         });
     }
 
-    // Cluster configuration sync (secondary role only): pulls the primary's
-    // snapshot and sends heartbeats in the same task.
-    if control.config().cluster.enabled && control.config().cluster.role == ClusterRole::Secondary {
+    // Cluster supervisor: starts and stops the secondary sync/heartbeat when
+    // the runtime role changes (promotion, step-down).
+    if control.config().cluster.enabled {
         let control = Arc::clone(&control);
         tasks.spawn(async move {
             control.run_cluster_sync().await;

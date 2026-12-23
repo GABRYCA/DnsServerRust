@@ -11,11 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tdns_core::{
     auth::{Permissions, Principal, Section},
     cluster::{ClusterSnapshot, build_snapshot, snapshot_hash},
     config::ClusterRole,
+    control::ServerControl,
 };
 
 use crate::{ApiState, error::ApiError, request::require};
@@ -24,6 +25,7 @@ use crate::{ApiState, error::ApiError, request::require};
 pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
         .route("/api/cluster/state", get(state))
+        .route("/api/cluster/status", get(status))
         .route("/api/cluster/transferConfig", get(transfer_config))
 }
 
@@ -53,12 +55,40 @@ pub async fn state(
     let etag = HeaderValue::from_str(&format!("\"{config_hash}\""))
         .map_err(|_| ApiError::internal("cannot encode configuration hash"))?;
     let body = Json(json!({
-        "role": control.config().cluster.role,
+        "role": control.cluster_role(),
         "config_hash": config_hash,
         "zone_count": snapshot.zones.len(),
         "exported_unix": snapshot.exported_unix,
     }));
     Ok(([(header::ETAG, etag)], body).into_response())
+}
+
+/// `GET /api/cluster/status`
+///
+/// The cluster view of this node: the role and primary URL in force (after
+/// any promotion or step-down), the configured cluster name and self URL, and
+/// the outcome of the last sync.
+pub async fn status(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::VIEW)?;
+    Ok(Json(cluster_status(state.control())))
+}
+
+/// JSON body of `/api/cluster/status`, shared with the transition endpoints.
+fn cluster_status(control: &ServerControl) -> Value {
+    let cluster = control.cluster_state();
+    let cfg = &control.config().cluster;
+    json!({
+        "role": cluster.role,
+        "primary_url": cluster.primary_url,
+        "cluster_domain": cfg.cluster_domain,
+        "self_url": cfg.self_url,
+        "last_sync_unix": control.cluster_last_sync_unix(),
+        "last_error": control.cluster_last_error(),
+        "generation": cluster.generation,
+    })
 }
 
 /// `GET /api/cluster/transferConfig`
@@ -105,7 +135,7 @@ pub async fn notify(
             .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
         require(&principal, Section::Administration, Permissions::MODIFY)?;
     }
-    if control.config().cluster.role == ClusterRole::Primary {
+    if control.cluster_role() == ClusterRole::Primary {
         return Ok((
             StatusCode::CONFLICT,
             Json(json!({ "error": "notify is only meaningful on a secondary node" })),

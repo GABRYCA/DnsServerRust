@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,7 +33,11 @@ use crate::{
     auth::AuthService,
     blocklist::{BlockList, BlocklistStats},
     cache::{CacheKey, DnsCache},
-    config::{BlocklistConfig, CacheConfig, Config, RecursionConfig, RecursionMode, TsigKeyConfig},
+    cluster::ClusterState,
+    config::{
+        BlocklistConfig, CacheConfig, ClusterRole, Config, RecursionConfig, RecursionMode,
+        TsigKeyConfig,
+    },
     error::{Error, Result},
     forwarder::Forwarder,
     ratelimit::RateLimiter,
@@ -308,6 +315,14 @@ pub struct ServerControl {
     zone_rescan: Arc<Notify>,
     /// Wake handle of the cluster configuration sync loop (secondary role).
     cluster_wake: Arc<Notify>,
+    /// Cluster role and primary URL in force. Seeded at startup from the
+    /// state file (which overrides the configuration) and swapped live by a
+    /// promotion or a step-down.
+    cluster: ArcSwap<ClusterState>,
+    /// Unix time of the last successful cluster sync (0 = never).
+    cluster_last_sync: AtomicU64,
+    /// Last cluster sync error, cleared by the next success.
+    cluster_last_error: Mutex<Option<String>>,
     /// NOTIFY messages produced by zones after changes. The matching sender
     /// lives in the zone store; this is the receiving half, taken by
     /// [`ServerControl::run_zone_refreshers`].
@@ -393,6 +408,30 @@ impl ServerControl {
             cache: config.cache.clone(),
             blocklist: config.blocklist.clone(),
         };
+        // The durable state file records a promotion or step-down and wins
+        // over the configured role. It is only consulted when clustering is
+        // enabled: a disabled node must not be flipped by a leftover file.
+        let mut cluster_state = ClusterState::from_config(&config.cluster);
+        if config.cluster.enabled {
+            let path = ClusterState::path(&config.cluster);
+            match ClusterState::load(&path) {
+                Ok(Some(loaded)) => {
+                    if loaded.role != config.cluster.role
+                        || loaded.primary_url != config.cluster.primary_url
+                    {
+                        info!(
+                            path = %path.display(),
+                            role = ?loaded.role,
+                            "cluster state file overrides the configured role"
+                        );
+                    }
+                    cluster_state = loaded;
+                }
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
         Ok(Arc::new(Self {
             config: Arc::new(config),
             runtime: ArcSwap::from_pointee(runtime),
@@ -411,6 +450,9 @@ impl ServerControl {
             zone_wakes: Mutex::new(HashMap::new()),
             zone_rescan: Arc::new(Notify::new()),
             cluster_wake: Arc::new(Notify::new()),
+            cluster: ArcSwap::from_pointee(cluster_state),
+            cluster_last_sync: AtomicU64::new(0),
+            cluster_last_error: Mutex::new(None),
             notify_rx: Mutex::new(Some(notify_rx)),
             apps: Arc::new(apps),
         }))
@@ -463,6 +505,9 @@ impl ServerControl {
         config.zones.allow_axfr_from = runtime.allow_axfr_from.clone();
         config.zones.allow_update_from = runtime.allow_update_from.clone();
         config.zones.tsig_keys = runtime.tsig_key_configs.clone();
+        let cluster = self.cluster.load();
+        config.cluster.role = cluster.role;
+        config.cluster.primary_url = cluster.primary_url.clone();
         config
     }
 
@@ -769,10 +814,84 @@ impl ServerControl {
         Arc::clone(&self.cluster_wake)
     }
 
-    /// Ask the cluster sync loop (secondary role) to poll the primary now.
-    /// A no-op when cluster sync is not running; the permit is kept until it is.
+    /// Ask the cluster loops to act now (new state, notify from a peer).
+    /// A no-op when no cluster task is running; the permit is kept until it is.
     pub fn trigger_cluster_sync(&self) {
         self.cluster_wake.notify_one();
+    }
+
+    /// The cluster state in force (role, primary URL, generation).
+    pub fn cluster_state(&self) -> ClusterState {
+        ClusterState::clone(&self.cluster.load())
+    }
+
+    /// The cluster role in force, including a runtime promotion or step-down.
+    /// Use this instead of `config().cluster.role` everywhere.
+    pub fn cluster_role(&self) -> ClusterRole {
+        self.cluster.load().role
+    }
+
+    /// The primary API base URL in force, including a runtime change.
+    /// Use this instead of `config().cluster.primary_url` everywhere.
+    pub fn cluster_primary_url(&self) -> Option<String> {
+        self.cluster.load().primary_url.clone()
+    }
+
+    /// Persist and publish a new cluster state.
+    ///
+    /// The state file is written first, so a failed write leaves the runtime
+    /// role untouched. A change wakes the cluster supervisor, which starts or
+    /// stops the secondary loop accordingly. Returns whether anything changed.
+    pub fn set_cluster_state(&self, state: ClusterState) -> Result<bool> {
+        if self.cluster.load().as_ref() == &state {
+            return Ok(false);
+        }
+        if self.config.cluster.enabled {
+            state.save(&ClusterState::path(&self.config.cluster))?;
+        }
+        self.cluster.store(Arc::new(state));
+        self.cluster_wake.notify_one();
+        Ok(true)
+    }
+
+    /// Record the result of one cluster sync attempt for the status endpoint.
+    /// `None` marks a success (and clears the last error).
+    pub fn record_cluster_sync(&self, error: Option<&str>) {
+        match error {
+            Some(error) => {
+                *self
+                    .cluster_last_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(error.to_owned());
+            }
+            None => {
+                let unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                self.cluster_last_sync.store(unix, Ordering::Relaxed);
+                *self
+                    .cluster_last_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+    }
+
+    /// Unix time of the last successful cluster sync, if any.
+    pub fn cluster_last_sync_unix(&self) -> Option<u64> {
+        match self.cluster_last_sync.load(Ordering::Relaxed) {
+            0 => None,
+            unix => Some(unix),
+        }
+    }
+
+    /// The last cluster sync error, if the latest attempt failed.
+    pub fn cluster_last_error(&self) -> Option<String> {
+        self.cluster_last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Start the per-zone refreshers (secondary/stub) and the NOTIFY sender.

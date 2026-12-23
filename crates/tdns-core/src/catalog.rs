@@ -335,7 +335,7 @@ pub async fn reconcile_all(control: &Arc<ServerControl>) -> Result<ReconcileRepo
     let Some(catalog) = cluster.catalog_zone_name() else {
         return Ok(ReconcileReport::default());
     };
-    match cluster.role {
+    match control.cluster_role() {
         ClusterRole::Primary => reconcile_provider(control, &catalog).await,
         ClusterRole::Secondary => reconcile_consumer(control.as_ref(), &catalog).await,
     }
@@ -579,7 +579,7 @@ pub async fn reconcile_consumer(
     let Some(catalog_zone) = zones.find_zone(&catalog) else {
         return Ok(report);
     };
-    if !catalog_zone.secondary_active() && control.config().cluster.role == ClusterRole::Secondary {
+    if !catalog_zone.secondary_active() && control.cluster_role() == ClusterRole::Secondary {
         return Ok(report);
     }
     let state = match parse_catalog(&catalog, &catalog_zone.records()) {

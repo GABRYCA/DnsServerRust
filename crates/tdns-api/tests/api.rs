@@ -1046,11 +1046,15 @@ fn cluster_config(
     }
 }
 
-fn cluster_node(dir: &tempfile::TempDir, cluster: ClusterConfig) -> Arc<ServerControl> {
+fn cluster_node(dir: &tempfile::TempDir, mut cluster: ClusterConfig) -> Arc<ServerControl> {
     let mut config = Config::default();
     config.zones.dir = dir.path().join("zones");
     config.api.auth_file = dir.path().join("auth.json");
     config.recursion.mode = RecursionMode::Deny;
+    if cluster.state_file.is_none() {
+        // Never read or write the state file of the checkout the test runs in.
+        cluster.state_file = Some(dir.path().join("cluster-state.json"));
+    }
     config.cluster = cluster;
     let init = AuthService::load(&config.api).expect("auth service");
     ServerControl::new(config, Arc::new(init.service)).expect("control")
@@ -1223,4 +1227,50 @@ async fn cluster_state_etag_transfer_and_secondary_sync() {
 
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn cluster_runtime_role_change_flips_the_read_only_middleware() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let control = cluster_node(
+        &dir,
+        cluster_config(
+            ClusterRole::Secondary,
+            Some("http://127.0.0.1:9".into()),
+            None,
+        ),
+    );
+    let token = control.auth().rotate_api_token().expect("api token");
+    let app = router(ApiState::new(Arc::clone(&control)));
+
+    // A mutating call on a secondary is refused.
+    let (status, _, body) = send_app(
+        &app,
+        with_token(request(Method::POST, "/api/cache/flush"), &token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+
+    // Promote at runtime: the same router accepts the call, no restart.
+    let next = control
+        .cluster_state()
+        .transition(ClusterRole::Primary, None);
+    control.set_cluster_state(next).expect("promote");
+    let (status, _, body) = send_app(
+        &app,
+        with_token(request(Method::POST, "/api/cache/flush"), &token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let (status, _, body) = send_app(
+        &app,
+        with_token(request(Method::GET, "/api/cluster/status"), &token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let value = body_json(&body);
+    assert_eq!(value["role"], "primary");
+    assert_eq!(value["generation"], 1);
+    assert_eq!(value["primary_url"], Value::Null);
 }
