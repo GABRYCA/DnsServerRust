@@ -69,6 +69,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and remote block-list bodies are streamed with a hard size limit.
 - The AD bit is never set when the server has not validated DNSSEC.
 - Transient UDP/TCP socket errors no longer stop the DNS service.
+- Nested nameserver lookups only accept records owned by the NS name, AXFR
+  fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
+  uses the negative SOA TTL.
 
 [Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0
