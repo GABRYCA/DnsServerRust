@@ -1731,18 +1731,36 @@ impl Zone {
         let now_unix = unix_now_secs();
         let mut dirty = false;
         let mut sequences = Vec::new();
+        let mut last_stamp = None;
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<JournalSeq>(line)
-                .ok()
-                .and_then(|entry| entry.into_diff(&self.origin))
-            {
-                Some(sequence) => sequences.push(sequence),
+            match serde_json::from_str::<JournalSeq>(line) {
+                Ok(entry) => {
+                    last_stamp = entry.stamp();
+                    match entry.into_diff(&self.origin) {
+                        Some(sequence) => sequences.push(sequence),
+                        // A malformed entry: discard it.
+                        None => dirty = true,
+                    }
+                }
                 // Garbage or a truncated last line: discard it.
-                None => dirty = true,
+                Err(_) => dirty = true,
             }
+        }
+        // The journal is only valid for the exact zone file it was written
+        // against. The serial chain cannot see a manual edit that kept the
+        // SOA serial, but the file length/last-write time can. Missing
+        // metadata (an older line) counts as a mismatch too. Touching or
+        // replacing the zone file merely costs an AXFR fallback.
+        let lineage_ok = matches!(
+            (last_stamp, zone_file_stamp(&self.file)),
+            (Some(journal), Some(file)) if journal == file
+        );
+        if !lineage_ok {
+            sequences.clear();
+            dirty = true;
         }
         let before = sequences.len();
         sequences.retain(|sequence| now_unix.saturating_sub(sequence.created_unix) < max_age);
@@ -1769,12 +1787,14 @@ impl Zone {
         }
     }
 
-    /// Append one sequence to the journal file.
+    /// Append one sequence to the journal file, stamped with the current
+    /// zone file identity (called right after the zone file was saved).
     fn append_history_journal(&self, sequence: &DiffSeq) {
         let Some(path) = self.journal_path() else {
             return;
         };
-        let Ok(line) = serde_json::to_string(&JournalSeq::from_diff(sequence)) else {
+        let stamp = zone_file_stamp(&self.file);
+        let Ok(line) = serde_json::to_string(&JournalSeq::from_diff(sequence, stamp)) else {
             return;
         };
         if let Some(parent) = path.parent()
@@ -1812,7 +1832,8 @@ impl Zone {
     }
 
     /// Rewrite the journal file with exactly `history`. An empty history
-    /// removes the file.
+    /// removes the file. The last line is stamped with the current zone file
+    /// identity.
     fn write_history_journal(&self, history: &[DiffSeq]) {
         let Some(path) = self.journal_path() else {
             return;
@@ -1821,7 +1842,8 @@ impl Zone {
             self.remove_journal_file();
             return;
         }
-        let mut text = journal_lines(history).join("\n");
+        let stamp = zone_file_stamp(&self.file);
+        let mut text = journal_lines(history, stamp).join("\n");
         text.push('\n');
         if let Some(parent) = path.parent()
             && let Err(error) = fs::create_dir_all(parent)
@@ -2925,6 +2947,10 @@ const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One line of a zone's IXFR journal: a history sequence with every record
 /// stored as its BIND presentation text.
+///
+/// The last line also records the zone file's length and last-write time, so
+/// a journal written against different zone file contents is never replayed
+/// (a manual edit can keep the SOA serial intact).
 #[derive(Debug, Serialize, Deserialize)]
 struct JournalSeq {
     from: u32,
@@ -2936,10 +2962,34 @@ struct JournalSeq {
     deletes: Vec<String>,
     #[serde(default)]
     adds: Vec<String>,
+    /// Zone file length when the line was written (last line only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zone_len: Option<u64>,
+    /// Zone file last-write time in Unix nanoseconds (last line only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zone_mtime_ns: Option<u64>,
+}
+
+/// Identity of the zone file contents a journal was written against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZoneFileStamp {
+    len: u64,
+    mtime_ns: u64,
+}
+
+/// Length and last-write time of `path`, if the file exists.
+fn zone_file_stamp(path: &Path) -> Option<ZoneFileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let mtime = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(ZoneFileStamp {
+        len: metadata.len(),
+        mtime_ns: u64::try_from(mtime.as_nanos()).unwrap_or(u64::MAX),
+    })
 }
 
 impl JournalSeq {
-    fn from_diff(sequence: &DiffSeq) -> Self {
+    fn from_diff(sequence: &DiffSeq, stamp: Option<ZoneFileStamp>) -> Self {
         Self {
             from: sequence.from,
             to: sequence.to,
@@ -2948,7 +2998,18 @@ impl JournalSeq {
             new_soa: record_text(&sequence.new_soa),
             deletes: sequence.deletes.iter().map(record_text).collect(),
             adds: sequence.adds.iter().map(record_text).collect(),
+            zone_len: stamp.map(|stamp| stamp.len),
+            zone_mtime_ns: stamp.map(|stamp| stamp.mtime_ns),
         }
+    }
+
+    /// Zone file stamp recorded on this line, if it has one (older lines and
+    /// all non-last lines do not).
+    fn stamp(&self) -> Option<ZoneFileStamp> {
+        Some(ZoneFileStamp {
+            len: self.zone_len?,
+            mtime_ns: self.zone_mtime_ns?,
+        })
     }
 
     /// Parse the line back into a [`DiffSeq`]. `None` for a malformed entry
@@ -3020,18 +3081,24 @@ fn chain_ending_at(mut sequences: Vec<DiffSeq>, current: u32) -> Vec<DiffSeq> {
 }
 
 /// One JSON line per sequence; sequences whose records cannot be rendered are
-/// skipped (they would not parse back).
-fn journal_lines(history: &[DiffSeq]) -> Vec<String> {
+/// skipped (they would not parse back). Only the last line records `stamp`,
+/// the zone file state the journal is valid for.
+fn journal_lines(history: &[DiffSeq], stamp: Option<ZoneFileStamp>) -> Vec<String> {
+    let last = history.len().saturating_sub(1);
     history
         .iter()
-        .filter_map(|sequence| serde_json::to_string(&JournalSeq::from_diff(sequence)).ok())
+        .enumerate()
+        .filter_map(|(index, sequence)| {
+            let stamp = if index == last { stamp } else { None };
+            serde_json::to_string(&JournalSeq::from_diff(sequence, stamp)).ok()
+        })
         .collect()
 }
 
 /// Drop the oldest sequences until the serialized journal fits in
 /// [`MAX_JOURNAL_BYTES`]. Returns whether anything was dropped.
 fn trim_to_size_cap(history: &mut Vec<DiffSeq>) -> bool {
-    let lines = journal_lines(history);
+    let lines = journal_lines(history, None);
     let mut total: u64 = lines.iter().map(|line| line.len() as u64 + 1).sum();
     let mut drop = 0usize;
     while total > MAX_JOURNAL_BYTES && drop < history.len() {
@@ -4433,6 +4500,67 @@ b IN CNAME a
         assert!(!journal.exists());
         assert!(zone.ixfr_records(before).is_none());
         assert_eq!(zone.local_serial(), 7);
+    }
+
+    #[test]
+    fn journal_is_discarded_after_an_external_zone_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        let start = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let journal = journal_path(zone.file()).unwrap();
+        assert!(journal.exists());
+
+        // Manual edit that keeps the SOA serial: the serial chain still looks
+        // valid, but the zone file identity changed.
+        let zone_file = zone.file().to_path_buf();
+        let mut text = fs::read_to_string(&zone_file).unwrap();
+        text.push_str("; edited by hand\n");
+        fs::write(&zone_file, text).unwrap();
+
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        reloaded.load_dir().unwrap();
+        let zone = reloaded.find_zone(&origin).unwrap();
+        assert!(zone.ixfr_records(start).is_none());
+        // The whole journal was discarded, file included.
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn reload_dir_keeps_a_valid_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("one.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let after_one = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("two.example.com."), 60, "192.0.2.2".parse().unwrap()),
+            )
+            .unwrap();
+
+        // Auto-reload rebuilds the zone from its file: the journal must be
+        // loaded again, not silently dropped from memory.
+        store.reload_dir().unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        assert!(zone.ixfr_records(after_one).is_some());
+        assert!(journal_path(zone.file()).unwrap().exists());
     }
 
     #[test]
