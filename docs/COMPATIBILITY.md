@@ -1,7 +1,7 @@
 # Compatibility with Technitium DNS Server
 
 Reference: Technitium DNS Server **15.6.2** (GPL-3.0), the upstream C# project. This document maps
-feature areas to their status in TechnitiumDNSRust. It describes `0.5.0` and is deliberately
+feature areas to their status in TechnitiumDNSRust. It describes the current development tree and is deliberately
 conservative: something is only marked **Implemented** when it works and is tested in this
 repository.
 
@@ -55,7 +55,7 @@ Status values:
 | TSIG-protected transfers | Implemented | RFC 8945 HMAC-SHA256 (`zones.tsig_keys`, per-zone `xfr_tsig_keys`), chained response signing, NOTAUTH on bad MAC. SHA-384/512 alphabets exist in hickory but are not exposed in config. |
 | DNSSEC signing | Implemented | Ed25519 (default) and ECDSAP256SHA256 KSK+ZSK; per-zone proof mode NSEC (default) or NSEC3 (RFC 5155), with NSEC3 parameters persisted in the DNSSEC key metadata (`<zones.dir>/dnssec/<zone>/meta.json`) rather than `tdns.toml`; inception backdated 3600s, validity 2×SOA expire; re-signs on every mutation/reload; `POST /api/zones/{zone}/dnssec/sign` (`nx_proof`, `iterations`, `salt_length`, `salt`, `opt_out`), plus `.../dnssec/nsec3` and `.../dnssec/nsec` to convert proof modes. Caps: iterations ≤ 50 when signing (the validator accepts up to 100), salt ≤ 32 bytes, Opt-Out off by default (upstream has no Opt-Out). A deterministic salt can be supplied through the API for tests; upstream only generates a random salt of a given length. Automatic key rollover is not implemented. |
 | Dynamic updates (RFC 2136) | Implemented | Primary zones only; full prerequisite matrix (ANY=exists, NONE=does-not-exist per RFC/upstream), deny-by-default ACL (`zones.allow_update_from`, per-zone meta) or TSIG policy; one serial bump per update, NOTIFY + re-signing included. |
-| Zone journal / persistence of IXFR history | Partial | History is in-memory only (cap 64 diff-sequences); a restart forces AXFR fallback for IXFR clients. |
+| Zone journal / persistence of IXFR history | Implemented | Deltas are journaled per zone under `<zones.dir>/ixfr/<zone>.journal` (append-only JSON lines of BIND record text) and replayed after a restart, so IXFR clients keep getting deltas instead of AXFR. The journal is an optimization, never a source of truth: malformed/truncated lines are dropped, entries are aged against the SOA and capped at 64 sequences and 64 MiB, only the chain ending at the zone's current serial is kept, and a journal whose last entry does not match the zone file's length/mtime (an external edit) is discarded. It is cleared when a transfer, import or delete replaces the zone. |
 | `$INCLUDE` in zone files | Not supported | Rejected on purpose: zone text can arrive through the API, and `$INCLUDE` reads arbitrary paths. |
 
 ### DNS service
@@ -68,7 +68,7 @@ Status values:
 | EDNS ECS (RFC 7871) | Implemented | Off by default (upstream default). Derivation: configured override > client ECS capped to /24//56 > peer-synthesised; private/0 client ECS ignored. Cache is partitioned by ECS subnet; responses echo ECS with scope 0. |
 | EDNS cookies (RFC 7873) | Not implemented | Also not implemented upstream. |
 | EDNS padding (RFC 7830) | Not implemented | Padding is only meaningful on encrypted transports; upstream behaviour is unspecified in the server core. |
-| EDNS EXPIRE (RFC 7314) | Partial | Not used in our SOA probes/transfers; zone expiry is computed locally. |
+| EDNS EXPIRE (RFC 7314) | Implemented | An authoritative SOA answer and every AXFR/IXFR response message advertise EXPIRE when the request carried the empty option (primary/forwarder: the zone SOA expire; secondary: its current remaining lifetime). The secondary sends the option on SOA probes and transfers and honours the primary's value with upstream's arithmetic (up-to-date: `max(min(edns, soa), current)`; after transfer: `min(edns, soa)`), storing a saturating deadline that governs `secondary_active` and expiry. The deadline is runtime-only: after a restart the zone falls back to `last_success + SOA expire`. |
 | DoH (RFC 8484) | Implemented | `GET/POST /dns-query` on the API listener (plain HTTP; terminate TLS in a reverse proxy, or serve DoT/DoQ directly). |
 | DoT (RFC 7858) | Implemented | `[transports] dot_listen` (default 853/tcp), rustls, PEM cert/key (upstream uses PKCS#12 — documented deviation), empty ALPN like upstream. AXFR over DoT works and is QPM-limited. |
 | DoQ (RFC 9250) | Implemented | `[transports] doq_listen` (default 853/udp), quinn, ALPN `doq`, zero-ID enforcement, 100 streams/connection, 60s idle. Zone transfers are not served over DoQ. |

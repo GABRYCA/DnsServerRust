@@ -75,7 +75,7 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | Area | Status |
 | --- | --- |
 | Authoritative primary zones (BIND files, wildcards, CNAME chase, delegation + glue, NXDOMAIN/NODATA with SOA, ANY, DNSSEC passthrough/filtering) | Implemented |
-| UDP + TCP DNS, EDNS(0), truncation, IPv4/IPv6 listeners, AXFR with ACL | Implemented |
+| UDP + TCP DNS, EDNS(0) (incl. ECS and EXPIRE), truncation, IPv4/IPv6 listeners, AXFR with ACL | Implemented |
 | Iterative recursion from root hints (embedded hints, bailiwick filtering, loop/depth limits, DNSSEC validation, QNAME minimisation, 0x20) | Implemented |
 | Forwarding over UDP/TCP with TCP + EDNS fallback and upstream failover | Implemented |
 | Response cache: positive/negative, TTL ageing, DO/CD-aware keys, TTL clamping | Implemented |
@@ -86,7 +86,7 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | LDAP and OpenID Connect SSO auth backends | Implemented |
 | DNSSEC signing (Ed25519/ECDSAP256, NSEC + NSEC3) and validation (chain + NSEC/NSEC3 proofs, AD bit) | Implemented |
 | DoT, DoQ and DoH3 | Implemented |
-| Secondary/stub/forwarder zones, NOTIFY, IXFR, TSIG, dynamic updates (RFC 2136) | Implemented |
+| Secondary/stub/forwarder zones, NOTIFY, IXFR (journal persisted across restarts), TSIG, dynamic updates (RFC 2136) | Implemented |
 | Serve-stale + prefetch, per-client-subnet QPM rate limiting | Implemented |
 | EDNS ECS, QNAME minimisation, 0x20 randomisation | Implemented |
 | DHCPv4 server (scopes, leases, DNS updates) + API | Implemented |

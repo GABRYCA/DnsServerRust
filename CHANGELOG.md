@@ -6,6 +6,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- IXFR journal persistence: zone deltas are journaled under
+  `<zones.dir>/ixfr/` and replayed after a restart, so IXFR clients keep
+  receiving deltas instead of falling back to AXFR. The journal is bounded
+  (64 sequences, 64 MiB, SOA-derived age), lineage-checked against the zone
+  serial and the zone file's length/mtime, and cleared whenever a transfer,
+  import or delete replaces the zone.
+- EDNS EXPIRE (RFC 7314): authoritative SOA answers and AXFR/IXFR responses
+  advertise the zone's remaining lifetime when the request carries the empty
+  EXPIRE option, and a secondary sends it on probes/transfers and honours the
+  primary's value as its authority deadline (upstream arithmetic, saturating
+  deadline, runtime-only).
+
 ## [0.5.0] - 2026-12-23
 
 Clustering milestone completed - promotion/step-down, DNSSEC key transfer and push-based
