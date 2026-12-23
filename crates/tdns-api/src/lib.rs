@@ -21,6 +21,7 @@ mod error;
 mod listener;
 mod public;
 mod request;
+mod sso;
 mod status;
 mod util;
 mod zones;
@@ -177,6 +178,7 @@ pub fn router(state: ApiState) -> Router {
             "/api/login",
             post(public::login).layer(DefaultBodyLimit::max(4 * 1024)),
         )
+        .merge(sso::routes())
         .route(
             "/dns-query",
             get(doh::query_get)
