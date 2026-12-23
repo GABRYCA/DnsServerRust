@@ -77,12 +77,17 @@
     white-space: nowrap;
   }
   button:hover { border-color: #35455a; background: #202b3a; }
+  button:disabled { opacity: .6; cursor: progress; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #06121d; font-weight: 600; }
   button.primary:hover { filter: brightness(1.08); }
   button.danger { color: var(--danger); border-color: #4a2a30; }
   button.danger:hover { background: #2a171b; }
   button.ghost { background: transparent; }
-  .login button { width: 100%; margin-top: 12px; }
+  .login button { width: 100%; }
+  .login button + button { margin-top: 8px; }
+  .login .field + button { margin-top: 4px; }
+  .field { margin-bottom: 12px; }
+  .hint { font-size: 12px; margin: 6px 0 0; }
   .error { color: var(--danger); min-height: 1.4em; margin: 10px 0 0; font-size: 13px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
   .card {
@@ -118,6 +123,7 @@
   .status-line { min-height: 1.5em; color: var(--muted); font-size: 13px; }
   .status-line.ok { color: var(--ok); }
   .status-line.error { color: var(--danger); }
+  .status-line.warn { color: var(--warn); }
   .warn { color: var(--warn); }
   code {
     display: block;
@@ -132,6 +138,19 @@
   }
   #token-box { margin-top: 12px; }
   #token-box p { margin-bottom: 8px; font-size: 13px; }
+  #twofa-status { font-size: 12px; }
+  #twofa-message { margin: 8px 0 0; }
+  #twofa-setup { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 14px; }
+  .twofa-grid { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+  .qr { background: #fff; padding: 10px; border-radius: 8px; line-height: 0; }
+  .qr:empty { display: none; }
+  .qr svg { display: block; width: 180px; height: 180px; }
+  .twofa-fields { flex: 1; min-width: 260px; display: flex; flex-direction: column; gap: 12px; }
+  .field-label { margin: 0 0 6px; font-size: 12px; color: var(--muted); }
+  .copy-row { display: flex; gap: 8px; align-items: flex-start; }
+  .copy-row code { flex: 1; margin: 0; }
+  .copy-row button { padding: 7px 10px; font-size: 12px; }
+  #twofa-disable-box { margin-top: 12px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -147,10 +166,22 @@
 <main id="login-view">
   <form class="panel login" id="login-form">
     <h1>Admin login</h1>
-    <p class="muted">Sign in with the admin password to manage this server.</p>
-    <label for="password">Password</label>
-    <input id="password" type="password" autocomplete="current-password" required autofocus>
-    <button class="primary" type="submit">Sign in</button>
+    <p class="muted">Sign in to manage this server.</p>
+    <div class="field">
+      <label for="username">Username <span class="muted">(optional)</span></label>
+      <input id="username" type="text" autocomplete="username" placeholder="admin" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required autofocus>
+    </div>
+    <div class="field" id="login-totp-row" hidden>
+      <label for="login-totp">Authenticator code</label>
+      <input id="login-totp" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" maxlength="8">
+      <p class="hint muted">Enter the 6-digit code from your authenticator app.</p>
+    </div>
+    <button class="primary" type="submit" id="login-submit">Sign in</button>
+    <button class="ghost" type="button" id="sso-login" hidden>Sign in with SSO</button>
     <p class="error" id="login-error" role="alert"></p>
   </form>
 </main>
@@ -174,6 +205,54 @@
     <div id="token-box" hidden>
       <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
       <code id="token-value"></code>
+    </div>
+  </section>
+
+  <section class="panel" id="security-panel">
+    <div class="panel-head">
+      <h2>Security</h2>
+      <span class="muted" id="twofa-status">Checking 2FA status&hellip;</span>
+    </div>
+    <div class="row">
+      <button id="twofa-enable-start" type="button" hidden>Enable 2FA</button>
+      <button id="twofa-disable-start" class="danger" type="button" hidden>Disable 2FA</button>
+    </div>
+    <p class="status-line" id="twofa-message" role="status"></p>
+    <div id="twofa-setup" hidden>
+      <div class="twofa-grid">
+        <div class="qr" id="twofa-qr" role="img" aria-label="QR code for the authenticator app"></div>
+        <div class="twofa-fields">
+          <div>
+            <p class="field-label">Secret</p>
+            <div class="copy-row">
+              <code id="twofa-secret"></code>
+              <button type="button" class="ghost" data-copy="twofa-secret" aria-label="Copy secret">Copy</button>
+            </div>
+          </div>
+          <div>
+            <p class="field-label">otpauth URI</p>
+            <div class="copy-row">
+              <code id="twofa-uri"></code>
+              <button type="button" class="ghost" data-copy="twofa-uri" aria-label="Copy otpauth URI">Copy</button>
+            </div>
+          </div>
+          <form class="inline" id="twofa-enable-form">
+            <input id="twofa-enable-code" aria-label="Authenticator code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+            <button class="primary" type="submit">Confirm</button>
+            <button type="button" class="ghost" id="twofa-cancel">Cancel</button>
+          </form>
+        </div>
+      </div>
+    </div>
+    <div id="twofa-disable-box" hidden>
+      <form id="twofa-disable-form">
+        <label for="twofa-disable-code">Enter a code from your authenticator app to disable 2FA</label>
+        <div class="inline">
+          <input id="twofa-disable-code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+          <button class="danger" type="submit">Confirm disable</button>
+          <button type="button" class="ghost" id="twofa-disable-cancel">Cancel</button>
+        </div>
+      </form>
     </div>
   </section>
 
@@ -212,9 +291,11 @@
 
   const $ = (id) => document.getElementById(id);
   const TOKEN_KEY = 'tdns.token';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   let token = sessionStorage.getItem(TOKEN_KEY);
   let selectedZone = null;
   let statsTimer = null;
+  let totpRequired = false;
 
   function setMessage(text, kind) {
     const element = $('message');
@@ -232,7 +313,7 @@
       headers,
       body: options.body,
     });
-    if (response.status === 401 && path !== '/api/login') {
+    if (response.status === 401 && path !== '/api/login' && !options.keepSessionOn401) {
       signOut('Session expired, sign in again.');
       throw new Error('Session expired, sign in again');
     }
@@ -265,6 +346,14 @@
     return secs + 's';
   }
 
+  function resetLoginForm() {
+    totpRequired = false;
+    $('login-totp-row').hidden = true;
+    $('login-totp').value = '';
+    $('password').value = '';
+    $('login-error').textContent = '';
+  }
+
   function showLogin() {
     $('login-view').hidden = false;
     $('app-view').hidden = true;
@@ -277,6 +366,7 @@
     $('app-view').hidden = false;
     $('session').hidden = false;
     refreshAll();
+    loadSecurityStatus();
     if (!statsTimer) statsTimer = setInterval(loadStats, 5000);
   }
 
@@ -286,9 +376,125 @@
     selectedZone = null;
     $('zone-panel').hidden = true;
     $('token-box').hidden = true;
+    resetLoginForm();
+    resetSecurityUi();
     showLogin();
     $('login-error').textContent = message || '';
   }
+
+  // --- SSO ---------------------------------------------------------------
+  // The SSO backend may not be deployed yet: every call here is best effort
+  // and hides the button on any error.
+
+  function handleSsoCallback() {
+    const hash = location.hash;
+    if (!hash || hash.length < 2) return;
+    const params = new URLSearchParams(hash.slice(1));
+    const ssoToken = params.get('token');
+    const error = params.get('error_description') || params.get('error');
+    if (!ssoToken && !error) return;
+    // The token must not stay in the address bar or in history.
+    history.replaceState(null, '', location.pathname + location.search);
+    if (ssoToken) {
+      token = ssoToken;
+      sessionStorage.setItem(TOKEN_KEY, ssoToken);
+    } else if (!token) {
+      $('login-error').textContent = error;
+    }
+  }
+
+  async function loadSsoStatus() {
+    const button = $('sso-login');
+    button.hidden = true;
+    try {
+      const response = await fetch('/api/sso/status', { headers: { Accept: 'application/json' } });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data && data.enabled === true) button.hidden = false;
+    } catch (_) {
+      // SSO is unavailable: keep the button hidden.
+    }
+  }
+
+  // --- Two-factor authentication -----------------------------------------
+
+  function setTwofaMessage(text, kind) {
+    const element = $('twofa-message');
+    element.textContent = text || '';
+    element.className = 'status-line' + (kind ? ' ' + kind : '');
+  }
+
+  function clearTwofaSetup() {
+    $('twofa-setup').hidden = true;
+    $('twofa-qr').replaceChildren();
+    $('twofa-secret').textContent = '';
+    $('twofa-uri').textContent = '';
+    $('twofa-enable-code').value = '';
+  }
+
+  function resetSecurityUi() {
+    $('twofa-status').textContent = 'Checking 2FA status\u2026';
+    $('twofa-enable-start').hidden = true;
+    $('twofa-disable-start').hidden = true;
+    clearTwofaSetup();
+    $('twofa-disable-box').hidden = true;
+    $('twofa-disable-code').value = '';
+    setTwofaMessage('');
+  }
+
+  async function loadSecurityStatus() {
+    try {
+      const data = await api('/api/auth/2fa');
+      if (!token) return;
+      const enabled = !!(data && data.totpEnabled);
+      $('twofa-status').textContent = enabled
+        ? 'Two-factor authentication is on.'
+        : 'Two-factor authentication is off.';
+      $('twofa-enable-start').hidden = enabled;
+      $('twofa-disable-start').hidden = !enabled;
+      if (enabled) clearTwofaSetup();
+    } catch (error) {
+      if (!token) return;
+      $('twofa-status').textContent = 'Could not load 2FA status.';
+      $('twofa-enable-start').hidden = true;
+      $('twofa-disable-start').hidden = true;
+      setTwofaMessage(error.message, 'error');
+    }
+  }
+
+  // Parse the server-rendered SVG and accept it only when it really is an
+  // SVG document: anything else (a parser error, HTML, ...) is discarded.
+  function renderQr(svgText) {
+    const container = $('twofa-qr');
+    container.replaceChildren();
+    if (typeof svgText !== 'string' || !svgText.trim()) return false;
+    const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (!root || root.nodeType !== Node.ELEMENT_NODE) return false;
+    if (root.localName !== 'svg' || root.namespaceURI !== SVG_NS) return false;
+    if (root.querySelector('script, foreignObject')) return false;
+    container.append(document.importNode(root, true));
+    return true;
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall through */ }
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  // --- Data loading ------------------------------------------------------
 
   async function loadHealth() {
     try {
@@ -387,26 +593,185 @@
     loadBlocklistInfo();
   }
 
-  $('login-form').addEventListener('submit', async (event) => {
+  // --- Login -------------------------------------------------------------
+
+  async function submitLogin(event) {
     event.preventDefault();
-    $('login-error').textContent = '';
-    try {
-      const data = await api('/api/login', {
-        method: 'POST',
-        body: JSON.stringify({ password: $('password').value }),
-      });
-      token = data.token;
-      sessionStorage.setItem(TOKEN_KEY, token);
-      $('password').value = '';
-      showApp();
-    } catch (error) {
-      $('login-error').textContent = error.message;
+    const errorElement = $('login-error');
+    errorElement.textContent = '';
+    const password = $('password').value;
+    const username = $('username').value.trim();
+    const totp = $('login-totp').value.trim();
+    if (!password) {
+      errorElement.textContent = 'Enter your password.';
+      $('password').focus();
+      return;
     }
+    if (totpRequired && !totp) {
+      errorElement.textContent = 'Enter the 6-digit code from your authenticator app.';
+      $('login-totp').focus();
+      return;
+    }
+    const body = { password };
+    if (username) body.username = username;
+    if (totpRequired) body.totp = totp;
+    const button = $('login-submit');
+    button.disabled = true;
+    try {
+      const response = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) { data = text; }
+      }
+      if (response.ok && data && data.token) {
+        token = data.token;
+        sessionStorage.setItem(TOKEN_KEY, token);
+        resetLoginForm();
+        showApp();
+        return;
+      }
+      if (response.status === 401 && data && data.totpRequired === true) {
+        totpRequired = true;
+        $('login-totp-row').hidden = false;
+        $('login-totp').focus();
+        $('login-totp').select();
+        return;
+      }
+      let detail = 'Sign in failed.';
+      if (data && typeof data === 'object' && typeof data.error === 'string') detail = data.error;
+      else if (typeof data === 'string' && data) detail = data;
+      errorElement.textContent = detail;
+      if (totpRequired) {
+        $('login-totp').focus();
+        $('login-totp').select();
+      }
+    } catch (error) {
+      errorElement.textContent = 'Could not reach the server: ' + error.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  // --- Event wiring ------------------------------------------------------
+
+  $('login-form').addEventListener('submit', submitLogin);
+
+  $('sso-login').addEventListener('click', () => {
+    location.assign('/api/sso/login');
   });
 
   $('logout').addEventListener('click', async () => {
     try { await api('/api/logout', { method: 'POST' }); } catch (_) { /* token may already be gone */ }
     signOut();
+  });
+
+  $('twofa-enable-start').addEventListener('click', async () => {
+    setTwofaMessage('');
+    clearTwofaSetup();
+    try {
+      const data = await api('/api/auth/2fa/initialize', { method: 'POST' });
+      if (!token || !data) return;
+      $('twofa-secret').textContent = data.secret || '';
+      $('twofa-uri').textContent = data.otpauthUri || '';
+      const qrOk = renderQr(data.qrSvg);
+      $('twofa-setup').hidden = false;
+      if (qrOk) {
+        setTwofaMessage('Scan the QR code with your authenticator app, then enter the code it shows.');
+      } else {
+        setTwofaMessage('The QR code could not be displayed: enter the secret in your authenticator app, then enter the code it shows.', 'warn');
+      }
+      $('twofa-enable-code').focus();
+    } catch (error) {
+      if (!token) return;
+      setTwofaMessage(error.message, 'error');
+    } finally {
+      if (token) await loadSecurityStatus();
+    }
+  });
+
+  $('twofa-enable-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const code = $('twofa-enable-code').value.trim();
+    if (!code) {
+      setTwofaMessage('Enter the code from your authenticator app.', 'error');
+      return;
+    }
+    setTwofaMessage('');
+    try {
+      await api('/api/auth/2fa/enable', { method: 'POST', body: JSON.stringify({ totp: code }) });
+      if (!token) return;
+      clearTwofaSetup();
+      setTwofaMessage('Two-factor authentication enabled.', 'ok');
+    } catch (error) {
+      if (!token) return;
+      setTwofaMessage(error.message, 'error');
+      $('twofa-enable-code').focus();
+      $('twofa-enable-code').select();
+    } finally {
+      if (token) await loadSecurityStatus();
+    }
+  });
+
+  $('twofa-cancel').addEventListener('click', () => {
+    clearTwofaSetup();
+    setTwofaMessage('');
+  });
+
+  $('twofa-disable-start').addEventListener('click', () => {
+    setTwofaMessage('');
+    $('twofa-disable-box').hidden = false;
+    $('twofa-disable-code').focus();
+  });
+
+  $('twofa-disable-cancel').addEventListener('click', () => {
+    $('twofa-disable-box').hidden = true;
+    $('twofa-disable-code').value = '';
+    setTwofaMessage('');
+  });
+
+  $('twofa-disable-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const code = $('twofa-disable-code').value.trim();
+    if (!code) {
+      setTwofaMessage('Enter the code from your authenticator app.', 'error');
+      return;
+    }
+    setTwofaMessage('');
+    try {
+      // A wrong code answers 401; that must not sign the session out.
+      await api('/api/auth/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ totp: code }),
+        keepSessionOn401: true,
+      });
+      if (!token) return;
+      $('twofa-disable-box').hidden = true;
+      $('twofa-disable-code').value = '';
+      setTwofaMessage('Two-factor authentication disabled.', 'ok');
+    } catch (error) {
+      if (!token) return;
+      setTwofaMessage(error.message, 'error');
+      $('twofa-disable-code').focus();
+      $('twofa-disable-code').select();
+    } finally {
+      if (token) await loadSecurityStatus();
+    }
+  });
+
+  document.querySelectorAll('button[data-copy]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const target = $(button.getAttribute('data-copy'));
+      if (!target || !target.textContent) return;
+      const ok = await copyText(target.textContent);
+      const original = button.textContent;
+      button.textContent = ok ? 'Copied' : 'Copy failed';
+      setTimeout(() => { button.textContent = original; }, 1500);
+    });
   });
 
   $('flush-cache').addEventListener('click', async () => {
@@ -504,7 +869,9 @@
     }
   });
 
+  handleSsoCallback();
   loadHealth();
+  loadSsoStatus();
   if (token) showApp(); else showLogin();
 })();
 </script>
