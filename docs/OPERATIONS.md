@@ -145,6 +145,26 @@ query_log = false                   # privacy-sensitive
 | `TDNS_BLOCKLIST_URLS` | `blocklist.urls` (comma-separated) |
 | `TDNS_API_ENABLED` | `api.enabled` |
 | `TDNS_API_LISTEN` | `api.listen` |
+| `TDNS_LDAP_ENABLED` | `api.ldap.enabled` |
+| `TDNS_LDAP_SERVER` | `api.ldap.server` |
+| `TDNS_LDAP_PORT` | `api.ldap.port` |
+| `TDNS_LDAP_SSL` | `api.ldap.ssl` (`none`, `starttls`, `ldaps`) |
+| `TDNS_LDAP_IGNORE_CERTIFICATE_ERRORS` | `api.ldap.ignore_certificate_errors` |
+| `TDNS_LDAP_BIND_USERNAME` / `TDNS_LDAP_BIND_PASSWORD` | LDAP service account |
+| `TDNS_LDAP_SEARCH_BASE` | `api.ldap.search_base` |
+| `TDNS_LDAP_USER_SEARCH_FILTER` | `api.ldap.user_search_filter` |
+| `TDNS_LDAP_GROUP_ATTRIBUTE` | `api.ldap.group_attribute` |
+| `TDNS_LDAP_ALLOW_SIGNUP` | `api.ldap.allow_signup` |
+| `TDNS_LDAP_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS` | `api.ldap.allow_signup_only_for_mapped_users` |
+| `TDNS_SSO_ENABLED` | `api.sso.enabled` |
+| `TDNS_SSO_AUTHORITY` | `api.sso.authority` |
+| `TDNS_SSO_CLIENT_ID` / `TDNS_SSO_CLIENT_SECRET` | OIDC client credentials |
+| `TDNS_SSO_METADATA_ADDRESS` | `api.sso.metadata_address` |
+| `TDNS_SSO_SCOPES` | `api.sso.scopes` (comma-separated) |
+| `TDNS_SSO_REDIRECT_URL` | `api.sso.redirect_url` |
+| `TDNS_SSO_ALLOW_SIGNUP` | `api.sso.allow_signup` |
+| `TDNS_SSO_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS` | `api.sso.allow_signup_only_for_mapped_users` |
+| `TDNS_SSO_MANAGED_GROUPS` | `api.sso.managed_groups` |
 | `TDNS_LOG_LEVEL` | `logging.level` |
 | `TDNS_ADMIN_PASSWORD` | Sets the admin password at startup and persists its hash |
 
@@ -159,6 +179,83 @@ the TOML file instead.
 - `auth.json` only stores hashes. To reset a forgotten password, stop the
   service, back up/remove `auth.json` (or set `TDNS_ADMIN_PASSWORD`) and start
   again.
+
+### Two-factor authentication (TOTP)
+
+Any local or LDAP account can enable a time-based one-time password:
+
+- The console's **Security** panel (or `POST /api/auth/2fa/initialize`)
+  returns a base32 secret, an `otpauth://` URI and a QR SVG; scan it with any
+  authenticator app.
+- Confirm one code with `POST /api/auth/2fa/enable` (`{"totp": "123456"}`).
+- Logins then require the code: the API answers the password-only login with
+  `401` and `{"totpRequired": true}`, and the client resubmits with `totp`.
+- Codes are single-use (a replayed code within its 30 s window is rejected).
+  Disabling needs a valid code; an administrator can reset a lost
+  authenticator with `POST /api/users/{username}/2fa/disable`.
+- SSO accounts cannot enable TOTP here: the identity provider manages their
+  second factor.
+
+### LDAP authentication
+
+`[api.ldap]` (or the `TDNS_LDAP_*` variables) lets a directory authenticate
+users. The server binds with the service account, searches
+`user_search_filter` under `search_base`, then re-binds as the user to check
+the password. `group_map` maps directory group CNs to local groups
+(`Administrators`, `DNS Administrators`, `DHCP Administrators`, `Everyone`).
+
+```toml
+[api.ldap]
+enabled = true
+server = "dc1.example.local"
+port = 636
+ssl = "ldaps"                     # none | starttls | ldaps
+bind_username = "CN=tdns,OU=Service,DC=example,DC=local"
+bind_password = "..."             # prefer TDNS_LDAP_BIND_PASSWORD
+search_base = "DC=example,DC=local"
+user_search_filter = "(sAMAccountName={0})"
+group_attribute = "memberOf"
+allow_signup = true
+allow_signup_only_for_mapped_users = true
+[api.ldap.group_map]
+"DNS Admins" = "Administrators"
+```
+
+- Certificate validation is on by default; `ignore_certificate_errors` exists
+  only for lab servers.
+- LDAP users are created on first login when `allow_signup` is set and have no
+  local password: the directory is the source of truth.
+- Group memberships are re-synced on every login when `group_map` is not
+  empty.
+
+### Single sign-on (OpenID Connect)
+
+`[api.sso]` enables an OIDC login button in the console:
+
+```toml
+[api.sso]
+enabled = true
+authority = "https://login.example.com/realms/lan"
+client_id = "tdns"
+client_secret = "..."             # prefer TDNS_SSO_CLIENT_SECRET
+# redirect_url = "https://dns.example.com/api/sso/callback"
+allow_signup = true
+allow_signup_only_for_mapped_users = true
+[api.sso.group_map]
+"dns-admins" = "Administrators"
+```
+
+- The callback URL registered at the provider is
+  `<api scheme>://<host>/api/sso/callback`; set `redirect_url` explicitly when
+  the server sits behind a proxy.
+- The flow uses the authorization code grant with PKCE, state and nonce.
+  Pending logins are kept in memory for 10 minutes and are single use.
+- The console receives the session token in the URL fragment (`/#token=...`),
+  stores it and clears the address bar; the fragment never reaches the server
+  or a proxy log.
+- Sign-up creates a local account linked to the provider's `sub`; group
+  membership follows `group_map` when `managed_groups` is on.
+- Accounts created through SSO cannot log in with a local password.
 
 ## Docker
 
@@ -292,11 +389,11 @@ different liveness check.
 
 ```sh
 # Upgrade to a specific release (configuration is preserved)
-sudo VERSION=v0.2.0 sh install.sh
+sudo VERSION=v0.4.0 sh install.sh
 sudo systemctl restart tdns
 
 # Roll back
-sudo VERSION=v0.2.0 sh install.sh
+sudo VERSION=v0.4.0 sh install.sh
 sudo systemctl restart tdns
 ```
 
@@ -319,7 +416,7 @@ docker compose up -d
 ```
 
 Roll back by pinning an older tag in `docker-compose.yml` (or `docker run`),
-for example `ghcr.io/gabryca/dnsserverrust:0.2.0`, and running
+for example `ghcr.io/gabryca/dnsserverrust:0.4.0`, and running
 `docker compose up -d` again. The `tdns-data` volume is untouched.
 
 ### Manual backup/restore

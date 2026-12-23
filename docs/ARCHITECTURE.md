@@ -20,7 +20,9 @@ document describes how the code is organized and how a query flows through the s
 | `config` | `Config` model for `tdns.toml`, `TDNS_*` environment overrides, validation. |
 | `error` | Shared `Error`/`Result` types. |
 | `acl` | Ordered allow/deny `NetworkAcl`, private-address classification. |
-| `auth` | Argon2id password hashing, sessions, API token, persisted in `auth.json`. |
+| `auth` | Argon2id password hashing, sessions, API token, RBAC, per-user TOTP and LDAP/SSO account types, persisted in `auth.json`. |
+| `ldap` | LDAP client for the `[api.ldap]` backend: service bind, user search, group lookup, user bind. |
+| `totp` | RFC 6238 one-time password generation and verification. |
 | `zone` | `ZoneStore` and `Zone`: BIND parser, RFC 1034/4592 lookup, AXFR, mutation with serial bump. |
 | `cache` | Moka-backed response cache with per-entry TTL ageing and negative caching. |
 | `blocklist` | hosts/plain/wildcard/Adblock parsing, suffix matching, allow list, atomic reload. |
@@ -28,7 +30,7 @@ document describes how the code is organized and how a query flows through the s
 | `client` | Low-level validated DNS exchange over UDP/TCP, shared by the forwarder and the recursor. |
 | `recursor` | Iterative resolution from the root hints: referral chasing, glue handling, CNAME following, bailiwick filtering, depth/loop limits. |
 | `stats` | Lock-free counters, QPS ring buffer, Prometheus exposition. |
-| `control` | `ServerControl`: shared state (config, zones, cache, block list, forwarder, auth, stats, ACLs, shutdown token). |
+| `control` | `ServerControl`: shared state (config, runtime settings overlay, zones, cache, block list, forwarder, auth, stats, ACLs, shutdown token). |
 | `pipeline` | The resolution pipeline shared by all transports. |
 | `server` | UDP/TCP listeners, per-query handling, AXFR streaming. |
 
@@ -136,8 +138,8 @@ flag, so a single instance can serve authority publicly while recursing only for
 
 - **Zones:** one BIND-format file per zone under `zones.dir` (`*.zone`). Writes are atomic
   (temporary file, fsync, rename) and bump the SOA serial.
-- **Auth state:** `api.auth_file` (default `data/auth.json`) stores only hashes, written with
-  restrictive permissions.
+- **Auth state:** `api.auth_file` (default `data/auth.json`) stores the password hash, the API
+  token hash, SSO subject identifiers and TOTP secrets, written with restrictive permissions.
 - There is no database. Runtime counters and the cache are in memory and lost on restart.
 
 ## Testing strategy

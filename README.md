@@ -3,7 +3,7 @@
 [![CI](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml/badge.svg)](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
-[![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-informational.svg)](Cargo.toml)
+[![Version 0.4.0](https://img.shields.io/badge/version-0.4.0-informational.svg)](Cargo.toml)
 
 A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer),
 built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
@@ -12,12 +12,12 @@ response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP
 transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system and
 a small web console.
 
-> **Status: 0.3.0.** Covered by 390+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
+> **Status: 0.4.0.** Covered by 400+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
 > DoT/DoQ/DoH3, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
-> serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC, EDNS ECS, QNAME
-> minimisation, 0x20, catalog-zone clustering, dynamic app loading and per-zone APP records.
-> Remaining gaps (LDAP/SSO/TOTP auth, cluster auth/user sync, runtime application of synced
-> settings) are listed in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC with TOTP, LDAP and
+> OpenID Connect SSO, EDNS ECS, QNAME minimisation, 0x20, catalog-zone clustering with user
+> and settings sync, dynamic app loading and per-zone APP records. Remaining gaps are listed in
+> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked automatically, see
 [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md)).
@@ -62,7 +62,7 @@ The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
 ### Ubuntu / Debian (including ARM64)
 
 ```sh
-VERSION=v0.3.0 sh scripts/install.sh
+VERSION=v0.4.0 sh scripts/install.sh
 systemctl enable --now tdns
 ```
 
@@ -81,7 +81,8 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | Block lists: hosts/plain/wildcard/Adblock subset, allowlist, remote sources, hot reload | Implemented |
 | Recursion policy ACL and zone-transfer ACL | Implemented |
 | HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded web console | Implemented |
-| Argon2id admin auth, sessions, API token, login lockout | Implemented |
+| Argon2id admin auth, sessions, API token, login lockout, TOTP 2FA | Implemented |
+| LDAP and OpenID Connect SSO auth backends | Implemented |
 | DNSSEC signing (Ed25519/ECDSAP256, NSEC + NSEC3) and validation (chain + NSEC/NSEC3 proofs, AD bit) | Implemented |
 | DoT, DoQ and DoH3 | Implemented |
 | Secondary/stub/forwarder zones, NOTIFY, IXFR, TSIG, dynamic updates (RFC 2136) | Implemented |
@@ -89,7 +90,7 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | EDNS ECS, QNAME minimisation, 0x20 randomisation | Implemented |
 | DHCPv4 server (scopes, leases, DNS updates) + API | Implemented |
 | Multi-user RBAC (users/groups/sections, per-zone permissions) | Implemented |
-| Clustering (primary/secondary config sync, RFC 9432 catalog zones) | Partial (auth not synced; synced settings need a restart) |
+| Clustering (primary/secondary config sync incl. users and live settings, RFC 9432 catalog zones) | Partial (no promotion/failover) |
 | Plugin apps (`tdns-app-abi` cdylibs, per-zone APP records; .NET apps incompatible) | Implemented |
 
 Full matrix: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
@@ -175,7 +176,8 @@ cookies or query-string tokens. Full reference with request/response examples:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/login` | `{"password": "..."}` → session token |
+| POST | `/api/login` | `{"username"?, "password": "...", "totp"?}` → session token (401 `totpRequired` asks for the code) |
+| GET | `/api/sso/status`, `/api/sso/login`, `/api/sso/callback` | OpenID Connect SSO (when `[api.sso]` is enabled) |
 | GET | `/health` | Public liveness probe |
 | GET | `/api/status`, `/api/dashboard/stats` | Server status and counters |
 | GET | `/api/settings` | Effective configuration |
@@ -188,7 +190,8 @@ cookies or query-string tokens. Full reference with request/response examples:
 | GET | `/api/blocklist` | Block-list stats |
 | POST | `/api/blocklist/reload` | Reload block lists |
 | POST/DELETE | `/api/auth/token` | Create / revoke the API token |
-| POST | `/api/auth/password` | Change the admin password |
+| POST | `/api/auth/password` | Change a password (own, or admin reset) |
+| GET/POST | `/api/auth/2fa…` | TOTP status / initialize / enable / disable |
 | GET/POST/DELETE | `/api/users…` | RBAC user management (Administration section) |
 | GET/POST | `/api/zones/{zone}/dnssec…` | DNSSEC signing status / sign / unsigned |
 | GET | `/api/dhcp/scopes`, `/api/dhcp/leases` | DHCP scopes and leases |

@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.2.0** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.4.0** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,20 +21,22 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.2.0` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.4.0` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
 
-Every `/api/*` route except `POST /api/login`, and also `/metrics`, requires a **bearer token** in
-the `Authorization` header:
+Every `/api/*` route except `POST /api/login` and the `/api/sso/*` routes, and also `/metrics`,
+requires a **bearer token** in the `Authorization` header:
 
 ```
 Authorization: Bearer <token>
 ```
 
 The scheme name is case-insensitive and surrounding whitespace around the token is trimmed.
-There are **no cookies and no query-string tokens**; the only accepted credential is the header.
+There are **no cookies and no query-string tokens** for authentication; the only accepted
+credential is the header. (The SSO callback carries OAuth `code`/`state` parameters in the query
+string, but it derives its session server-side and hands it to the console in the URL fragment.)
 
 Two kinds of token are accepted:
 
@@ -101,7 +103,8 @@ Errors from the API are JSON objects with a single `error` field:
 | `500 Internal Server Error` | Unexpected internal failure (I/O, poisoned state). The message is the generic `internal server error`; details are logged server-side. |
 
 Core errors map to HTTP as follows: configuration, zone, auth, cache and protocol errors become
-`400` with the error text; everything else becomes `500` with a generic message.
+`400` with the error text; a required TOTP code becomes `401` with `"totpRequired": true`;
+everything else becomes `500` with a generic message.
 
 Unknown paths, including unknown `/api/...` paths, fall through to:
 
@@ -135,6 +138,9 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET | `/` | No | Embedded web console (HTML). |
 | GET | `/health` | No | Liveness probe. |
 | POST | `/api/login` | No | Create a session token. |
+| GET | `/api/sso/status` | No | Whether SSO is enabled. |
+| GET | `/api/sso/login` | No | Start the OIDC flow (redirect to the provider). |
+| GET | `/api/sso/callback` | No | Finish the OIDC flow (redirect to the console). |
 | GET | `/dns-query` | No | DNS-over-HTTPS, base64url `dns` parameter. |
 | POST | `/dns-query` | No | DNS-over-HTTPS, wire-format body. |
 | POST | `/api/logout` | Yes | Revoke the presented session. |
@@ -155,7 +161,12 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | POST | `/api/blocklist/reload` | Yes | Reload block lists. |
 | POST | `/api/auth/token` | Yes | Create/rotate the API token. |
 | DELETE | `/api/auth/token` | Yes | Revoke the API token. |
-| POST | `/api/auth/password` | Yes | Change the admin password. |
+| POST | `/api/auth/password` | Yes | Change a password (own, or admin reset). |
+| GET | `/api/auth/2fa` | Yes | Whether the caller has TOTP enabled. |
+| POST | `/api/auth/2fa/initialize` | Yes | Start TOTP enrollment (secret, otpauth URI, QR SVG). |
+| POST | `/api/auth/2fa/enable` | Yes | Confirm a code and enable TOTP. |
+| POST | `/api/auth/2fa/disable` | Yes | Disable the caller's TOTP after proving a code. |
+| POST | `/api/users/{username}/2fa/disable` | Yes | Administrator reset of a user's TOTP. |
 | GET | `/api/dnsClient/resolve` | Yes | Resolve a name through the server pipeline. |
 | GET | `/metrics` | Yes | Prometheus metrics. |
 | GET | `/api/zones/{zone}/dnssec` | Yes | DNSSEC signing status of a primary zone. |
@@ -191,18 +202,22 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{ "status": "ok", "version": "0.2.0", "uptime_secs": 1234 }
+{ "status": "ok", "version": "0.4.0", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
 
-Exchanges the admin password for an expiring session token. No authentication. Body limit 4 KiB.
+Exchanges a user's credentials for an expiring session token. No authentication. Body limit 4 KiB.
+Local, LDAP and (second-factor-protected) accounts all log in here; SSO accounts use the SSO flow.
 
 Request:
 
 ```json
-{ "password": "correct horse battery" }
+{ "username": "admin", "password": "correct horse battery", "totp": "123456" }
 ```
+
+`username` defaults to `admin`; `totp` is only needed when the account has two-factor
+authentication enabled.
 
 Success (`200`):
 
@@ -215,7 +230,8 @@ Errors:
 | Status | Body | Cause |
 | --- | --- | --- |
 | `400` | `{ "error": "..." }` | Missing/invalid JSON, or missing `password` field. |
-| `401` | `{ "error": "invalid credentials" }` or the lockout message | Wrong password, or the client is temporarily locked out. |
+| `401` | `{ "error": "..." }` | Wrong credentials, or the client is temporarily locked out. |
+| `401` | `{ "error": "a time-based one-time password is required", "totpRequired": true }` | The password was correct but the account needs a TOTP code: resubmit with `totp`. |
 
 The token is a session: it expires after `api.session_ttl_secs` and does not survive a restart.
 Use `POST /api/auth/token` for a non-expiring token.
@@ -225,6 +241,35 @@ TOKEN=$(curl -s -X POST http://127.0.0.1:5380/api/login \
   -H 'content-type: application/json' \
   -d '{"password":"correct horse battery"}' | jq -r .token)
 ```
+
+### `GET /api/sso/status`
+
+Always `200`, whether or not SSO is configured:
+
+```json
+{ "enabled": true, "signup": true }
+```
+
+### `GET /api/sso/login`
+
+Starts the OpenID Connect authorization-code flow (PKCE S256, `state`, `nonce`) and answers `302`
+to the provider. Answers `404` with a JSON error when `[api.sso] enabled` is false or the provider
+metadata cannot be reached.
+
+### `GET /api/sso/callback?code=<code>&state=<state>`
+
+Finishes the flow: exchanges the code, verifies the ID token (signature via the provider JWKS,
+issuer, audience, expiry, nonce), provisions or updates the local account and creates a session.
+It always answers `302` to the console - `/#token=<session token>` on success or
+`/#error=<message>` on failure - except when SSO is disabled (`404`). The fragment is never sent to
+the server, so the token does not appear in access logs.
+
+## Single sign-on
+
+`[api.sso]` (see [OPERATIONS.md](OPERATIONS.md)) enables the SSO button in the console and the
+three routes above. Accounts created through SSO are marked as such in the user list and cannot
+log in with a local password. Group membership follows `group_map` when `managed_groups` is on,
+and `allow_signup`/`allow_signup_only_for_mapped_users` control first-login provisioning.
 
 ### `GET /dns-query` and `POST /dns-query`
 
@@ -308,7 +353,7 @@ Revokes the API token. Existing sessions are unaffected.
 
 ### `POST /api/auth/password`
 
-Changes the admin password. Existing sessions remain valid.
+Changes a password. Existing sessions remain valid. Without `username` the caller's own password changes and `current_password` (plus `totp` when 2FA is enabled) must be supplied; with `username` an administrator resets another account and no current password is needed.
 
 Request:
 
@@ -324,8 +369,41 @@ Errors:
 
 | Status | Cause |
 | --- | --- |
-| `400` | New password shorter than 8 characters, malformed JSON. |
-| `401` | `current_password` is wrong. |
+| `400` | New password shorter than 8 characters, malformed JSON, or the account's password is managed by LDAP/SSO. |
+| `401` | `current_password` is wrong, or the TOTP code is missing/wrong. |
+
+## Two-factor authentication (TOTP)
+
+Any local or LDAP account can add a time-based one-time password as a second factor; SSO accounts are managed by their identity provider instead.
+
+### `GET /api/auth/2fa`
+
+```json
+{ "totpEnabled": false }
+```
+
+### `POST /api/auth/2fa/initialize`
+
+Generates a pending secret (nothing changes at login until it is confirmed) and returns it with the
+`otpauth://` URI and an SVG QR code:
+
+```json
+{ "secret": "JBSWY3DPEHPK3PXP...", "otpauthUri": "otpauth://totp/dns-server:admin?secret=...", "qrSvg": "<svg ...>...</svg>" }
+```
+
+### `POST /api/auth/2fa/enable`
+
+`{ "totp": "123456" }` - confirms the pending secret with a code (± one 30 s step) and enables it.
+
+### `POST /api/auth/2fa/disable`
+
+`{ "totp": "123456" }` - disables the caller's 2FA after proving a valid code. A used code cannot be
+replayed.
+
+### `POST /api/users/{username}/2fa/disable`
+
+Administration `modify` permission. Resets a user's 2FA (lost authenticator). Refused for the
+caller's own account: use `/api/auth/2fa/disable` instead.
 
 ## Status, settings and metrics
 
@@ -335,7 +413,7 @@ A summary of the running server.
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.4.0",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -823,11 +901,13 @@ The single hardcoded admin from 0.1.0 is now a user model: users belong to group
 names) and permissions are per-section flags (View/Modify/Delete) over the sections Dashboard,
 Zones, Cache, Allowed, Blocked, Apps, DnsClient, Settings, DhcpServer, Administration, Logs.
 Zones additionally support per-zone sub-item permissions. The legacy single API token principal
-keeps full access. Existing auth files (v1) migrate automatically: the old admin password hash
-becomes user `admin` in `Administrators`.
+keeps full access. Existing auth files migrate automatically: v1 (single admin hash) and v2
+(users without account types) become v3, where each user also records its account type
+(`local`, `ldap`, `sso`), display name, SSO identity and TOTP state.
 
-`POST /api/login` accepts `{ "username": "alice", "password": "..." }`; `username` is optional
-and defaults to `admin`, so 0.1.0 clients keep working.
+`POST /api/login` accepts `{ "username": "alice", "password": "...", "totp": "123456" }`;
+`username` is optional and defaults to `admin`, and `totp` is only required for accounts with
+two-factor authentication enabled.
 
 ### `GET /api/users` / `POST /api/users`
 
@@ -903,8 +983,11 @@ config hash; a matching `If-None-Match` returns `304`.
 
 ### `GET /api/cluster/transferConfig`
 
-Returns the configuration snapshot (zones with text + metadata, global settings, TSIG keys) that
-secondaries apply. Auth files, the cluster section itself and DHCP scopes are not included.
+Returns the configuration snapshot (v2: zones with text + metadata, global settings, AXFR/UPDATE
+ACLs, TSIG keys and the API user table) that secondaries apply. Sessions, the API token, the
+cluster section itself and DHCP scopes are not included. The snapshot carries credential material
+(password hashes, TOTP secrets, TSIG secrets): keep the cluster link authenticated and, ideally,
+behind TLS.
 
 ### `POST /api/cluster/notify`
 
@@ -915,7 +998,9 @@ primary: `409`.
 
 - The API binds to loopback (`127.0.0.1:5380`) by default. The container listens on
   `0.0.0.0:5380`; expose it only behind a firewall or reverse proxy.
-- Authentication is a bearer header only. Because no cookies are used, there is no CSRF surface.
+- Authentication is a bearer header only (the SSO callback is the one exception: it is a browser
+  redirect flow that hands the session to the console in the URL fragment). Because no
+  authentication cookies are used, there is no CSRF surface.
 - No CORS layer is configured: the bundled console is same-origin, and cross-origin browser
   clients are blocked by the browser unless a reverse proxy adds CORS headers.
 - There is no TLS in-process on the API listener. Put a reverse proxy in front for HTTPS; DoH is
@@ -927,9 +1012,10 @@ primary: `409`.
   received over the API, so API input cannot read arbitrary files.
 - Zone transfers (AXFR/IXFR) are **not** part of the HTTP API - they are served only on the TCP DNS
   listener and gated by `zones.allow_axfr_from`. DoH cannot transfer zones.
-- The auth file stores only hashes (Argon2id for the password, SHA-256 for the API token) and is
-  written with mode `0600` on Unix. Sessions live in memory only.
-- Login is rate-limited with exponential lockout per client IP.
+- The auth file stores the Argon2id password hash, the SHA-256 API-token hash, the SSO subject
+  identifiers and the base32 TOTP secrets (they are needed to verify codes), and is written with
+  mode `0600` on Unix. Sessions live in memory only. `GET /api/settings` redacts every secret.
+- Login is rate-limited with exponential lockout per client IP; TOTP codes are single-use.
 
 ## Compatibility with the Technitium API
 

@@ -6,6 +6,72 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+Auth backends and cluster completeness: the remaining gaps listed in `docs/COMPATIBILITY.md`
+(after 0.3.0) are closed - LDAP, SSO and TOTP authentication, cluster auth/user sync and runtime
+application of synced settings.
+
+### Added
+
+- LDAP authentication (`[api.ldap]`): service-account bind, subtree user search
+  with RFC 4515-escaped filters, UPN-or-DN user re-bind, group CNs from
+  `memberOf` with a reverse `member`/`uniqueMember`/`memberUid` fallback,
+  mapping of directory groups onto local groups, and first-login account
+  provisioning with the upstream signup policy. Supports plain LDAP, StartTLS
+  and LDAPS with certificate validation on by default, bounded timeouts and
+  search limits, and no referral chasing. Covered by a BER-speaking mock
+  LDAP server (plain and TLS).
+- OpenID Connect single sign-on (`[api.sso]`): authorization code flow with
+  PKCE (S256), state and nonce, RS256 ID tokens verified against the provider
+  JWKS, discovery with a one hour cache, bounded single-use pending logins,
+  group mapping, managed groups and the upstream signup policy. New public
+  routes `GET /api/sso/status`, `/api/sso/login` and `/api/sso/callback`; the
+  console receives the session token in the URL fragment and clears it.
+- Two-factor authentication (TOTP, RFC 6238) for local and LDAP accounts:
+  `GET /api/auth/2fa`, `POST /api/auth/2fa/{initialize,enable,disable}` and an
+  administrator reset at `POST /api/users/{username}/2fa/disable`. Codes are
+  single-use (replay of an accepted step is rejected); enrollment returns the
+  secret, the `otpauth://` URI and a QR SVG. Changing a password requires the
+  code when 2FA is enabled.
+- Cluster snapshot v2: the API user table (hashes, groups, permissions, TOTP
+  secrets) is now synced to secondaries, and the snapshot settings are
+  applied to the running node - recursion mode/ACL, forwarder and ECS
+  settings, AXFR/UPDATE ACLs, TSIG keys, cache behaviour and block-list
+  settings - through a lock-free runtime overlay (`ServerControl::runtime`,
+  `effective_config`, `apply_runtime_settings`). An empty user list is never
+  applied, a table without an enabled administrator is refused, and the
+  secondary keeps its API token and sessions. Recursor-owned fields
+  (`root_hints`, `dnssec_validation`, `trust_anchors`, `qname_minimisation`)
+  and moka cache capacity still need a restart.
+- Web console: username field, automatic TOTP challenge, SSO sign-in button,
+  SSO fragment handling and a Security panel to enroll or disable 2FA.
+- Auth file format v3 (account type, SSO identity, TOTP state); v1 and v2
+  files are migrated on load.
+
+### Changed
+
+- `POST /api/login` accepts an optional `username` and `totp`; a correct
+  password on a 2FA account answers `401 {"totpRequired": true}`.
+- `POST /api/auth/password` takes an optional `totp` and an optional
+  `username` for administrative resets.
+- `GET /api/settings` returns the effective runtime configuration and
+  redacts secrets (TSIG secrets, LDAP bind password, SSO client secret,
+  cluster API token) with `************`.
+- The cluster configuration snapshot is version 2; a v1 snapshot is still
+  accepted by secondaries (it just does not carry users or the UPDATE ACL).
+
+### Security
+
+- TOTP codes are single-use; SSO uses PKCE, state and nonce with a bounded
+  single-use state store, and always redirects to a relative console URL so a
+  poisoned `Host` header cannot leak the session token.
+- One rustls crypto provider (aws-lc-rs) is installed per process: the
+  dependency graph compiles both providers (ring comes in through the OIDC
+  HTTP client) and rustls panics when it has to choose implicitly.
+- A v2 cluster snapshot carries credential material and must only travel over
+  authenticated, ideally TLS, cluster links.
+
 ## [0.3.0] - 2026-12-23
 
 Catalog-zone clustering, dynamic app loading and DoH3: the remaining 0.2.0 parity gaps listed in `docs/COMPATIBILITY.md` are closed except auth backends (LDAP/SSO/TOTP), cluster auth/user sync and runtime application of synced settings.
@@ -188,6 +254,7 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.4.0
 [0.3.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.3.0
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0

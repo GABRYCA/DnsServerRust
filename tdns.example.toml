@@ -11,14 +11,8 @@ tcp_idle_timeout_secs = 30
 max_udp_payload = 1232
 max_concurrent_queries = 4096
 query_timeout_ms = 10000
-# Per-client-subnet query-per-minute (QPM) rate limiting (upstream defaults:
-# 0.0.0.0/32:600, 0.0.0.0/24:6000, ::/128:600, ::/64:1200, ::/56:6000).
-# An empty qpm_limits list uses those built-in defaults; 0 per tuple is unlimited.
 qpm_enabled = true
 qpm_limits = []
-# qpm_limits = [
-#     { network = "203.0.113.0/24", udp_per_min = 60, tcp_per_min = 60 },
-# ]
 qpm_bypass = []
 qpm_sample_minutes = 5
 
@@ -30,19 +24,11 @@ forwarder_protocol = "udp"
 timeout_ms = 2000
 retries = 2
 prefer_ipv6 = false
-# DNSSEC validation of iterative answers (route-signed zones get AD;
-# bogus answers fail with SERVFAIL). Trust anchors default to the two
-# built-in root DS records (key tags 20326 and 38696).
 dnssec_validation = true
 trust_anchors = []
-# trust_anchors = ["example.com. IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"]
-# EDNS Client Subnet (RFC 7871). Off by default; when enabled, upstream queries
-# carry ECS capped to /24 (IPv4) / /56 (IPv6).
 ecs_enabled = false
 ecs_ipv4_prefix = 24
 ecs_ipv6_prefix = 56
-ecs_ipv4_override = "192.0.2.1"
-ecs_ipv6_override = "2001:db8::1"
 qname_minimisation = true
 randomize_name = false
 
@@ -53,7 +39,6 @@ max_bytes = 268435456
 min_ttl = 0
 max_ttl = 86400
 negative_ttl = 300
-# Serve-stale (RFC 8767) and prefetch, upstream defaults.
 serve_stale = true
 serve_stale_ttl_secs = 259200
 serve_stale_answer_ttl_secs = 30
@@ -68,13 +53,8 @@ dir = "data/zones"
 auto_reload = true
 default_ttl = 300
 allow_axfr_from = []
-# Networks allowed to send RFC 2136 dynamic updates ([] denies all).
 allow_update_from = []
-# TSIG keys for zone transfers/updates. secret_base64 is the base64 HMAC secret.
 tsig_keys = []
-# tsig_keys = [
-#     { name = "xfr-key.", secret_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
-# ]
 
 [blocklist]
 enabled = false
@@ -88,80 +68,6 @@ block_aaaa = "::"
 refresh_interval_secs = 86400
 txt_report = false
 
-[dhcp]
-enabled = false
-scopes = []
-leases_file = "data/dhcp-leases.json"
-# scopes = [
-#     {
-#         name = "lan",
-#         enabled = true,
-#         bind = "192.168.1.1:67",
-#         starting_address = "192.168.1.100",
-#         ending_address = "192.168.1.200",
-#         subnet_mask = "255.255.255.0",
-#         lease_time_secs = 86400,
-#         domain_name = "lan.internal",
-#         dns_servers = ["192.168.1.1"],
-#         router = "192.168.1.1",
-#         domain_search_list = ["lan.internal"],
-#         exclusions = ["192.168.1.150"],
-#         reservations = { "aa:bb:cc:dd:ee:ff" = "192.168.1.10" },
-#         allow_only_reserved_leases = false,
-#         dns_updates = true,
-#         dns_ttl = 900,
-#     },
-# ]
-
-[transports]
-dot_enabled = false
-dot_listen = ["0.0.0.0:853", "[::]:853"]
-doq_enabled = false
-doq_listen = ["0.0.0.0:853", "[::]:853"]
-# DoH3 (RFC 8484 over HTTP/3, RFC 9114) shares the DoT/DoQ certificate. It
-# needs its own QUIC/UDP address (default 443, matching upstream's DoH port).
-doh3_enabled = false
-doh3_listen = ["0.0.0.0:443", "[::]:443"]
-tls_certificate = "/etc/tdns/tls-cert.pem"
-tls_private_key = "/etc/tdns/tls-key.pem"
-
-[apps]
-enabled = []
-folder = "data/apps"
-configs = {}
-# configs = {
-#     synthesizer = '{"suffix":"synth.example.com","a":"192.0.2.1","ttl":60}',
-#     refuse-list = '{"names":["ads.example"]}',
-#     query-logger = '{"path":"data/query.log"}',
-# }
-
-[cluster]
-enabled = false
-role = "primary"
-primary_url = "https://dns-primary.example:5380"
-poll_interval_secs = 900
-heartbeat_interval_secs = 30
-api_token = "change-me"
-# Zone replication: "snapshot" pulls zones over the HTTP API, "catalog"
-# replicates them through an RFC 9432 catalog zone (an ordinary primary zone
-# on the primary, an ordinary secondary zone on consumers).
-zone_sync = "snapshot"
-# Catalog zone name; defaults to cluster-catalog.<cluster_domain>.
-# catalog_zone = "cluster-catalog.example.com"
-# Primary only: publish every zone in the catalog (false: only zones assigned
-# to it through their metadata).
-catalog_include_all = true
-# Secondary only: the primary's DNS address for catalog/member transfers.
-# primary_dns = "192.0.2.53:53"
-# Primary only: DNS addresses of secondaries (NOTIFY targets for catalog and
-# member changes; any port).
-secondary_dns = []
-# Shared TSIG key name (from [zones].tsig_keys) for catalog/member transfers.
-# transfer_tsig_key = "xfr-key."
-# Reject mutating API calls on a cluster secondary (409), except node-local
-# auth operations (/api/logout, /api/auth/token, /api/auth/password).
-secondary_read_only = true
-
 [api]
 enabled = true
 listen = "127.0.0.1:5380"
@@ -169,8 +75,80 @@ auth_file = "data/auth.json"
 session_ttl_secs = 28800
 trusted_proxies = []
 
+[api.ldap]
+enabled = false
+server = ""
+port = 389
+ssl = "none"
+ignore_certificate_errors = false
+bind_username = ""
+bind_password = ""
+search_base = ""
+user_search_filter = "(sAMAccountName={0})"
+group_attribute = "memberOf"
+allow_signup = true
+allow_signup_only_for_mapped_users = true
+timeout_ms = 15000
+
+[api.ldap.group_map]
+
+[api.sso]
+enabled = false
+authority = ""
+client_id = ""
+client_secret = ""
+metadata_address = ""
+scopes = [
+    "openid",
+    "profile",
+    "email",
+]
+redirect_url = ""
+allow_signup = true
+allow_signup_only_for_mapped_users = true
+managed_groups = true
+
+[api.sso.group_map]
+
 [logging]
 level = "info"
 console = true
 format = "text"
 query_log = false
+
+[dhcp]
+enabled = false
+scopes = []
+
+[transports]
+dot_enabled = false
+dot_listen = [
+    "0.0.0.0:853",
+    "[::]:853",
+]
+doq_enabled = false
+doq_listen = [
+    "0.0.0.0:853",
+    "[::]:853",
+]
+doh3_enabled = false
+doh3_listen = [
+    "0.0.0.0:443",
+    "[::]:443",
+]
+
+[apps]
+enabled = []
+folder = "data/apps"
+
+[apps.configs]
+
+[cluster]
+enabled = false
+role = "primary"
+poll_interval_secs = 900
+heartbeat_interval_secs = 30
+zone_sync = "snapshot"
+catalog_include_all = true
+secondary_dns = []
+secondary_read_only = true
