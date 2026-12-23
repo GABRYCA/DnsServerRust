@@ -869,7 +869,7 @@ impl Zone {
         // lookup and a `Name` allocation per label) is skipped.
         if data.has_delegations {
             let mut node = qname.clone();
-            while &node != &self.origin {
+            while node != self.origin {
                 if let Some(ns) = data.rrset(&node, RecordType::NS) {
                     if qtype == RecordType::DS && node == *qname {
                         return self.query_ds(&data, qname, dnssec_ok);
@@ -883,11 +883,11 @@ impl Zone {
             }
         }
 
-        if data.existing.contains(&qname) {
-            if let Some(answer) = self.answer_at(&data, &qname, &qname, qtype, dnssec_ok, false) {
+        if data.existing.contains(qname) {
+            if let Some(answer) = self.answer_at(&data, qname, qname, qtype, dnssec_ok, false) {
                 return answer;
             }
-            return self.negative(&data, &qname, ResponseCode::NoError, dnssec_ok);
+            return self.negative(&data, qname, ResponseCode::NoError, dnssec_ok);
         }
 
         // Wildcard: source of synthesis is *.<closest encloser>.
@@ -902,17 +902,17 @@ impl Zone {
             && data.existing.contains(&wildcard.canonical())
         {
             if let Some(mut answer) =
-                self.answer_at(&data, &wildcard, &qname, qtype, dnssec_ok, true)
+                self.answer_at(&data, &wildcard, qname, qtype, dnssec_ok, true)
             {
-                self.push_next_closer_proof(&data, &qname, dnssec_ok, &mut answer.authorities);
+                self.push_next_closer_proof(&data, qname, dnssec_ok, &mut answer.authorities);
                 return answer;
             }
             // The wildcard node exists but has no record of this type: this is
             // NODATA, not NXDOMAIN (RFC 4592).
-            return self.negative(&data, &qname, ResponseCode::NoError, dnssec_ok);
+            return self.negative(&data, qname, ResponseCode::NoError, dnssec_ok);
         }
 
-        self.negative(&data, &qname, ResponseCode::NXDomain, dnssec_ok)
+        self.negative(&data, qname, ResponseCode::NXDomain, dnssec_ok)
     }
 
     fn query_apex(&self, data: &ZoneData, qtype: RecordType, dnssec_ok: bool) -> ZoneAnswer {

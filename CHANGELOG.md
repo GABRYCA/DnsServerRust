@@ -16,6 +16,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cloning them. Longest-suffix zone matching is O(labels) for large zone sets.
   Criterion hot-path benchmarks improved 2.6x (full packet path) to 165x
   (1000-zone lookup).
+- UDP listener: datagrams are drained in batches per wakeup, a query that
+  never waits is answered inline instead of allocating a task and paying a
+  scheduler round trip (only genuinely pending work is spawned), sockets get
+  the upstream 2 MiB datagram buffers, and a Windows connection-reset report
+  no longer stalls a receive loop for 10 ms.
+- QPM limiter: the state mutex is taken once per query instead of once per
+  matching rule, and the wall clock is not read when the limiter is disabled.
 
 ### Added
 

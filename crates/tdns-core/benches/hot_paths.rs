@@ -10,8 +10,9 @@ use hickory_proto::rr::{Name, RecordType};
 use tdns_core::{
     auth::AuthService,
     blocklist::BlockList,
-    config::{BlocklistConfig, Config, RecursionMode},
+    config::{BlocklistConfig, Config, RecursionMode, ServerConfig},
     control::ServerControl,
+    ratelimit::{QueryClass, RateLimiter},
     server::handle_packet,
     zone::ZoneStore,
 };
@@ -111,6 +112,29 @@ fn packet_path(criterion: &mut Criterion) {
             ))
         })
     });
+
+    // Split the packet path: resolution (decode, pipeline, stats) versus
+    // response encoding.
+    let request = wire::decode(&packet).unwrap();
+    let view = tdns_proto::message::RequestView::new(&request).unwrap();
+    criterion.bench_function("resolve authoritative A hit", |bencher| {
+        bencher.iter(|| {
+            runtime.block_on(control.resolve_transport(
+                black_box(&view),
+                black_box(peer),
+                Transport::Udp,
+            ))
+        })
+    });
+    let response = runtime.block_on(async {
+        match handle_packet(&control, &packet, peer, Transport::Udp).await {
+            Some(tdns_core::server::PacketOutcome::Response(bytes)) => wire::decode(&bytes).unwrap(),
+            _ => panic!("expected a response"),
+        }
+    });
+    criterion.bench_function("encode authoritative A hit", |bencher| {
+        bencher.iter(|| wire::encode(black_box(&response)))
+    });
 }
 
 fn blocklist_check(criterion: &mut Criterion) {
@@ -153,12 +177,23 @@ fn wire_codec(criterion: &mut Criterion) {
     });
 }
 
+fn qpm_check(criterion: &mut Criterion) {
+    let limiter = RateLimiter::new(&ServerConfig::default()).unwrap();
+    let peer = "192.0.2.10".parse().unwrap();
+    // A fixed timestamp keeps the minute buckets stable across iterations.
+    let now = 1_700_000_000;
+    criterion.bench_function("qpm check (default limits)", |bencher| {
+        bencher.iter(|| limiter.check_at(black_box(peer), QueryClass::Udp, black_box(now)))
+    });
+}
+
 criterion_group!(
     benches,
     zone_lookup,
     zone_lookup_many_zones,
     packet_path,
     blocklist_check,
+    qpm_check,
     wire_codec
 );
 criterion_main!(benches);

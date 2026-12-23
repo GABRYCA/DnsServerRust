@@ -214,6 +214,11 @@ impl RateLimiter {
 
     /// Decide the fate of one query using the wall clock.
     pub fn check(&self, peer: IpAddr, class: QueryClass) -> QpmDecision {
+        if !self.enabled {
+            // The clock read is not free and the limiter is disabled most of
+            // the time in benchmarks and small deployments.
+            return QpmDecision::Allow;
+        }
         self.check_at(peer, class, unix_now())
     }
 
@@ -228,6 +233,9 @@ impl RateLimiter {
 
         let minute = now_secs / 60;
         let bucket_class = class.bucket();
+        // One lock acquisition for the whole query: most peers match two or
+        // three rules and every `record` used to take the mutex again.
+        let mut state = self.lock();
         // Most specific tuple that is over budget, if any.
         let mut exceeded: Option<(IpNet, u8)> = None;
         for rule in &self.rules {
@@ -238,7 +246,7 @@ impl RateLimiter {
             let Some(group) = group_for(peer, rule.network.prefix_len()) else {
                 continue;
             };
-            let total = self.record((group, bucket_class), minute);
+            let total = record(&mut state, (group, bucket_class), minute, self.sample_minutes);
             if total / self.sample_minutes >= limit {
                 let prefix = rule.network.prefix_len();
                 if exceeded
@@ -256,7 +264,6 @@ impl RateLimiter {
         self.limited.fetch_add(1, Ordering::Relaxed);
         match class {
             QueryClass::Udp => {
-                let mut state = self.lock();
                 let attempt = state.exceeded.entry((group, QueryClass::Udp)).or_insert(0);
                 let current = *attempt;
                 *attempt = attempt.wrapping_add(1);
@@ -278,22 +285,23 @@ impl RateLimiter {
         self.limited.load(Ordering::Relaxed)
     }
 
-    fn record(&self, key: (IpNet, QueryClass), minute: u64) -> u64 {
-        let mut state = self.lock();
-        if !state.window.contains_key(&key) && state.window.len() >= MAX_TRACKED_KEYS {
-            state.prune(minute, self.sample_minutes);
-        }
-        let ring = state
-            .window
-            .entry(key)
-            .or_insert_with(|| MinuteRing::new(self.sample_minutes as usize));
-        ring.record(minute);
-        ring.window_total(minute)
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Record one query for `key` and return its window total. Assumes the
+/// caller already holds the state lock.
+fn record(state: &mut State, key: (IpNet, QueryClass), minute: u64, sample_minutes: u64) -> u64 {
+    if !state.window.contains_key(&key) && state.window.len() >= MAX_TRACKED_KEYS {
+        state.prune(minute, sample_minutes);
+    }
+    let ring = state
+        .window
+        .entry(key)
+        .or_insert_with(|| MinuteRing::new(sample_minutes as usize));
+    ring.record(minute);
+    ring.window_total(minute)
 }
 
 fn rule_from(config: &QpmLimitConfig) -> Result<LimitRule> {

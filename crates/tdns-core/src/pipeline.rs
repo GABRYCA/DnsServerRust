@@ -932,7 +932,7 @@ fn builtin(
     // A name is below a single-label zone exactly when its last label is that
     // zone's label, compared case-insensitively without building a `Name` per
     // query (the previous code parsed four constant names on every query).
-    let Some(last) = original.iter().last() else {
+    let Some(last) = original.iter().next_back() else {
         return BuiltinOutcome::NotHandled(builder);
     };
     if last.eq_ignore_ascii_case(b"localhost") {
@@ -1158,6 +1158,11 @@ fn apps_controller(control: &ServerControl, info: &RequestInfo) -> ControllerAct
 /// Any explicit block wins; otherwise an explicit allow bypasses the block
 /// list; otherwise every app abstained.
 fn apps_blocking(control: &ServerControl, info: &RequestInfo) -> Option<bool> {
+    // Called for every query: do not snapshot the registry when no app is
+    // loaded (the common case).
+    if control.apps().is_empty() {
+        return None;
+    }
     let apps = control.apps().snapshot();
     let mut allow = false;
     for app in apps.apps() {

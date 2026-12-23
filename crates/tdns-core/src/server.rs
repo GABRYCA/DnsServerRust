@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -327,6 +328,11 @@ fn bind_std_udp(address: SocketAddr) -> io::Result<std::net::UdpSocket> {
         // Always bind v6-only; add an explicit IPv4 listener for dual stack.
         socket.set_only_v6(true)?;
     }
+    // Mirror upstream Technitium's 2 MiB datagram buffers: the OS defaults
+    // (64 KiB on Windows) drop bursts under load. Best effort: the OS may
+    // clamp the value, and a failure here must not prevent serving.
+    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
     socket.bind(&address.into())?;
@@ -492,33 +498,74 @@ async fn udp_loop(control: Arc<ServerControl>, socket: Arc<UdpSocket>) -> Result
             Ok(value) => value,
             Err(error) if is_transient_socket_error(&error) => {
                 debug!(%error, "transient UDP receive error");
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // A connection-reset report (an ICMP port unreachable from an
+                // earlier send on Windows) is per-datagram, not a reason to
+                // stop receiving; only resource exhaustion backs off.
+                if matches!(error.raw_os_error(), Some(10024 | 24 | 23)) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
-        // Bound the work performed for a single datagram; legitimate queries
-        // are far below this (RFC 9715 suggests a 1232-byte response limit).
-        if received > 4096 {
-            trace!(%peer, size = received, "dropping oversized UDP query");
-            continue;
+        dispatch_udp(&control, &socket, &limit, &buffer[..received], peer);
+
+        // Drain what the kernel already queued before parking on readiness
+        // again: one wakeup serves a batch instead of one datagram.
+        let mut drained = 0;
+        while drained < UDP_RECV_BATCH {
+            let Ok((received, peer)) = socket.try_recv_from(&mut buffer) else {
+                break;
+            };
+            dispatch_udp(&control, &socket, &limit, &buffer[..received], peer);
+            drained += 1;
         }
-        let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
-            trace!(%peer, "dropping UDP query: concurrency limit reached");
-            continue;
-        };
-        let packet = buffer[..received].to_vec();
-        let socket = Arc::clone(&socket);
-        let control = Arc::clone(&control);
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Some(PacketOutcome::Response(response)) =
-                handle_packet(&control, &packet, peer.ip(), Transport::Udp).await
-                && let Err(error) = socket.send_to(&response, peer).await
-            {
-                debug!(%peer, %error, "cannot send UDP response");
-            }
-        });
+    }
+}
+
+/// Datagrams handled per socket wakeup before returning to the reactor.
+const UDP_RECV_BATCH: usize = 16;
+
+/// Hand one datagram to the query pipeline.
+///
+/// The future is polled once inline: an authoritative answer (or any other
+/// resolution that never waits) completes without allocating a task and
+/// without a scheduler round trip. Only work that actually waits is spawned,
+/// which keeps the receive loop responsive.
+fn dispatch_udp(
+    control: &Arc<ServerControl>,
+    socket: &Arc<UdpSocket>,
+    limit: &Arc<Semaphore>,
+    packet: &[u8],
+    peer: std::net::SocketAddr,
+) {
+    // Bound the work performed for a single datagram; legitimate queries are
+    // far below this (RFC 9715 suggests a 1232-byte response limit).
+    if packet.len() > 4096 {
+        trace!(%peer, size = packet.len(), "dropping oversized UDP query");
+        return;
+    }
+    let Ok(permit) = Arc::clone(limit).try_acquire_owned() else {
+        trace!(%peer, "dropping UDP query: concurrency limit reached");
+        return;
+    };
+    let packet = packet.to_vec();
+    let socket = Arc::clone(socket);
+    let control = Arc::clone(control);
+    let future = async move {
+        let _permit = permit;
+        if let Some(PacketOutcome::Response(response)) =
+            handle_packet(&control, &packet, peer.ip(), Transport::Udp).await
+            && let Err(error) = socket.send_to(&response, peer).await
+        {
+            debug!(%peer, %error, "cannot send UDP response");
+        }
+    };
+    let mut future = Box::pin(future);
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    if future.as_mut().poll(&mut context).is_pending() {
+        tokio::spawn(future);
     }
 }
 
