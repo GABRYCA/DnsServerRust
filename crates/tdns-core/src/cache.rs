@@ -18,7 +18,7 @@ use tdns_proto::{
     name::NameExt,
 };
 
-use crate::config::CacheConfig;
+use crate::{config::CacheConfig, dnssec_validate::SecurityStatus};
 
 /// Cache key: one entry per question plus the DNSSEC-relevant request flags.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct CacheKey {
 #[derive(Debug, Clone)]
 struct CacheEntry {
     message: Message,
+    /// DNSSEC security state of the stored response (drives the AD bit).
+    security: SecurityStatus,
     inserted: Instant,
     expires: Instant,
     /// End of the serve-stale window; equal to `expires` when disabled.
@@ -47,6 +49,8 @@ struct CacheEntry {
 pub struct StaleHit {
     /// The cached response with record TTLs aged by the elapsed time.
     pub message: Message,
+    /// DNSSEC security state stored with the response.
+    pub security: SecurityStatus,
     /// `true` when the entry is past its TTL but still inside the
     /// serve-stale window.
     pub is_stale: bool,
@@ -124,7 +128,7 @@ impl DnsCache {
         self.config.enabled
     }
 
-    pub async fn get(&self, key: &CacheKey) -> Option<Message> {
+    pub async fn get(&self, key: &CacheKey) -> Option<(Message, SecurityStatus)> {
         if !self.config.enabled {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -149,7 +153,7 @@ impl DnsCache {
             age_message(&mut message, u32::try_from(elapsed).unwrap_or(u32::MAX));
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(message)
+        Some((message, entry.security))
     }
 
     /// Look an entry up without enforcing its TTL, as long as it is still
@@ -172,6 +176,7 @@ impl DnsCache {
         }
         Some(StaleHit {
             message,
+            security: entry.security,
             is_stale: entry.expires <= now,
             remaining_secs: remaining_secs(entry.expires, now),
             original_ttl_secs: entry.original_ttl_secs,
@@ -230,6 +235,7 @@ impl DnsCache {
         };
         let updated = CacheEntry {
             message,
+            security: entry.security,
             inserted: now,
             expires,
             stale_until,
@@ -239,7 +245,7 @@ impl DnsCache {
         true
     }
 
-    pub async fn insert(&self, key: CacheKey, message: &Message) {
+    pub async fn insert(&self, key: CacheKey, message: &Message, security: SecurityStatus) {
         if !self.config.enabled || !Self::is_cacheable(message) {
             return;
         }
@@ -279,6 +285,7 @@ impl DnsCache {
         };
         let entry = CacheEntry {
             message: stored,
+            security,
             inserted: now,
             expires,
             stale_until,
@@ -459,9 +466,13 @@ mod tests {
         let request = request("example.com.", RecordType::A, false);
         let key = DnsCache::key_for(&request);
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
-        let cached = cache.get(&key).await.expect("cached");
+        let (cached, _) = cache.get(&key).await.expect("cached");
         assert_eq!(cached.answers.len(), 1);
         assert_eq!(cached.answers[0].ttl, 60);
         assert_eq!(cache.stats().hits, 1);
@@ -473,11 +484,15 @@ mod tests {
         let request = request("example.com.", RecordType::A, false);
         let key = DnsCache::key_for(&request);
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
 
         tokio::time::advance(Duration::from_secs(10)).await;
-        let cached = cache.get(&key).await.unwrap();
+        let (cached, _) = cache.get(&key).await.unwrap();
         assert_eq!(cached.answers[0].ttl, 50);
 
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -490,9 +505,13 @@ mod tests {
         let request = request("missing.example.com.", RecordType::A, false);
         let key = DnsCache::key_for(&request);
         cache
-            .insert(key.clone(), &negative("missing.example.com.", 300, 60))
+            .insert(
+                key.clone(),
+                &negative("missing.example.com.", 300, 60),
+                SecurityStatus::Insecure,
+            )
             .await;
-        let cached = cache.get(&key).await.unwrap();
+        let (cached, _) = cache.get(&key).await.unwrap();
         assert_eq!(cached.metadata.response_code, ResponseCode::NXDomain);
         assert_eq!(cached.authorities[0].ttl, 60);
     }
@@ -505,12 +524,16 @@ mod tests {
 
         let mut truncated = positive("example.com.", 60);
         truncated.metadata.truncation = true;
-        cache.insert(key.clone(), &truncated).await;
+        cache
+            .insert(key.clone(), &truncated, SecurityStatus::Insecure)
+            .await;
         assert!(cache.get(&key).await.is_none());
 
         let mut failure = positive("example.com.", 60);
         failure.metadata.response_code = ResponseCode::ServFail;
-        cache.insert(key.clone(), &failure).await;
+        cache
+            .insert(key.clone(), &failure, SecurityStatus::Insecure)
+            .await;
         assert!(cache.get(&key).await.is_none());
     }
 
@@ -521,7 +544,11 @@ mod tests {
         let dnssec = DnsCache::key_for(&request("example.com.", RecordType::A, true));
         assert_ne!(plain, dnssec);
         cache
-            .insert(plain.clone(), &positive("example.com.", 60))
+            .insert(
+                plain.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
         assert!(cache.get(&plain).await.is_some());
         assert!(cache.get(&dnssec).await.is_none());
@@ -533,9 +560,13 @@ mod tests {
         let request = request("example.com.", RecordType::A, false);
         let key = DnsCache::key_for(&request);
         cache
-            .insert(key.clone(), &positive("example.com.", 999_999))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 999_999),
+                SecurityStatus::Insecure,
+            )
             .await;
-        assert_eq!(cache.get(&key).await.unwrap().answers[0].ttl, 3600);
+        assert_eq!(cache.get(&key).await.unwrap().0.answers[0].ttl, 3600);
     }
 
     #[tokio::test]
@@ -544,7 +575,11 @@ mod tests {
         let request = request("example.com.", RecordType::A, false);
         let key = DnsCache::key_for(&request);
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
         assert!(cache.get(&key).await.is_some());
         cache.flush().await;
@@ -562,7 +597,9 @@ mod tests {
             600,
             name("www.example.com."),
         ));
-        cache.insert(key.clone(), &message).await;
+        cache
+            .insert(key.clone(), &message, SecurityStatus::Insecure)
+            .await;
         assert!(cache.get(&key).await.is_some());
         tokio::time::advance(Duration::from_secs(31)).await;
         assert!(cache.get(&key).await.is_none());
@@ -573,7 +610,11 @@ mod tests {
         let cache = DnsCache::new(config());
         let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
 
         tokio::time::advance(Duration::from_secs(61)).await;
@@ -597,7 +638,11 @@ mod tests {
         });
         let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
         tokio::time::advance(Duration::from_secs(61)).await;
         assert!(cache.get_stale(&key).await.is_none());
@@ -608,11 +653,15 @@ mod tests {
         let cache = DnsCache::new(config());
         let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
         tokio::time::advance(Duration::from_secs(61)).await;
         assert!(cache.reset_ttl(&key, 30).await);
-        let cached = cache.get(&key).await.expect("fresh again");
+        let (cached, _) = cache.get(&key).await.expect("fresh again");
         assert_eq!(cached.answers[0].ttl, 30);
         // An entry that is already fresh is not reset a second time.
         assert!(!cache.reset_ttl(&key, 30).await);
@@ -623,7 +672,11 @@ mod tests {
         let cache = DnsCache::new(config());
         let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
         cache
-            .insert(key.clone(), &positive("example.com.", 60))
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
             .await;
         tokio::time::advance(Duration::from_secs(10)).await;
         let hit = cache.get_stale(&key).await.unwrap();
@@ -645,6 +698,7 @@ mod tests {
         let now = Instant::now();
         let small = Arc::new(CacheEntry {
             message: positive("example.com.", 60),
+            security: SecurityStatus::Insecure,
             inserted: now,
             expires: now + Duration::from_secs(60),
             stale_until: now + Duration::from_secs(3660),
@@ -660,6 +714,7 @@ mod tests {
         }
         let large = Arc::new(CacheEntry {
             message: large_message,
+            security: SecurityStatus::Insecure,
             inserted: now,
             expires: now + Duration::from_secs(60),
             stale_until: now + Duration::from_secs(3660),
@@ -674,5 +729,25 @@ mod tests {
         message.add_query(Query::query(name("example.com."), RecordType::A));
         assert!(!DnsCache::is_cacheable(&message));
         let _: Option<Record> = None;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_state_survives_aging_and_stale_hits() {
+        let cache = DnsCache::new(config());
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, true));
+        cache
+            .insert(
+                key.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Secure,
+            )
+            .await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (_, security) = cache.get(&key).await.expect("fresh hit");
+        assert_eq!(security, SecurityStatus::Secure);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let hit = cache.get_stale(&key).await.expect("stale hit");
+        assert!(hit.is_stale);
+        assert_eq!(hit.security, SecurityStatus::Secure);
     }
 }

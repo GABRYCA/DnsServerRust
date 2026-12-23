@@ -1152,3 +1152,772 @@ async fn tsig_protects_zone_transfers() {
 
     running.stop().await;
 }
+
+// ---- Wave 3 parity fixes: signed AXFR, IXFR fallback, QPM on transfers, NOTIFY TSIG ----
+
+/// Query with EDNS DO set, so authoritative DNSSEC records are returned.
+fn dnssec_query(qname: &str, qtype: RecordType) -> Message {
+    let mut message = query(qname, qtype);
+    let mut edns = tdns_proto::dns::Edns::new();
+    edns.set_dnssec_ok(true);
+    edns.set_max_payload(1232);
+    message.set_edns(edns);
+    message
+}
+
+#[tokio::test]
+async fn signed_zone_secondary_serves_dnssec_records_across_reload() {
+    use tdns_core::{
+        dnssec::DnssecAlgorithm,
+        zone::{ZoneCreateOptions, ZoneKind},
+    };
+
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let primary = start(config).await;
+    let origin = name("example.com.");
+    primary.control.zones().create(&origin).unwrap();
+    primary
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.5".parse().unwrap()),
+        )
+        .unwrap();
+    primary
+        .control
+        .zones()
+        .sign_zone(&origin, DnssecAlgorithm::Ed25519)
+        .unwrap();
+    let primary_serial = primary
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+
+    let secondary = start(Config::default()).await;
+    secondary
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Secondary {
+                    primaries: vec![primary.tcp],
+                    tsig_key: None,
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+    let refresher = tokio::spawn({
+        let control = Arc::clone(&secondary.control);
+        async move { control.run_zone_refreshers().await }
+    });
+    secondary.control.trigger_zone_refresh(&origin);
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.secondary_active() && zone.local_serial() == primary_serial)
+                .unwrap_or(false)
+        },
+        "secondary AXFR of the signed zone",
+    )
+    .await;
+
+    // The transferred RRSIG and DNSKEY records are served with DO.
+    let response = udp_query(
+        secondary.udp,
+        &dnssec_query("www.example.com.", RecordType::A),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::A)
+    );
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::RRSIG),
+        "A answer must carry its RRSIG: {:?}",
+        response
+            .answers
+            .iter()
+            .map(|record| record.record_type())
+            .collect::<Vec<_>>()
+    );
+    let response = udp_query(
+        secondary.udp,
+        &dnssec_query("example.com.", RecordType::DNSKEY),
+    )
+    .await;
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::DNSKEY)
+    );
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::RRSIG)
+    );
+
+    // Persistence: a reload from disk keeps the transferred RRSIGs instead of
+    // stripping them like a primary zone file.
+    refresher.abort();
+    secondary.control.zones().reload_dir().unwrap();
+    let response = udp_query(
+        secondary.udp,
+        &dnssec_query("www.example.com.", RecordType::A),
+    )
+    .await;
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::RRSIG),
+        "transferred RRSIG lost on reload: {:?}",
+        response
+            .answers
+            .iter()
+            .map(|record| record.record_type())
+            .collect::<Vec<_>>()
+    );
+
+    secondary.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test]
+async fn ixfr_against_signed_zone_returns_full_axfr() {
+    use tdns_core::dnssec::DnssecAlgorithm;
+
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("one.example.com."), 60, "192.0.2.1".parse().unwrap()),
+        )
+        .unwrap();
+    let after_one = running
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("two.example.com."), 60, "192.0.2.2".parse().unwrap()),
+        )
+        .unwrap();
+    running
+        .control
+        .zones()
+        .sign_zone(&origin, DnssecAlgorithm::Ed25519)
+        .unwrap();
+    let current = running
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+
+    let mut client_soa = apex_soa(&running.control, &origin);
+    if let tdns_proto::dns::RData::SOA(mut data) = client_soa.data.clone() {
+        data.serial = after_one;
+        client_soa = tdns_proto::dns::Record::from_rdata(
+            client_soa.name.clone(),
+            client_soa.ttl,
+            tdns_proto::dns::RData::SOA(data),
+        );
+    }
+    let mut ixfr = query("example.com.", RecordType::IXFR);
+    ixfr.add_authority(client_soa);
+
+    let responses = tcp_query(running.tcp, &ixfr).await;
+    let answers: Vec<_> = responses
+        .iter()
+        .flat_map(|message| message.answers.clone())
+        .collect();
+    assert_eq!(answers.first().and_then(soa_serial), Some(current));
+    assert_eq!(answers.last().and_then(soa_serial), Some(current));
+    assert!(
+        answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::DNSKEY),
+        "a signed zone must answer IXFR with a full AXFR"
+    );
+    // AXFR framing: exactly the two SOA bookends, no delta SOAs in between.
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|record| record.record_type() == RecordType::SOA)
+            .count(),
+        2
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn qpm_limits_zone_transfers() {
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    config.server.qpm_limits = vec![QpmLimitConfig {
+        network: "127.0.0.0/8".into(),
+        udp_per_min: 0,
+        tcp_per_min: 2,
+    }];
+    config.server.qpm_sample_minutes = 1;
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+        )
+        .unwrap();
+
+    let first = tcp_query(running.tcp, &query("example.com.", RecordType::AXFR)).await;
+    assert!(
+        first
+            .iter()
+            .flat_map(|message| &message.answers)
+            .any(|record| record.record_type() == RecordType::SOA),
+        "the first AXFR is under the QPM budget and must be served"
+    );
+
+    let second = tcp_query(running.tcp, &query("example.com.", RecordType::AXFR)).await;
+    assert!(
+        second.is_empty(),
+        "the second AXFR within the QPM window must be closed without an answer"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn notify_with_invalid_tsig_is_refused_and_does_not_refresh() {
+    use base64::Engine;
+    use tdns_core::{
+        config::TsigKeyConfig,
+        tsig::{TsigKey, sign_request},
+        zone::{ZoneCreateOptions, ZoneKind},
+    };
+    use tdns_proto::dns::OpCode;
+
+    let mut primary_config = Config::default();
+    primary_config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let primary = start(primary_config).await;
+    let origin = name("example.com.");
+    primary.control.zones().create(&origin).unwrap();
+    primary
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.5".parse().unwrap()),
+        )
+        .unwrap();
+
+    let secret = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef0123");
+    let wrong_secret = base64::engine::general_purpose::STANDARD.encode(b"wrong-secret-value-1234");
+    let mut secondary_config = Config::default();
+    secondary_config.zones.tsig_keys = vec![TsigKeyConfig {
+        name: "k1.".into(),
+        secret_base64: secret.clone(),
+    }];
+    let secondary = start(secondary_config).await;
+    secondary
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Secondary {
+                    primaries: vec![primary.tcp],
+                    tsig_key: None,
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+    let refresher = tokio::spawn({
+        let control = Arc::clone(&secondary.control);
+        async move { control.run_zone_refreshers().await }
+    });
+    secondary.control.trigger_zone_refresh(&origin);
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.secondary_active())
+                .unwrap_or(false)
+        },
+        "secondary AXFR",
+    )
+    .await;
+    let first_serial = secondary
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+
+    // New data on the primary: a successful refresh would change the serial.
+    primary
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("api.example.com."), 60, "192.0.2.6".parse().unwrap()),
+        )
+        .unwrap();
+
+    let notify = || {
+        let mut notify = Message::query();
+        notify.metadata.op_code = OpCode::Notify;
+        notify.metadata.authoritative = true;
+        notify.add_query(Query::query(origin.clone(), RecordType::SOA));
+        notify.add_answer(apex_soa(&primary.control, &origin));
+        notify
+    };
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buffer = [0u8; 4096];
+
+    // Signed with the configured key name but the wrong secret: REFUSED.
+    let wrong_key = TsigKey::from_config("k1.", &wrong_secret).unwrap();
+    let mut bad = notify();
+    let signed = sign_request(&mut bad, &wrong_key).unwrap();
+    socket.send_to(&signed, secondary.udp).await.unwrap();
+    let (received, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))
+        .await
+        .expect("NOTIFY response timeout")
+        .unwrap();
+    let response = wire::decode(&buffer[..received]).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+
+    // No refresh was triggered.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        secondary
+            .control
+            .zones()
+            .find_zone(&origin)
+            .unwrap()
+            .local_serial(),
+        first_serial,
+        "an invalid TSIG NOTIFY must not refresh the zone"
+    );
+
+    // The correctly signed NOTIFY is accepted (TSIG is defense in depth, the
+    // peer gate still applies).
+    let key = TsigKey::from_config("k1.", &secret).unwrap();
+    let mut good = notify();
+    let signed = sign_request(&mut good, &key).unwrap();
+    socket.send_to(&signed, secondary.udp).await.unwrap();
+    let (received, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))
+        .await
+        .expect("NOTIFY response timeout")
+        .unwrap();
+    let response = wire::decode(&buffer[..received]).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.local_serial() != first_serial)
+                .unwrap_or(false)
+        },
+        "refresh after a valid TSIG NOTIFY",
+    )
+    .await;
+
+    refresher.abort();
+    secondary.stop().await;
+    primary.stop().await;
+}
+
+// ---- RFC 2136 dynamic updates ----
+
+/// Build an UPDATE request: zone section, prerequisites, updates.
+fn update_message(
+    origin: &str,
+    prereqs: Vec<tdns_proto::dns::Record>,
+    updates: Vec<tdns_proto::dns::Record>,
+) -> Message {
+    use tdns_proto::dns::OpCode;
+    let mut message = Message::query();
+    message.metadata.op_code = OpCode::Update;
+    message.add_query(Query::query(name(origin), RecordType::SOA));
+    message.add_answers(prereqs);
+    message.add_authorities(updates);
+    message
+}
+
+fn serial_of(running: &Running, origin: &Name) -> u32 {
+    running
+        .control
+        .zones()
+        .find_zone(origin)
+        .expect("zone exists")
+        .local_serial()
+}
+
+/// Point a zone's metadata sidecar at new values and reload it.
+fn rewrite_zone_meta(
+    running: &Running,
+    origin: &Name,
+    change: impl FnOnce(&mut tdns_core::zone::ZoneMeta),
+) {
+    let file = running
+        .control
+        .zones()
+        .find_zone(origin)
+        .expect("zone exists")
+        .file()
+        .to_path_buf();
+    let meta_path = file.with_extension("meta.json");
+    let mut meta: tdns_core::zone::ZoneMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    change(&mut meta);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
+    running.control.zones().reload_dir().unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_update_adds_records_and_bumps_serial() {
+    use tdns_proto::dns::OpCode;
+
+    let mut config = Config::default();
+    config.zones.allow_update_from = vec!["127.0.0.1/32".into()];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    let before = serial_of(&running, &origin);
+
+    let add = rr::a(name("www.example.com."), 60, "192.0.2.77".parse().unwrap());
+    let response = udp_query(
+        running.udp,
+        &update_message("example.com.", Vec::new(), vec![add]),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.metadata.op_code, OpCode::Update);
+    assert_eq!(response.queries.len(), 1);
+    assert_eq!(response.queries[0].name(), &origin);
+
+    // The record is served and the serial moved forward exactly once.
+    let answer = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(answer.answers.len(), 1);
+    assert_eq!(serial_of(&running, &origin).wrapping_sub(before), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn dynamic_update_prerequisite_failure_leaves_zone_unchanged() {
+    use tdns_proto::dns::{DNSClass, Record};
+
+    let mut config = Config::default();
+    config.zones.allow_update_from = vec!["127.0.0.1/32".into()];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    let before = serial_of(&running, &origin);
+
+    // "RRset exists" for an absent TXT set fails with NXRRSET and must not
+    // apply the accompanying add.
+    let mut prerequisite = Record::update0(name("www.example.com."), 0, RecordType::TXT);
+    prerequisite.dns_class = DNSClass::ANY;
+    let add = rr::a(name("www.example.com."), 60, "192.0.2.77".parse().unwrap());
+    let response = udp_query(
+        running.udp,
+        &update_message("example.com.", vec![prerequisite], vec![add]),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NXRRSet);
+
+    let answer = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert!(answer.answers.is_empty(), "the add must be rolled back");
+    assert_eq!(serial_of(&running, &origin), before);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn dynamic_update_is_refused_without_acl() {
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+
+    let add = rr::a(name("www.example.com."), 60, "192.0.2.77".parse().unwrap());
+    let response = udp_query(
+        running.udp,
+        &update_message("example.com.", Vec::new(), vec![add]),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+
+    let answer = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert!(answer.answers.is_empty());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn zone_meta_update_acl_grants_updates() {
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    rewrite_zone_meta(&running, &origin, |meta| {
+        meta.update_acl = vec!["127.0.0.1/32".into()];
+    });
+
+    let add = rr::a(name("www.example.com."), 60, "192.0.2.78".parse().unwrap());
+    let response = udp_query(
+        running.udp,
+        &update_message("example.com.", Vec::new(), vec![add]),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    let answer = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(answer.answers.len(), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tsig_key_in_zone_meta_authorizes_updates() {
+    use base64::Engine;
+    use tdns_core::{
+        config::TsigKeyConfig,
+        tsig::{TsigKey, sign_request, verify_response},
+    };
+
+    let secret = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef0123");
+    let mut config = Config::default();
+    config.zones.tsig_keys = vec![TsigKeyConfig {
+        name: "k1.".into(),
+        secret_base64: secret.clone(),
+    }];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    rewrite_zone_meta(&running, &origin, |meta| {
+        meta.update_tsig_keys = vec!["k1.".into()];
+    });
+
+    let key = TsigKey::from_config("k1.", &secret).unwrap();
+    let add = rr::a(name("www.example.com."), 60, "192.0.2.79".parse().unwrap());
+    let mut message = update_message("example.com.", Vec::new(), vec![add]);
+    sign_request(&mut message, &key).unwrap();
+    let request_mac = message.signature().unwrap().data.mac.clone();
+
+    let raw = udp_query_raw(running.udp, &message).await;
+    let response = wire::decode(&raw).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    // The response to a signed request is signed and chains to the request.
+    verify_response(&raw, &key, Some(&request_mac), true).unwrap();
+
+    let answer = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(answer.answers.len(), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn dynamic_update_zone_section_errors() {
+    use tdns_proto::dns::OpCode;
+
+    let running = start(Config::default()).await;
+
+    // No such zone: NOTAUTH (RFC 2136 section 3.1.2).
+    let add = rr::a(name("www.example.com."), 60, "192.0.2.77".parse().unwrap());
+    let response = udp_query(
+        running.udp,
+        &update_message("example.com.", Vec::new(), vec![add]),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NotAuth);
+
+    // The zone section must be a single SOA.
+    let mut message = Message::query();
+    message.metadata.op_code = OpCode::Update;
+    message.add_query(Query::query(name("example.com."), RecordType::A));
+    let response = udp_query(running.udp, &message).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::FormErr);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn validates_signed_stub_zone_answers() {
+    use hickory_proto::dnssec::{
+        DigestType,
+        rdata::{DNSSECRData, DS},
+    };
+    use tdns_core::{
+        dnssec::DnssecAlgorithm,
+        zone::{ZoneCreateOptions, ZoneKind},
+    };
+
+    fn dnssec_query(qname: &str, qtype: RecordType) -> Message {
+        let mut message = query(qname, qtype);
+        let mut edns = tdns_proto::dns::Edns::new();
+        edns.set_dnssec_ok(true);
+        message.set_edns(edns);
+        message
+    }
+
+    fn stub(control: &ServerControl, origin: &Name, server: SocketAddr) {
+        control
+            .zones()
+            .create_with_options(
+                origin,
+                ZoneCreateOptions {
+                    kind: ZoneKind::Stub {
+                        primaries: vec![server],
+                    },
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    // Authoritative upstream hosting a signed example.com.
+    let upstream = start(Config::default()).await;
+    let origin = name("example.com.");
+    upstream.control.zones().create(&origin).unwrap();
+    upstream
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.88".parse().unwrap()),
+        )
+        .unwrap();
+    upstream
+        .control
+        .zones()
+        .sign_zone(&origin, DnssecAlgorithm::Ed25519)
+        .unwrap();
+
+    // DS trust anchor for the zone's KSK, in configuration text format.
+    let anchor = {
+        let answer = upstream
+            .control
+            .zones()
+            .query(&origin, RecordType::DNSKEY, true)
+            .expect("signed zone answers DNSKEY");
+        let ksk = answer
+            .answers
+            .iter()
+            .find_map(|record| match &record.data {
+                tdns_proto::dns::RData::DNSSEC(DNSSECRData::DNSKEY(key))
+                    if key.is_key_signing_key() =>
+                {
+                    Some(key.clone())
+                }
+                _ => None,
+            })
+            .expect("KSK");
+        let ds = DS::from_key(ksk.public_key(), &origin, DigestType::SHA256).unwrap();
+        format!("{origin} IN DS {ds}")
+    };
+
+    // A recursive instance trusting that anchor: the signed answer validates
+    // and AD is set for a DO client.
+    let mut config = Config::default();
+    config.recursion.mode = RecursionMode::Allow;
+    config.recursion.trust_anchors = vec![anchor];
+    let running = start(config).await;
+    stub(&running.control, &origin, upstream.udp);
+
+    let response = udp_query(
+        running.udp,
+        &dnssec_query("www.example.com.", RecordType::A),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        response.metadata.authentic_data,
+        "a validated answer must set AD"
+    );
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::A)
+    );
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::RRSIG)
+    );
+
+    // A trust anchor that does not match the zone makes the answer bogus:
+    // SERVFAIL, no AD.
+    let mut wrong = Config::default();
+    wrong.recursion.mode = RecursionMode::Allow;
+    wrong.recursion.trust_anchors = vec![format!("{origin} IN DS 1 8 2 {}", "00".repeat(32))];
+    let bogus = start(wrong).await;
+    stub(&bogus.control, &origin, upstream.udp);
+    let response = udp_query(bogus.udp, &dnssec_query("www.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    assert!(!response.metadata.authentic_data);
+
+    // No anchor and an unsigned zone: the answer is served Insecure, no AD.
+    let unsigned = name("example.net.");
+    upstream.control.zones().create(&unsigned).unwrap();
+    upstream
+        .control
+        .zones()
+        .add_record(
+            &unsigned,
+            rr::a(name("www.example.net."), 60, "192.0.2.89".parse().unwrap()),
+        )
+        .unwrap();
+    stub(&running.control, &unsigned, upstream.udp);
+    let response = udp_query(
+        running.udp,
+        &dnssec_query("www.example.net.", RecordType::A),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        !response.metadata.authentic_data,
+        "insecure answer must not set AD"
+    );
+    assert!(
+        response
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::A)
+    );
+
+    bogus.stop().await;
+    running.stop().await;
+    upstream.stop().await;
+}

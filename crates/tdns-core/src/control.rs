@@ -7,7 +7,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::{
+    dnssec::{
+        DigestType,
+        rdata::{DNSSECRData, DS},
+    },
+    rr::{Name, RData, RecordType},
+};
 use tdns_proto::{
     dns::{Message, Query},
     message::{RequestView, Transport},
@@ -148,6 +154,7 @@ pub struct ServerControl {
     refresh: Arc<RefreshTracker>,
     recursion_acl: Option<NetworkAcl>,
     axfr_acl: NetworkAcl,
+    update_acl: NetworkAcl,
     query_limit: Arc<Semaphore>,
     started_at: SystemTime,
     shutdown: CancellationToken,
@@ -167,14 +174,6 @@ pub struct ServerControl {
 impl ServerControl {
     pub fn new(config: Config, auth: Arc<AuthService>) -> Result<Arc<Self>> {
         let forwarder = Forwarder::new(&config.recursion)?;
-        let recursor = match Recursor::new(&config.recursion) {
-            Ok(recursor) => Some(Arc::new(recursor)),
-            Err(error) if !config.recursion.forwarders.is_empty() => {
-                warn!(%error, "root hints unavailable; running in forwarder-only mode");
-                None
-            }
-            Err(error) => return Err(error),
-        };
         let zones = ZoneStore::new(
             config.zones.dir.clone(),
             config.zones.default_ttl,
@@ -190,12 +189,30 @@ impl ServerControl {
             "zones loaded"
         );
 
+        // The recursor is built after the zones are loaded so locally signed
+        // primary zones can contribute their KSK as validation trust anchors.
+        let mut recursor = match Recursor::new(&config.recursion) {
+            Ok(recursor) => Some(recursor),
+            Err(error) if !config.recursion.forwarders.is_empty() => {
+                warn!(%error, "root hints unavailable; running in forwarder-only mode");
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(recursor) = recursor.as_mut() {
+            for (origin, records) in local_dnssec_anchors(&zones) {
+                recursor.add_trust_anchor(&origin, records);
+            }
+        }
+        let recursor = recursor.map(Arc::new);
+
         let recursion_acl = if config.recursion.mode == RecursionMode::UseSpecifiedNetworkAcl {
             Some(NetworkAcl::parse(&config.recursion.network_acl)?)
         } else {
             None
         };
         let axfr_acl = NetworkAcl::parse(&config.zones.allow_axfr_from)?;
+        let update_acl = NetworkAcl::parse(&config.zones.allow_update_from)?;
 
         let blocklist = BlockList::new(config.blocklist.clone())?;
         let cache = DnsCache::new(config.cache.clone());
@@ -227,6 +244,7 @@ impl ServerControl {
             refresh: Arc::new(RefreshTracker::default()),
             recursion_acl,
             axfr_acl,
+            update_acl,
             query_limit,
             started_at: SystemTime::now(),
             shutdown: CancellationToken::new(),
@@ -259,6 +277,14 @@ impl ServerControl {
 
     pub fn recursor(&self) -> Option<&Arc<Recursor>> {
         self.recursor.as_ref()
+    }
+
+    /// DNSSEC trust anchors used by the recursive resolver (including the
+    /// local anchors of signed primary zones), if a recursor is running.
+    pub fn trust_anchors(&self) -> Option<&crate::dnssec_validate::TrustAnchorMap> {
+        self.recursor
+            .as_ref()
+            .map(|recursor| recursor.trust_anchors())
     }
 
     pub fn stats(&self) -> &Stats {
@@ -352,6 +378,33 @@ impl ServerControl {
     /// Whether `peer` may request a zone transfer.
     pub fn axfr_allowed(&self, peer: IpAddr) -> bool {
         self.axfr_acl.is_allowed(peer)
+    }
+
+    /// Whether `peer` may send dynamic updates for `origin`.
+    ///
+    /// Allowed when the peer matches the global `zones.allow_update_from` ACL
+    /// or the zone's own `update_acl` metadata. An empty ACL denies.
+    pub fn update_allowed(&self, peer: IpAddr, origin: &Name) -> bool {
+        if self.update_acl.is_allowed(peer) {
+            return true;
+        }
+        let Some(zone) = self.zones.find_zone(origin) else {
+            return false;
+        };
+        if zone.meta().update_acl.is_empty() {
+            return false;
+        }
+        match NetworkAcl::parse(&zone.meta().update_acl) {
+            Ok(acl) => acl.is_allowed(peer),
+            Err(error) => {
+                warn!(
+                    zone = %origin,
+                    %error,
+                    "invalid update ACL in zone metadata; denying updates"
+                );
+                false
+            }
+        }
     }
 
     /// Configured TSIG keys.
@@ -552,6 +605,7 @@ async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
         let local_serial = zone.local_serial();
         if zone.secondary_active() && !xfr::serial_is_newer(remote.serial, local_serial) {
             zone.mark_secondary_success(local_serial);
+            persist_secondary_freshness(control, &origin, local_serial);
             return Duration::from_secs(u64::from(remote.refresh.max(300)));
         }
 
@@ -591,6 +645,7 @@ async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
         match applied {
             Ok(serial) => {
                 zone.mark_secondary_success(serial);
+                persist_secondary_freshness(control, &origin, serial);
                 info!(zone = %origin, serial, server = %server, "secondary zone transferred");
                 return Duration::from_secs(u64::from(remote.refresh.max(300)));
             }
@@ -605,6 +660,18 @@ async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
     zone.expire_if_needed(expire);
     warn!(zone = %origin, "no primary answered the secondary zone refresh");
     Duration::from_secs(u64::from(retry.max(300)))
+}
+
+/// Persist a successful secondary refresh so the SOA expire timer survives a
+/// restart. Best effort: a read-only zone directory must not break refreshes.
+fn persist_secondary_freshness(control: &ServerControl, origin: &Name, serial: u32) {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Err(error) = control.zones().persist_meta_runtime(origin, unix, serial) {
+        warn!(zone = %origin, %error, "cannot persist secondary freshness");
+    }
 }
 
 /// Refresh one stub zone's nameserver list from its primaries' NS records.
@@ -787,6 +854,38 @@ async fn send_notifies_for(control: &ServerControl, origin: &Name, queued_serial
     xfr::send_notify(origin, soa, &targets).await;
 }
 
+/// DS trust anchors (SHA-256) for locally signed primary zones, derived from
+/// their KSK DNSKEY records. Read-only use of the zone store's public API.
+fn local_dnssec_anchors(zones: &ZoneStore) -> Vec<(Name, Vec<DS>)> {
+    let mut anchors = Vec::new();
+    for info in zones.list() {
+        if !matches!(info.kind, ZoneKind::Primary) {
+            continue;
+        }
+        let origin = info.name.canonical();
+        match zones.dnssec_status(&origin) {
+            Ok(status) if status.status != "unsigned" => {}
+            _ => continue,
+        }
+        let Some(answer) = zones.query(&origin, RecordType::DNSKEY, true) else {
+            continue;
+        };
+        let mut records = Vec::new();
+        for record in &answer.answers {
+            if let RData::DNSSEC(DNSSECRData::DNSKEY(key)) = &record.data
+                && key.is_key_signing_key()
+                && let Ok(ds) = DS::from_key(key.public_key(), &origin, DigestType::SHA256)
+            {
+                records.push(ds);
+            }
+        }
+        if !records.is_empty() {
+            anchors.push((origin, records));
+        }
+    }
+    anchors
+}
+
 fn fqdn(value: &str) -> Result<Name> {
     let value = value.trim();
     if value.is_empty() {
@@ -842,5 +941,50 @@ mod tests {
     async fn waiting_without_a_refresh_returns_immediately() {
         let tracker = Arc::new(RefreshTracker::default());
         assert!(tracker.wait(&key(), Duration::from_millis(10)).await);
+    }
+
+    #[tokio::test]
+    async fn locally_signed_primary_zones_become_trust_anchors() {
+        use hickory_proto::rr::LowerName;
+        use tdns_proto::record as rr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+
+        let origin = Name::from_ascii("example.com.").unwrap();
+        {
+            // Populate the zone directory before the control starts.
+            let store = ZoneStore::new(
+                config.zones.dir.clone(),
+                300,
+                Name::from_ascii("dns-server.").unwrap(),
+            );
+            store.create(&origin).unwrap();
+            store
+                .add_record(
+                    &origin,
+                    rr::a(
+                        Name::from_ascii("www.example.com.").unwrap(),
+                        60,
+                        "192.0.2.1".parse().unwrap(),
+                    ),
+                )
+                .unwrap();
+            store
+                .sign_zone(&origin, crate::dnssec::DnssecAlgorithm::Ed25519)
+                .unwrap();
+        }
+
+        let auth = Arc::new(AuthService::load(&config.api).unwrap().service);
+        let control = ServerControl::new(config, auth).unwrap();
+        let anchors = control
+            .trust_anchors()
+            .expect("a recursor runs with the default config");
+        assert!(
+            anchors.contains_key(&LowerName::new(&origin)),
+            "a signed primary zone must contribute a local trust anchor"
+        );
     }
 }

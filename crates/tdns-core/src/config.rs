@@ -82,6 +82,10 @@ impl Config {
             self.recursion.forwarder_protocol = ForwarderProtocol::from_str(&value)
                 .map_err(|err| Error::Config(format!("TDNS_FORWARDER_PROTOCOL: {err}")))?;
         }
+        if let Some(value) = env_str("TDNS_RECURSION_DNSSEC_VALIDATION") {
+            self.recursion.dnssec_validation =
+                parse_value(&value, "TDNS_RECURSION_DNSSEC_VALIDATION")?;
+        }
         if let Some(value) = env_str("TDNS_CACHE_ENABLED") {
             self.cache.enabled = parse_value(&value, "TDNS_CACHE_ENABLED")?;
         }
@@ -169,6 +173,12 @@ impl Config {
         }
         if self.recursion.mode == RecursionMode::UseSpecifiedNetworkAcl {
             NetworkAcl::parse(&self.recursion.network_acl)?;
+        }
+        // Parse every trust anchor so a typo is reported at startup.
+        for line in &self.recursion.trust_anchors {
+            if !line.trim().is_empty() {
+                crate::dnssec_validate::parse_anchor_line(line)?;
+            }
         }
         if self.cache.enabled && self.cache.max_entries == 0 {
             return Err(Error::Config(
@@ -361,6 +371,11 @@ pub struct RecursionConfig {
     /// Root hints file for iterative resolution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_hints: Option<PathBuf>,
+    /// Validate DNSSEC for iterative (and stub-zone) resolution.
+    pub dnssec_validation: bool,
+    /// DS records as text lines (`"example.com. IN DS 12345 13 2 AB..CD"`).
+    /// Empty selects the built-in root anchors.
+    pub trust_anchors: Vec<String>,
 }
 
 impl Default for RecursionConfig {
@@ -374,6 +389,8 @@ impl Default for RecursionConfig {
             retries: 2,
             prefer_ipv6: false,
             root_hints: None,
+            dnssec_validation: true,
+            trust_anchors: Vec::new(),
         }
     }
 }
@@ -442,6 +459,8 @@ pub struct ZonesConfig {
     pub default_ttl: u32,
     /// ACL for AXFR/IXFR requests. Empty denies transfers.
     pub allow_axfr_from: Vec<String>,
+    /// ACL for dynamic updates (RFC 2136). Empty denies updates.
+    pub allow_update_from: Vec<String>,
     /// TSIG keys used to authenticate zone transfers and NOTIFY messages.
     pub tsig_keys: Vec<TsigKeyConfig>,
 }
@@ -453,6 +472,7 @@ impl Default for ZonesConfig {
             auto_reload: true,
             default_ttl: 300,
             allow_axfr_from: Vec::new(),
+            allow_update_from: Vec::new(),
             tsig_keys: Vec::new(),
         }
     }
@@ -462,6 +482,8 @@ impl ZonesConfig {
     /// Check invariants that serde cannot express: TSIG key names must be
     /// valid and unique, and their secrets must decode to at least 16 bytes.
     pub fn validate(&self) -> Result<()> {
+        // Parse the update ACL so a typo is reported at startup.
+        NetworkAcl::parse(&self.allow_update_from)?;
         let mut seen = std::collections::HashSet::new();
         for key in &self.tsig_keys {
             let name = crate::tsig::parse_key_name(&key.name)?;
@@ -875,6 +897,16 @@ mod tests {
     }
 
     #[test]
+    fn update_acl_is_validated() {
+        let mut config = Config::default();
+        config.zones.allow_update_from = vec!["not-an-ip".into()];
+        assert!(config.validate().is_err());
+
+        config.zones.allow_update_from = vec!["127.0.0.1/32".into()];
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn acl_mode_requires_valid_acl() {
         let mut config = Config::default();
         config.recursion.mode = RecursionMode::UseSpecifiedNetworkAcl;
@@ -1044,6 +1076,20 @@ mod tests {
 
         let result: std::result::Result<Config, _> = toml::from_str("[transports]\nbogus = true\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn dnssec_validation_defaults_and_trust_anchors() {
+        let config = Config::default();
+        assert!(config.recursion.dnssec_validation);
+        assert!(config.recursion.trust_anchors.is_empty());
+
+        let mut config = Config::default();
+        config.recursion.trust_anchors = vec!["not a ds record".into()];
+        assert!(config.validate().is_err());
+
+        config.recursion.trust_anchors = vec!["example.com. IN DS 12345 13 2 AB".into()];
+        config.validate().unwrap();
     }
 
     #[test]

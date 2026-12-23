@@ -3,6 +3,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -10,7 +11,7 @@ use tdns_proto::{
     dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
     message::{RequestView, ResponseBuilder, Transport},
     name::NameExt,
-    record as rr,
+    record as rr, wire,
 };
 use tracing::{trace, warn};
 
@@ -19,11 +20,13 @@ use crate::{
     cache::{CacheKey, DnsCache, StaleHit},
     config::{BlockingMode, ForwarderProtocol},
     control::{RefreshReason, ServerControl},
+    dnssec_validate::SecurityStatus,
     forwarder::Forwarder,
     recursor::Recursor,
     stats::QuerySource,
+    tsig::{self, TsigKey},
     xfr,
-    zone::{FwdProtocol, ZoneKind},
+    zone::{FwdProtocol, Zone, ZoneKind},
 };
 
 const BUILTIN_TTL: u32 = 300;
@@ -58,6 +61,12 @@ pub async fn resolve(
     // "not implemented" reply for every other non-QUERY opcode.
     if request.op_code() == OpCode::Notify {
         return handle_notify(control, request, peer, builder);
+    }
+    // Dynamic updates (RFC 2136): the zone section is RequestView's single
+    // question, the prerequisite and update sections are the message's answer
+    // and authority sections.
+    if request.op_code() == OpCode::Update {
+        return handle_update(control, request, peer, builder);
     }
     if request.op_code() != OpCode::Query {
         return finish(
@@ -188,12 +197,12 @@ async fn resolve_after_builtin(
                 // on a non-standard port resolves directly answered names but
                 // may lose glue-only delegations (v1 limitation).
                 match recursor
-                    .resolve_from(request.message(), &servers, zone.name())
+                    .resolve_from_validated(request.message(), &servers, zone.name())
                     .await
                 {
-                    Ok(upstream) => {
+                    Ok((upstream, security)) => {
                         let key = DnsCache::key_for(request);
-                        control.cache().insert(key, &upstream).await;
+                        control.cache().insert(key, &upstream, security).await;
                         let message = from_records(
                             request,
                             builder,
@@ -201,6 +210,7 @@ async fn resolve_after_builtin(
                             upstream.answers,
                             upstream.authorities,
                             upstream.additionals,
+                            security,
                         );
                         return finish(control, request, peer, message, QuerySource::Recursor);
                     }
@@ -237,7 +247,13 @@ async fn resolve_after_builtin(
                     Ok(mut upstream) => {
                         crate::util::sanitize_forwarded_response(&qname, &mut upstream);
                         let key = DnsCache::key_for(request);
-                        control.cache().insert(key, &upstream).await;
+                        // Forwarder answers are not validated (per-forwarder
+                        // validation is an upstream opt-in we do not model in
+                        // v1): they are cached as Insecure and never get AD.
+                        control
+                            .cache()
+                            .insert(key, &upstream, SecurityStatus::Insecure)
+                            .await;
                         let message = from_records(
                             request,
                             builder,
@@ -245,6 +261,7 @@ async fn resolve_after_builtin(
                             upstream.answers,
                             upstream.authorities,
                             upstream.additionals,
+                            SecurityStatus::Insecure,
                         );
                         return finish(control, request, peer, message, QuerySource::Forwarder);
                     }
@@ -268,7 +285,7 @@ async fn resolve_after_builtin(
 
     // Fresh cache hit: answer immediately and refresh in the background when
     // the entry is close to expiry.
-    if let Some(cached) = control.cache().get(&key).await {
+    if let Some((cached, security)) = control.cache().get(&key).await {
         maybe_prefetch(control, request, &key).await;
         let message = from_records(
             request,
@@ -277,6 +294,7 @@ async fn resolve_after_builtin(
             cached.answers,
             cached.authorities,
             cached.additionals,
+            security,
         );
         return finish(control, request, peer, message, QuerySource::Cache);
     }
@@ -296,7 +314,7 @@ async fn resolve_after_builtin(
     )
     .await;
     match upstream {
-        Ok((upstream, source)) => {
+        Ok((upstream, source, security)) => {
             let message = from_records(
                 request,
                 builder,
@@ -304,6 +322,7 @@ async fn resolve_after_builtin(
                 upstream.answers,
                 upstream.authorities,
                 upstream.additionals,
+                security,
             );
             finish(control, request, peer, message, source)
         }
@@ -332,6 +351,39 @@ fn handle_notify(
     peer: IpAddr,
     builder: ResponseBuilder,
 ) -> Message {
+    // TSIG, when present, must verify against a configured key. This is
+    // defense in depth: the peer gate below still applies in v1 (a valid
+    // TSIG does not bypass it, because key-to-zone bindings are not modeled).
+    // A failed verification is answered REFUSED (not NOTAUTH) and never
+    // triggers a refresh.
+    if let Some(signature) = request.message().signature() {
+        // The pipeline only sees the decoded message while TSIG verifies the
+        // wire bytes, so re-encode. This reproduces the sender's bytes for
+        // standard encoders; anything else fails closed.
+        let verified = match (
+            control.tsig_key(&signature.name),
+            wire::encode(request.message()),
+        ) {
+            (Some(key), Ok(bytes)) => tsig::verify_request(&bytes, &key).is_ok(),
+            _ => false,
+        };
+        if !verified {
+            warn!(
+                %peer,
+                qname = %request.question().name(),
+                key = %signature.name,
+                "NOTIFY with an invalid TSIG refused"
+            );
+            return finish(
+                control,
+                request,
+                peer,
+                builder.rcode(ResponseCode::Refused).message(),
+                QuerySource::Refused,
+            );
+        }
+    }
+
     let qname = request.question().name().canonical();
     let Some(zone) = control.zones().find_zone(&qname) else {
         return finish(
@@ -392,6 +444,149 @@ fn handle_notify(
     )
 }
 
+/// Handle an RFC 2136 UPDATE for a primary zone.
+///
+/// The zone section is the request's single question; the prerequisite and
+/// update sections are the answer and authority sections. Rcodes follow
+/// RFC 2136 §3:
+///
+/// - `FORMERR` (1): malformed zone, prerequisite or update section.
+/// - `NXDOMAIN` (3) / `YXDOMAIN` (6) / `YXRRSET` (7) / `NXRRSET` (8):
+///   prerequisite failures.
+/// - `NOTAUTH` (9): the zone section does not name one of our zones (or is
+///   not class IN), or a TSIG signature cannot be authenticated.
+/// - `NOTZONE` (10): a prerequisite or update name is outside the zone.
+/// - `REFUSED` (5): the zone is not a primary zone, or the peer is not
+///   authorized.
+/// - `SERVFAIL` (2): the resulting zone would be invalid or cannot be saved.
+fn handle_update(
+    control: &ServerControl,
+    request: &RequestView<'_>,
+    peer: IpAddr,
+    builder: ResponseBuilder,
+) -> Message {
+    let message = request.message();
+    if message.queries.len() != 1 {
+        return update_response(control, request, peer, builder, ResponseCode::FormErr, None);
+    }
+    let Some(zone_query) = message.queries.first() else {
+        return update_response(control, request, peer, builder, ResponseCode::FormErr, None);
+    };
+    if zone_query.query_type() != RecordType::SOA {
+        return update_response(control, request, peer, builder, ResponseCode::FormErr, None);
+    }
+    if zone_query.query_class() != DNSClass::IN {
+        return update_response(control, request, peer, builder, ResponseCode::NotAuth, None);
+    }
+    let origin = zone_query.name().canonical();
+    let Some(zone) = control.zones().find_zone(&origin) else {
+        return update_response(control, request, peer, builder, ResponseCode::NotAuth, None);
+    };
+    if !zone.kind().is_primary() {
+        return update_response(control, request, peer, builder, ResponseCode::Refused, None);
+    }
+
+    // Authorization comes before prerequisite evaluation so an unauthorized
+    // peer cannot probe the zone contents through the rcode.
+    let tsig_auth = if control.update_allowed(peer, &origin) {
+        None
+    } else if message.signature().is_some() {
+        match authorize_update_tsig(control, &zone, message) {
+            Ok(auth) => Some(auth),
+            Err(rcode) => {
+                return update_response(control, request, peer, builder, rcode, None);
+            }
+        }
+    } else {
+        return update_response(control, request, peer, builder, ResponseCode::Refused, None);
+    };
+
+    match control
+        .zones()
+        .apply_update(&origin, &message.answers, &message.authorities)
+    {
+        Ok(()) => update_response(
+            control,
+            request,
+            peer,
+            builder,
+            ResponseCode::NoError,
+            tsig_auth,
+        ),
+        Err(error) => {
+            warn!(
+                zone = %origin,
+                client = %peer,
+                rcode = ?error.rcode,
+                detail = %error.detail,
+                "dynamic update failed"
+            );
+            update_response(control, request, peer, builder, error.rcode, tsig_auth)
+        }
+    }
+}
+
+/// Authenticate an UPDATE with TSIG: the signature must be valid and its key
+/// must be listed in the zone's `update_tsig_keys` metadata.
+fn authorize_update_tsig(
+    control: &ServerControl,
+    zone: &Zone,
+    message: &Message,
+) -> Result<(Arc<TsigKey>, Vec<u8>), ResponseCode> {
+    let signature = message.signature().ok_or(ResponseCode::Refused)?;
+    let key = control
+        .tsig_key(&signature.name)
+        .ok_or(ResponseCode::NotAuth)?;
+    if !zone.allows_update_tsig_key(key.name()) {
+        return Err(ResponseCode::NotAuth);
+    }
+    // The pipeline only sees the decoded message while TSIG verifies the wire
+    // bytes, so re-encode. This reproduces the sender's bytes for standard
+    // encoders; anything else fails closed.
+    let bytes = wire::encode(message).map_err(|_| ResponseCode::NotAuth)?;
+    let mac = tsig::verify_request(&bytes, &key).map_err(|error| {
+        warn!(
+            zone = %zone.name(),
+            key = %key.name(),
+            %error,
+            "dynamic update TSIG verification failed"
+        );
+        ResponseCode::NotAuth
+    })?;
+    Ok((key, mac))
+}
+
+/// Build the UPDATE response (question echoed, opcode preserved) and record
+/// it in the stats. A TSIG-authenticated request gets a signed response.
+fn update_response(
+    control: &ServerControl,
+    request: &RequestView<'_>,
+    peer: IpAddr,
+    builder: ResponseBuilder,
+    rcode: ResponseCode,
+    tsig_auth: Option<(Arc<TsigKey>, Vec<u8>)>,
+) -> Message {
+    let mut response = builder.rcode(rcode).authoritative(true).message();
+    if let Some((key, mac)) = tsig_auth {
+        // RFC 8945: the response is signed with the request's key, chained to
+        // the request MAC.
+        match tsig::sign_response(&mut response, &key, &mac, true) {
+            Ok(bytes) => {
+                if let Ok(signed) = wire::decode(&bytes) {
+                    response = signed;
+                }
+            }
+            Err(error) => warn!(%error, "cannot sign dynamic update response"),
+        }
+    }
+    let source = match rcode {
+        ResponseCode::NoError => QuerySource::Authoritative,
+        ResponseCode::Refused => QuerySource::Refused,
+        _ => QuerySource::Error,
+    };
+    finish(control, request, peer, response, source)
+}
+
 /// Resolve through the configured upstream (forwarder first, then recursor),
 /// sanitize the response and cache it.
 ///
@@ -402,19 +597,20 @@ async fn fetch_upstream(
     forwarder: &Forwarder,
     recursor: Option<&Recursor>,
     request: &RequestView<'_>,
-) -> crate::Result<(Message, QuerySource)> {
+) -> crate::Result<(Message, QuerySource, SecurityStatus)> {
     let qname = request.question().name().canonical();
     let key = DnsCache::key_for(request);
     if forwarder.is_configured() {
         let mut upstream = forwarder.resolve(request.message()).await?;
         crate::util::sanitize_forwarded_response(&qname, &mut upstream);
-        cache.insert(key, &upstream).await;
-        return Ok((upstream, QuerySource::Forwarder));
+        // Forwarded answers are not validated in v1 (documented): Insecure.
+        cache.insert(key, &upstream, SecurityStatus::Insecure).await;
+        return Ok((upstream, QuerySource::Forwarder, SecurityStatus::Insecure));
     }
     if let Some(recursor) = recursor {
-        let upstream = recursor.resolve(request.message()).await?;
-        cache.insert(key, &upstream).await;
-        return Ok((upstream, QuerySource::Recursor));
+        let (upstream, security) = recursor.resolve_validated(request.message()).await?;
+        cache.insert(key, &upstream, security).await;
+        return Ok((upstream, QuerySource::Recursor, security));
     }
     Err(crate::Error::Upstream("no resolver available".into()))
 }
@@ -500,6 +696,7 @@ async fn serve_stale(
             stale.message.answers,
             stale.message.authorities,
             stale.message.additionals,
+            stale.security,
         );
     }
     spawn_refresh(
@@ -522,11 +719,13 @@ async fn serve_stale(
             hit.message.answers,
             hit.message.authorities,
             hit.message.additionals,
+            hit.security,
         );
     }
 
     control.stats().record_stale_served();
     let answer_ttl = control.config().cache.serve_stale_answer_ttl_secs;
+    let security = stale.security;
     let mut message = stale.message;
     for record in message
         .answers
@@ -543,6 +742,7 @@ async fn serve_stale(
         message.answers,
         message.authorities,
         message.additionals,
+        security,
     )
 }
 
@@ -554,9 +754,15 @@ fn from_records(
     answers: Vec<Record>,
     authorities: Vec<Record>,
     additionals: Vec<Record>,
+    security: SecurityStatus,
 ) -> Message {
-    // No DNSSEC validation is performed, so the AD bit is never set.
-    let mut builder = builder.rcode(rcode);
+    // Assert AD only for fully validated data, never for CD=1 clients, and
+    // only when the client signalled it understands the bit (DO or AD in the
+    // query, RFC 6840 §5.7).
+    let authentic = security.is_secure()
+        && !request.checking_disabled()
+        && (request.dnssec_ok() || request.message().metadata.authentic_data);
+    let mut builder = builder.rcode(rcode).authentic_data(authentic);
     for record in answers.into_iter().filter(|record| keep(record, request)) {
         builder.add_answer(record);
     }

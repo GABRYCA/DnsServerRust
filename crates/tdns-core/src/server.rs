@@ -874,6 +874,16 @@ fn axfr_transfer(
         return None;
     }
 
+    // Zone transfers take this fast path and skip handle_packet, so they are
+    // rate-limited here, with the TCP class, before any TSIG/ACL work.
+    if control.qpm().check(peer.ip(), QueryClass::Tcp) != QpmDecision::Allow {
+        control.stats().record_qpm_limited();
+        warn!(%peer, "zone transfer rate-limited");
+        // No DNS answer: an empty message list makes the stream handler
+        // flush and close the connection.
+        return Some(Vec::new());
+    }
+
     let id = request.id();
     let opcode = request.op_code();
     let question = request.question().clone();
@@ -952,7 +962,11 @@ fn axfr_transfer(
     };
 
     // ---- Records to send: IXFR deltas when possible, AXFR otherwise ----
-    let records = if qtype == RecordType::IXFR {
+    // A signed zone's IXFR history only tracks ZoneData changes: the signing
+    // overlay (DNSKEY/RRSIG/NSEC) is regenerated outside it, so a delta would
+    // leave a secondary with stale DNSSEC records. RFC 1995 allows answering
+    // IXFR with a full AXFR, which is what a signed zone always does.
+    let records = if qtype == RecordType::IXFR && !zone.is_signed() {
         let client_soa = message
             .authorities
             .iter()

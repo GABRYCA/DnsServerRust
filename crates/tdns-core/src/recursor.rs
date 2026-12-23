@@ -1,36 +1,49 @@
 //! Iterative recursive resolver.
 //!
 //! Starts at the root hints, follows referrals downward and returns the final
-//! authoritative response. DNSSEC validation is not implemented yet: the DO
-//! bit is passed through so validating clients can check the data themselves.
+//! authoritative response. With DNSSEC validation enabled (the default) the
+//! resolver builds a chain of trust from the configured trust anchors,
+//! validates every delegation (DS / DNSKEY) and every answer RRset, and
+//! reports the [`SecurityStatus`] of the result so the pipeline can set the AD
+//! bit. Validation state is threaded through the resolution; the pure
+//! cryptographic checks live in [`crate::dnssec_validate`].
 
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
 use hickory_proto::{
+    dnssec::rdata::{DNSSECRData, DS},
     op::{Query, ResponseCode},
-    rr::{Name, RData, Record, RecordType},
+    rr::{DNSClass, LowerName, Name, RData, Record, RecordType},
     serialize::txt::Parser,
 };
 use tdns_proto::{
     dns::{Edns, Message},
     name::NameExt,
 };
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::{
     client,
     config::RecursionConfig,
+    dnssec_validate::{
+        self, SecurityStatus, TrustAnchorMap, validate_dnskey_rrset, validate_nodata,
+        validate_nxdomain, validate_rrset,
+    },
     error::{Error, Result},
 };
 
 const MAX_DEPTH: usize = 32;
 const MAX_CNAME_HOPS: usize = 8;
 const MAX_NS_RESOLUTION_DEPTH: u8 = 4;
+/// Outbound queries allowed for one top-level resolution when validating
+/// (RFC 4035 asks validators to bound the work a response can cause).
+const MAX_VALIDATION_QUERIES: u32 = 100;
 const ROOT_HINTS: &str = include_str!("../assets/root.hints");
 
 /// Iterative resolver using the root hints (or a configured hints file).
@@ -41,6 +54,8 @@ pub struct Recursor {
     retries: u8,
     prefer_ipv6: bool,
     default_port: u16,
+    dnssec_validation: bool,
+    trust_anchors: TrustAnchorMap,
 }
 
 impl Recursor {
@@ -55,16 +70,23 @@ impl Recursor {
             None => ROOT_HINTS.to_owned(),
         };
         let root_servers = parse_root_hints(&hints)?;
-        Self::from_servers(
+        let mut recursor = Self::from_servers(
             root_servers,
             Duration::from_millis(config.timeout_ms.max(1)),
             config.retries,
             config.prefer_ipv6,
-        )
+        )?;
+        recursor.dnssec_validation = config.dnssec_validation;
+        recursor.trust_anchors = dnssec_validate::anchors_for_config(&config.trust_anchors)?;
+        Ok(recursor)
     }
 
     /// Build a resolver from explicit root server addresses. The port of the
     /// first server is used as the default port for delegated nameservers.
+    ///
+    /// DNSSEC validation is off: this constructor is used by tests and
+    /// tooling that drive unsigned mock hierarchies. [`Recursor::new`] reads
+    /// the validation settings from the configuration.
     pub fn from_servers(
         mut root_servers: Vec<SocketAddr>,
         timeout: Duration,
@@ -87,6 +109,8 @@ impl Recursor {
             retries,
             prefer_ipv6,
             default_port,
+            dnssec_validation: false,
+            trust_anchors: TrustAnchorMap::new(),
         })
     }
 
@@ -94,10 +118,33 @@ impl Recursor {
         &self.root_servers
     }
 
+    /// Whether DNSSEC validation is enabled for this resolver.
+    pub fn dnssec_validation(&self) -> bool {
+        self.dnssec_validation
+    }
+
+    /// Trust anchors currently configured (root anchors or explicit ones).
+    pub fn trust_anchors(&self) -> &TrustAnchorMap {
+        &self.trust_anchors
+    }
+
+    /// Add a DS trust anchor (used for locally signed zones).
+    pub fn add_trust_anchor(&mut self, name: &Name, records: impl IntoIterator<Item = DS>) {
+        let entry = self.trust_anchors.entry(LowerName::new(name)).or_default();
+        entry.extend(records);
+    }
+
     /// Resolve a client request iteratively, starting at the root hints.
     pub async fn resolve(&self, request: &Message) -> Result<Message> {
+        Ok(self.resolve_validated(request).await?.0)
+    }
+
+    /// Like [`resolve`](Self::resolve), also returning the security status of
+    /// the answer (for the AD bit and the cache).
+    pub async fn resolve_validated(&self, request: &Message) -> Result<(Message, SecurityStatus)> {
         let servers = self.root_servers.clone();
-        self.resolve_from(request, &servers, &Name::root()).await
+        self.resolve_from_validated(request, &servers, &Name::root())
+            .await
     }
 
     /// Resolve a client request iteratively, starting at `servers` as the
@@ -108,11 +155,33 @@ impl Recursor {
         servers: &[SocketAddr],
         zone: &Name,
     ) -> Result<Message> {
+        Ok(self.resolve_from_validated(request, servers, zone).await?.0)
+    }
+
+    /// Like [`resolve_from`](Self::resolve_from), also returning the security
+    /// status of the answer.
+    pub async fn resolve_from_validated(
+        &self,
+        request: &Message,
+        servers: &[SocketAddr],
+        zone: &Name,
+    ) -> Result<(Message, SecurityStatus)> {
         if request.queries.len() != 1 {
             return Err(Error::Upstream(
                 "recursive resolution requires exactly one question".into(),
             ));
         }
+        let client_dnssec_ok = request
+            .edns
+            .as_ref()
+            .map(|edns| edns.flags().dnssec_ok)
+            .unwrap_or(false);
+        let validation = self.dnssec_validation && !request.metadata.checking_disabled;
+        let state = ResolveState::new(
+            validation,
+            client_dnssec_ok || validation,
+            dnssec_validate::now_unix(),
+        );
         let initial_servers = servers.to_vec();
         let initial_zone = zone.canonical();
         let question = &request.queries[0];
@@ -123,14 +192,24 @@ impl Recursor {
         let mut authorities = Vec::new();
         let mut additionals = Vec::new();
         let mut rcode = ResponseCode::ServFail;
+        let mut security = SecurityStatus::Secure;
 
         for _ in 0..MAX_CNAME_HOPS {
             if !visited.insert(current.clone()) {
                 break;
             }
-            let response = self
-                .resolve_name(&current, qtype, request, 0, &initial_servers, &initial_zone)
+            let (response, status) = self
+                .resolve_name(
+                    &current,
+                    qtype,
+                    request,
+                    0,
+                    &initial_servers,
+                    &initial_zone,
+                    &state,
+                )
                 .await?;
+            security = security.combine(status);
             rcode = response.metadata.response_code;
             for record in &response.answers {
                 if !answers.contains(record) {
@@ -159,15 +238,13 @@ impl Recursor {
             }
         }
 
-        Ok(final_message(
-            request,
-            rcode,
-            answers,
-            authorities,
-            additionals,
+        Ok((
+            final_message(request, rcode, answers, authorities, additionals),
+            security,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_name(
         &self,
         qname: &Name,
@@ -176,17 +253,19 @@ impl Recursor {
         depth: u8,
         initial_servers: &[SocketAddr],
         initial_zone: &Name,
-    ) -> Result<Message> {
+        state: &ResolveState,
+    ) -> Result<(Message, SecurityStatus)> {
         let mut servers = initial_servers.to_vec();
-        let mut zone = initial_zone.clone();
+        let mut zone = initial_zone.canonical();
         let mut visited_zones = HashSet::new();
+        let mut chain = self.initial_keys(&zone, &servers, state).await?;
 
         for _ in 0..MAX_DEPTH {
             if servers.is_empty() {
                 return Err(Error::Upstream("no nameservers left to query".into()));
             }
-            let query = build_query(request, qname, qtype);
-            let response = self.query_servers(&servers, &query).await?;
+            let query = build_query(qname, qtype, state.dnssec_ok);
+            let response = self.query_servers(&servers, &query, state).await?;
             trace!(
                 qname = %qname,
                 qtype = ?qtype,
@@ -197,7 +276,11 @@ impl Recursor {
             );
 
             match response.metadata.response_code {
-                ResponseCode::NXDomain => return Ok(self.sanitize(response, &zone, qname)),
+                ResponseCode::NXDomain => {
+                    let response = self.sanitize(response, &zone, qname);
+                    let status = self.validate_negative(&response, qname, &chain, state)?;
+                    return Ok((response, status));
+                }
                 ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::NotImp => {
                     return Err(Error::Upstream(format!(
                         "authoritative server returned {:?}",
@@ -212,12 +295,16 @@ impl Recursor {
                     record.record_type() == qtype || record.record_type() == RecordType::CNAME
                 })
             {
-                return Ok(self.sanitize(response, &zone, qname));
+                let response = self.sanitize(response, &zone, qname);
+                let status = self.validate_answer(&response, qname, qtype, &chain, state)?;
+                return Ok((response, status));
             }
 
             let Some((child, ns_records)) = find_delegation(&response, &zone, qname) else {
                 // NODATA or a lame response: return it sanitized.
-                return Ok(self.sanitize(response, &zone, qname));
+                let response = self.sanitize(response, &zone, qname);
+                let status = self.validate_answer(&response, qname, qtype, &chain, state)?;
+                return Ok((response, status));
             };
 
             if qtype == RecordType::DS && child == *qname {
@@ -237,7 +324,8 @@ impl Recursor {
                     });
                     response.answers.extend(ds);
                 }
-                return Ok(response);
+                let status = self.validate_ds_answer(&response, &child, &chain, state)?;
+                return Ok((response, status));
             }
 
             if !visited_zones.insert(child.clone()) {
@@ -250,13 +338,14 @@ impl Recursor {
                     debug!(%target, "resolving nameserver address");
                     // Nameserver addresses are resolved from the root hints,
                     // even when the caller started at a stub zone.
-                    if let Ok(ns_response) = Box::pin(self.resolve_name(
+                    if let Ok((ns_response, _)) = Box::pin(self.resolve_name(
                         &target,
                         RecordType::A,
                         request,
                         depth + 1,
                         &self.root_servers,
                         &Name::root(),
+                        state,
                     ))
                     .await
                     {
@@ -278,6 +367,10 @@ impl Recursor {
             if self.prefer_ipv6 {
                 addresses.sort_by_key(|address| !address.is_ipv6());
             }
+            let next = self
+                .delegation_keys(&child, &chain, &servers, &addresses, state)
+                .await?;
+            chain = next;
             servers = addresses;
             zone = child;
         }
@@ -285,7 +378,323 @@ impl Recursor {
         Err(Error::Upstream("maximum recursion depth reached".into()))
     }
 
-    async fn query_servers(&self, servers: &[SocketAddr], query: &Message) -> Result<Message> {
+    /// Trust state at the starting zone: validate its DNSKEY RRset against an
+    /// exact trust anchor, or start Insecure when there is none.
+    async fn initial_keys(
+        &self,
+        zone: &Name,
+        servers: &[SocketAddr],
+        state: &ResolveState,
+    ) -> Result<ZoneKeys> {
+        if !state.validation() {
+            return Ok(ZoneKeys::insecure(zone));
+        }
+        let zone = zone.canonical();
+        let Some(ds) = self.trust_anchors.get(&LowerName::new(&zone)) else {
+            return Ok(ZoneKeys::insecure(&zone));
+        };
+        let ds = ds.clone();
+        self.validate_zone_keys(&zone, servers, &ds, state).await
+    }
+
+    /// Fetch the DNSKEY RRset of `zone` from `servers` and validate it against
+    /// `ds` trust anchors (Secure or Bogus; a DS set with only unsupported
+    /// algorithms yields Insecure).
+    async fn validate_zone_keys(
+        &self,
+        zone: &Name,
+        servers: &[SocketAddr],
+        ds: &[DS],
+        state: &ResolveState,
+    ) -> Result<ZoneKeys> {
+        let zone = zone.canonical();
+        let query = build_query(&zone, RecordType::DNSKEY, true);
+        let response = self.query_servers(servers, &query, state).await?;
+        let keys: Vec<Record> = response
+            .answers
+            .iter()
+            .filter(|record| {
+                record.name.canonical() == zone
+                    && matches!(record.record_type(), RecordType::DNSKEY | RecordType::RRSIG)
+            })
+            .cloned()
+            .collect();
+        let anchors: Vec<Record> = ds
+            .iter()
+            .map(|ds| {
+                Record::from_rdata(
+                    zone.clone(),
+                    3600,
+                    RData::DNSSEC(DNSSECRData::DS(ds.clone())),
+                )
+            })
+            .collect();
+        match validate_dnskey_rrset(&zone, &keys, &anchors, state.now) {
+            SecurityStatus::Secure => Ok(ZoneKeys::secure(zone, keys)),
+            SecurityStatus::Insecure => Ok(ZoneKeys::insecure(&zone)),
+            SecurityStatus::Bogus => Err(self.bogus(
+                &zone,
+                "DNSKEY RRset does not validate against the trust anchor",
+            )),
+        }
+    }
+
+    /// Validate the delegation to `child`: DS at the parent, then the child's
+    /// DNSKEY RRset. Insecure delegations return an Insecure subtree state.
+    /// A configured anchor for the child itself takes precedence.
+    #[allow(clippy::too_many_arguments)]
+    async fn delegation_keys(
+        &self,
+        child: &Name,
+        chain: &ZoneKeys,
+        parent_servers: &[SocketAddr],
+        child_servers: &[SocketAddr],
+        state: &ResolveState,
+    ) -> Result<ZoneKeys> {
+        if state.validation()
+            && let Some(ds) = self.trust_anchors.get(&LowerName::new(child))
+        {
+            // An explicit anchor for this zone restarts the chain of trust
+            // here, whatever the parent's state (operator override).
+            let ds = ds.clone();
+            return self
+                .validate_zone_keys(child, child_servers, &ds, state)
+                .await;
+        }
+        if !chain.status.is_secure() {
+            // Below an insecure delegation everything stays insecure.
+            return Ok(ZoneKeys::insecure(child));
+        }
+        let ds_query = build_query(child, RecordType::DS, true);
+        let ds_response = self.query_servers(parent_servers, &ds_query, state).await?;
+        let ds_rrset: Vec<Record> = ds_response
+            .answers
+            .iter()
+            .filter(|record| {
+                record.record_type() == RecordType::DS
+                    && record.name.canonical() == child.canonical()
+            })
+            .cloned()
+            .collect();
+        if ds_rrset.is_empty() {
+            match validate_nodata(
+                child,
+                RecordType::DS,
+                &ds_response.authorities,
+                &chain.keys,
+                state.now,
+            ) {
+                SecurityStatus::Secure | SecurityStatus::Insecure => {
+                    debug!(zone = %child, "insecure delegation (no DS)");
+                    return Ok(ZoneKeys::insecure(child));
+                }
+                SecurityStatus::Bogus => {
+                    return Err(
+                        self.bogus(child, "missing authenticated denial of DS for a delegation")
+                    );
+                }
+            }
+        }
+        let ds_sigs = dnssec_validate::rrsigs_covering(&ds_response.answers, child, RecordType::DS);
+        match validate_rrset(
+            child,
+            DNSClass::IN,
+            &ds_rrset,
+            &ds_sigs,
+            &chain.keys,
+            state.now,
+        ) {
+            SecurityStatus::Secure => {}
+            SecurityStatus::Insecure | SecurityStatus::Bogus => {
+                return Err(self.bogus(child, "DS RRset is not validly signed by the parent"));
+            }
+        }
+
+        let ds_values: Vec<DS> = ds_rrset
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::DNSSEC(DNSSECRData::DS(ds)) => Some(ds.clone()),
+                _ => None,
+            })
+            .collect();
+        self.validate_zone_keys(child, child_servers, &ds_values, state)
+            .await
+    }
+
+    /// Validate the answer section (and the denial for NODATA) of a final
+    /// response.
+    fn validate_answer(
+        &self,
+        response: &Message,
+        qname: &Name,
+        qtype: RecordType,
+        chain: &ZoneKeys,
+        state: &ResolveState,
+    ) -> Result<SecurityStatus> {
+        if !chain.status.is_secure() {
+            return Ok(SecurityStatus::Insecure);
+        }
+        let mut status = SecurityStatus::Secure;
+        for (owner, record_type, rrset) in group_rrsets(&response.answers) {
+            let sigs = dnssec_validate::rrsigs_covering(&response.answers, &owner, record_type);
+            if !owner.is_subdomain_of(&chain.zone) {
+                // Data from another zone (CNAME target): not validated here.
+                status = status.combine(SecurityStatus::Insecure);
+                continue;
+            }
+            match validate_rrset(&owner, DNSClass::IN, &rrset, &sigs, &chain.keys, state.now) {
+                SecurityStatus::Secure => {}
+                SecurityStatus::Insecure => {
+                    return Err(self.bogus(
+                        &owner,
+                        format!("unsigned {record_type} RRset inside a secure zone"),
+                    ));
+                }
+                SecurityStatus::Bogus => {
+                    return Err(self.bogus(&owner, format!("{record_type} RRset signature")));
+                }
+            }
+        }
+
+        let answered = response.answers.iter().any(|record| {
+            matches!(record.record_type(), RecordType::CNAME) || record.record_type() == qtype
+        });
+        if response.metadata.response_code == ResponseCode::NoError
+            && !answered
+            && qtype != RecordType::ANY
+        {
+            if !qname.is_subdomain_of(&chain.zone) {
+                // The denial belongs to a zone we are not validating here.
+                return Ok(status.combine(SecurityStatus::Insecure));
+            }
+            match validate_nodata(qname, qtype, &response.authorities, &chain.keys, state.now) {
+                SecurityStatus::Secure => {}
+                SecurityStatus::Insecure => status = status.combine(SecurityStatus::Insecure),
+                SecurityStatus::Bogus => {
+                    return Err(self.bogus(qname, "unproven NODATA in a secure zone"));
+                }
+            }
+        }
+        Ok(status)
+    }
+
+    /// Validate a NXDOMAIN response: any CNAME chain in the answer plus the
+    /// authenticated denial for the final name.
+    fn validate_negative(
+        &self,
+        response: &Message,
+        qname: &Name,
+        chain: &ZoneKeys,
+        state: &ResolveState,
+    ) -> Result<SecurityStatus> {
+        if !chain.status.is_secure() {
+            return Ok(SecurityStatus::Insecure);
+        }
+        let mut status = SecurityStatus::Secure;
+        let mut denial_name = qname.canonical();
+        for (owner, record_type, rrset) in group_rrsets(&response.answers) {
+            if let Some(target) = rrset.iter().find_map(crate::util::cname_target) {
+                denial_name = target.canonical();
+            }
+            if !owner.is_subdomain_of(&chain.zone) {
+                status = status.combine(SecurityStatus::Insecure);
+                continue;
+            }
+            let sigs = dnssec_validate::rrsigs_covering(&response.answers, &owner, record_type);
+            match validate_rrset(&owner, DNSClass::IN, &rrset, &sigs, &chain.keys, state.now) {
+                SecurityStatus::Secure => {}
+                SecurityStatus::Insecure | SecurityStatus::Bogus => {
+                    return Err(self.bogus(
+                        &owner,
+                        format!("unsigned {record_type} RRset in a NXDOMAIN answer"),
+                    ));
+                }
+            }
+        }
+        if !denial_name.is_subdomain_of(&chain.zone) {
+            // The denial belongs to a zone we are not validating here.
+            return Ok(status.combine(SecurityStatus::Insecure));
+        }
+        match validate_nxdomain(&denial_name, &response.authorities, &chain.keys, state.now) {
+            SecurityStatus::Secure => Ok(status),
+            SecurityStatus::Insecure => Ok(status.combine(SecurityStatus::Insecure)),
+            SecurityStatus::Bogus => {
+                Err(self.bogus(&denial_name, "unproven NXDOMAIN in a secure zone"))
+            }
+        }
+    }
+
+    /// Validate a DS query answered at a delegation point.
+    fn validate_ds_answer(
+        &self,
+        response: &Message,
+        child: &Name,
+        chain: &ZoneKeys,
+        state: &ResolveState,
+    ) -> Result<SecurityStatus> {
+        if !chain.status.is_secure() {
+            return Ok(SecurityStatus::Insecure);
+        }
+        let ds_rrset: Vec<Record> = response
+            .answers
+            .iter()
+            .filter(|record| {
+                record.record_type() == RecordType::DS
+                    && record.name.canonical() == child.canonical()
+            })
+            .cloned()
+            .collect();
+        if ds_rrset.is_empty() {
+            // The DS RRset is absent: the answer is a authenticated denial
+            // (NODATA) when the parent is secure.
+            match validate_nodata(
+                child,
+                RecordType::DS,
+                &response.authorities,
+                &chain.keys,
+                state.now,
+            ) {
+                SecurityStatus::Secure => Ok(SecurityStatus::Secure),
+                SecurityStatus::Insecure => Ok(SecurityStatus::Insecure),
+                SecurityStatus::Bogus => Err(self.bogus(child, "unproven DS denial")),
+            }
+        } else {
+            let mut sigs =
+                dnssec_validate::rrsigs_covering(&response.answers, child, RecordType::DS);
+            sigs.extend(dnssec_validate::rrsigs_covering(
+                &response.authorities,
+                child,
+                RecordType::DS,
+            ));
+            match validate_rrset(
+                child,
+                DNSClass::IN,
+                &ds_rrset,
+                &sigs,
+                &chain.keys,
+                state.now,
+            ) {
+                SecurityStatus::Secure => Ok(SecurityStatus::Secure),
+                SecurityStatus::Insecure | SecurityStatus::Bogus => {
+                    Err(self.bogus(child, "DS RRset is not validly signed"))
+                }
+            }
+        }
+    }
+
+    fn bogus(&self, zone: &Name, reason: impl Into<String>) -> Error {
+        let reason = reason.into();
+        warn!(zone = %zone, reason = %reason, "DNSSEC validation failed");
+        Error::Upstream(format!("DNSSEC validation failed for {zone}: {reason}"))
+    }
+
+    async fn query_servers(
+        &self,
+        servers: &[SocketAddr],
+        query: &Message,
+        state: &ResolveState,
+    ) -> Result<Message> {
+        state.charge()?;
         let start = if servers.len() > 1 {
             rand::random_range(0..servers.len())
         } else {
@@ -342,20 +751,105 @@ impl Recursor {
     }
 }
 
-fn build_query(request: &Message, qname: &Name, qtype: RecordType) -> Message {
+/// Per-resolution state: clock, DNSSEC query budget and outbound DO flag.
+struct ResolveState {
+    now: u32,
+    queries: AtomicU32,
+    /// `Some` when validation is active for this request.
+    limit: Option<u32>,
+    /// Whether upstream queries ask for DNSSEC records.
+    dnssec_ok: bool,
+}
+
+impl ResolveState {
+    fn new(validation: bool, dnssec_ok: bool, now: u32) -> Self {
+        Self {
+            now,
+            queries: AtomicU32::new(0),
+            limit: validation.then_some(MAX_VALIDATION_QUERIES),
+            dnssec_ok,
+        }
+    }
+
+    fn validation(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    /// Count one outbound query, aborting once the validation budget is spent.
+    fn charge(&self) -> Result<()> {
+        let used = self
+            .queries
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if let Some(limit) = self.limit
+            && used > limit
+        {
+            return Err(Error::Upstream(format!(
+                "DNSSEC validation query budget ({limit}) exceeded"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Validation state of the zone the current nameservers are authoritative
+/// for: trusted keys when the chain of trust reached it, Insecure below an
+/// insecure delegation.
+#[derive(Debug, Clone)]
+struct ZoneKeys {
+    zone: Name,
+    status: SecurityStatus,
+    /// Validated DNSKEY RRset (DNSKEY and RRSIG records); empty unless Secure.
+    keys: Vec<Record>,
+}
+
+impl ZoneKeys {
+    fn secure(zone: Name, keys: Vec<Record>) -> Self {
+        Self {
+            zone,
+            status: SecurityStatus::Secure,
+            keys,
+        }
+    }
+
+    fn insecure(zone: &Name) -> Self {
+        Self {
+            zone: zone.canonical(),
+            status: SecurityStatus::Insecure,
+            keys: Vec::new(),
+        }
+    }
+}
+
+/// Group records into RRsets by (owner, type), skipping RRSIGs.
+fn group_rrsets(records: &[Record]) -> Vec<(Name, RecordType, Vec<Record>)> {
+    let mut groups: Vec<(Name, RecordType, Vec<Record>)> = Vec::new();
+    for record in records {
+        let record_type = record.record_type();
+        if record_type == RecordType::RRSIG {
+            continue;
+        }
+        let owner = record.name.canonical();
+        match groups
+            .iter_mut()
+            .find(|(name, kind, _)| *name == owner && *kind == record_type)
+        {
+            Some((_, _, group)) => group.push(record.clone()),
+            None => groups.push((owner, record_type, vec![record.clone()])),
+        }
+    }
+    groups
+}
+
+fn build_query(qname: &Name, qtype: RecordType, dnssec_ok: bool) -> Message {
     let mut query = Message::query();
     query.metadata.recursion_desired = false;
-    query.metadata.checking_disabled = request.metadata.checking_disabled;
+    // This resolver does its own checking: upstreams always see CD=0.
+    query.metadata.checking_disabled = false;
     query.add_query(Query::query(qname.clone(), qtype));
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
-    edns.set_dnssec_ok(
-        request
-            .edns
-            .as_ref()
-            .map(|edns| edns.flags().dnssec_ok)
-            .unwrap_or(false),
-    );
+    edns.set_dnssec_ok(dnssec_ok);
     query.set_edns(edns);
     query
 }
@@ -529,7 +1023,10 @@ pub fn load_root_hints(path: &Path) -> Result<Vec<SocketAddr>> {
 mod tests {
     use std::{net::IpAddr, sync::Arc};
 
-    use hickory_proto::op::Query;
+    use hickory_proto::{
+        dnssec::{Algorithm, DigestType},
+        op::Query,
+    };
     use tdns_proto::{dns::Message, record as rr, wire};
     use tokio::{net::UdpSocket, task::JoinHandle};
 
@@ -803,5 +1300,81 @@ a.root-servers.net. 3600 IN AAAA 2001:db8::1
         )
         .unwrap();
         assert!(recursor.root_servers()[0].is_ipv6());
+    }
+
+    #[test]
+    fn build_query_requests_dnssec_and_clears_cd() {
+        let secure = build_query(&name("example.com."), RecordType::A, true);
+        assert!(secure.edns.as_ref().unwrap().flags().dnssec_ok);
+        assert!(
+            !secure.metadata.checking_disabled,
+            "we do the checking ourselves"
+        );
+        let plain = build_query(&name("example.com."), RecordType::A, false);
+        assert!(!plain.edns.as_ref().unwrap().flags().dnssec_ok);
+    }
+
+    #[test]
+    fn validation_query_budget_is_enforced() {
+        let state = ResolveState::new(true, true, 0);
+        assert!(state.validation());
+        for _ in 0..MAX_VALIDATION_QUERIES {
+            state.charge().unwrap();
+        }
+        assert!(state.charge().is_err(), "budget must be capped");
+
+        let unlimited = ResolveState::new(false, false, 0);
+        assert!(!unlimited.validation());
+        for _ in 0..MAX_VALIDATION_QUERIES + 10 {
+            unlimited.charge().unwrap();
+        }
+    }
+
+    #[test]
+    fn config_trust_anchors_apply_to_their_zone() {
+        let config = RecursionConfig {
+            trust_anchors: vec!["example.com. IN DS 12345 13 2 AB".into()],
+            ..RecursionConfig::default()
+        };
+        let recursor = Recursor::new(&config).unwrap();
+        assert!(recursor.dnssec_validation());
+        assert!(
+            recursor
+                .trust_anchors()
+                .contains_key(&hickory_proto::rr::LowerName::new(&name("example.com.")))
+        );
+        assert!(
+            !recursor
+                .trust_anchors()
+                .contains_key(&hickory_proto::rr::LowerName::new(&Name::root()))
+        );
+
+        // The test/tooling constructor never validates and has no anchors.
+        let plain = Recursor::from_servers(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            Duration::from_millis(10),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!plain.dnssec_validation());
+        assert!(plain.trust_anchors().is_empty());
+    }
+
+    #[test]
+    fn add_trust_anchor_merges_into_existing_set() {
+        let mut recursor = Recursor::new(&RecursionConfig::default()).unwrap();
+        let root = hickory_proto::rr::LowerName::new(&Name::root());
+        let before = recursor.trust_anchors()[&root].len();
+        recursor.add_trust_anchor(
+            &Name::root(),
+            vec![DS::new(
+                1,
+                Algorithm::from_u8(8),
+                DigestType::SHA256,
+                vec![0; 32],
+            )],
+        );
+        assert_eq!(recursor.trust_anchors()[&root].len(), before + 1);
     }
 }

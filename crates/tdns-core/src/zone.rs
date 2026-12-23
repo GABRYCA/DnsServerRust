@@ -25,6 +25,7 @@ use tokio::sync::mpsc::Sender;
 use crate::{
     dnssec::{DnssecAlgorithm, DnssecStatus, SigningOverlay},
     error::{Error, Result},
+    update::UpdateError,
 };
 
 /// Zone role. Everything but the runtime state lives in the zone's metadata
@@ -114,6 +115,17 @@ pub struct ZoneMeta {
     pub disabled: bool,
     /// Send NOTIFY to the zone's nameservers after changes.
     pub notify: bool,
+    /// Unix time of the last successful secondary refresh, so the SOA expire
+    /// timer survives a restart.
+    pub last_success_unix: Option<u64>,
+    /// Serial applied by that refresh.
+    pub last_serial: Option<u32>,
+    /// TSIG key names authorized to send dynamic updates to this zone.
+    /// Empty means no key is authorized.
+    pub update_tsig_keys: Vec<String>,
+    /// Network ACL (same syntax as `zones.allow_axfr_from`) of peers allowed
+    /// to send dynamic updates to this zone. Empty means no peer is allowed.
+    pub update_acl: Vec<String>,
 }
 
 impl Default for ZoneMeta {
@@ -123,6 +135,10 @@ impl Default for ZoneMeta {
             xfr_tsig_keys: Vec::new(),
             disabled: false,
             notify: true,
+            last_success_unix: None,
+            last_serial: None,
+            update_tsig_keys: Vec::new(),
+            update_acl: Vec::new(),
         }
     }
 }
@@ -249,6 +265,32 @@ impl ZoneData {
             .get(&name.canonical())
             .and_then(|types| types.get(&record_type))
             .map(Vec::as_slice)
+    }
+
+    /// The NSEC whose (owner, next) interval covers `name`, wrapping around,
+    /// among the NSEC records stored in this zone (a secondary of a signed
+    /// zone, which has no signing overlay).
+    fn covering_nsec(&self, name: &Name) -> Option<Record> {
+        let name = name.canonical();
+        let mut owners: Vec<&Name> = self
+            .records
+            .iter()
+            .filter(|(_, types)| types.contains_key(&RecordType::NSEC))
+            .map(|(owner, _)| owner)
+            .collect();
+        if owners.is_empty() {
+            return None;
+        }
+        owners.sort();
+        let owner = owners
+            .iter()
+            .rev()
+            .find(|owner| ***owner <= name)
+            .copied()
+            .unwrap_or_else(|| owners.last().copied().unwrap());
+        self.rrset(owner, RecordType::NSEC)
+            .and_then(|set| set.first())
+            .cloned()
     }
 
     fn flatten(&self) -> Vec<Record> {
@@ -409,11 +451,31 @@ impl Zone {
         let stub_servers = meta.kind.primaries().to_vec();
         // A transferred secondary serves its on-disk copy until a refresh says
         // otherwise; without data it stays inactive until the first transfer.
+        // When the metadata sidecar remembers the last successful refresh, the
+        // SOA expire timer keeps running across restarts instead of resetting.
         let has_data = data.soa.is_some();
+        let now_unix = unix_now_secs();
+        let expire = data
+            .soa()
+            .and_then(|record| match &record.data {
+                RData::SOA(soa) => Some(u32::try_from(soa.expire).unwrap_or(0)),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let (active, last_success) = match meta.last_success_unix {
+            Some(unix) if has_data => {
+                let elapsed = now_unix.saturating_sub(unix);
+                let last = Instant::now()
+                    .checked_sub(Duration::from_secs(elapsed))
+                    .unwrap_or_else(Instant::now);
+                (expire == 0 || elapsed < u64::from(expire), Some(last))
+            }
+            _ => (has_data, has_data.then(Instant::now)),
+        };
         let secondary_state = SecondaryRuntime {
-            active: has_data,
-            last_success: has_data.then(Instant::now),
-            last_serial: data.serial,
+            active,
+            last_success,
+            last_serial: meta.last_serial.unwrap_or(data.serial),
         };
         Ok(Self {
             origin,
@@ -448,11 +510,27 @@ impl Zone {
                 "zone file origin {parsed_origin} does not match requested origin {expected}"
             )));
         }
+        // Primary zone files never contain DNSSEC records (the signing overlay
+        // regenerates them), so RRSIGs are stripped there. A secondary's zone
+        // file is the transferred copy of a possibly signed zone: its DNSSEC
+        // records are the only copy and must survive a reload. The text parser
+        // cannot read DNSKEY/NSEC/RRSIG back, so they are stored in marker
+        // comments (see DNSSEC_RECORD_MARKER).
+        let keep_dnssec = meta.kind.is_secondary();
         let mut records = Vec::new();
         for set in record_map.into_values() {
-            for record in set.records_without_rrsigs() {
-                records.push(record.clone());
+            if keep_dnssec {
+                for record in set.records_with_rrsigs() {
+                    records.push(record.clone());
+                }
+            } else {
+                for record in set.records_without_rrsigs() {
+                    records.push(record.clone());
+                }
             }
+        }
+        if keep_dnssec {
+            records.extend(extract_dnssec_markers(text));
         }
         Self::from_records(parsed_origin, meta, file, records)
     }
@@ -469,6 +547,17 @@ impl Zone {
     /// Current kind (a snapshot of the metadata).
     pub fn kind(&self) -> &ZoneKind {
         &self.meta.kind
+    }
+
+    /// Whether `key_name` is listed as a TSIG key allowed to send dynamic
+    /// updates to this zone.
+    pub fn allows_update_tsig_key(&self, key_name: &Name) -> bool {
+        let key_name = key_name.canonical();
+        self.meta.update_tsig_keys.iter().any(|configured| {
+            crate::tsig::parse_key_name(configured)
+                .map(|name| name.canonical() == key_name)
+                .unwrap_or(false)
+        })
     }
 
     /// Path of the zone file.
@@ -503,6 +592,11 @@ impl Zone {
             Some(overlay) => Some(Arc::clone(overlay)),
             None => None,
         }
+    }
+
+    /// Whether a signing overlay is currently installed (the zone is signed).
+    pub fn is_signed(&self) -> bool {
+        self.signing.load().is_some()
     }
 
     pub fn records(&self) -> Vec<Record> {
@@ -957,27 +1051,28 @@ impl Zone {
         exact: bool,
         out: &mut Vec<Record>,
     ) {
-        let Some(signing) = signing else {
-            return;
+        let nsec: Option<Record> = match signing {
+            Some(signing) => {
+                if exact {
+                    signing.nsec_at(name).cloned()
+                } else {
+                    signing.covering_nsec(name).cloned()
+                }
+            }
+            // No overlay: a secondary of a signed zone keeps the NSEC chain in
+            // its zone data, where it is served like any other record.
+            None if exact => data
+                .rrset(name, RecordType::NSEC)
+                .and_then(|set| set.first())
+                .cloned(),
+            None => data.covering_nsec(name),
         };
-        let nsec = if exact {
-            signing.nsec_at(name)
-        } else {
-            signing.covering_nsec(name)
-        };
-        let Some(nsec) = nsec.cloned() else {
+        let Some(nsec) = nsec else {
             return;
         };
         let owner = nsec.name.clone();
         out.push(nsec);
-        self.push_rrsigs(
-            data,
-            Some(signing),
-            &owner,
-            &owner,
-            Some(RecordType::NSEC),
-            out,
-        );
+        self.push_rrsigs(data, signing, &owner, &owner, Some(RecordType::NSEC), out);
     }
 
     /// Push RRSIGs for `lookup` from zone data and the signing overlay,
@@ -1033,6 +1128,30 @@ impl Zone {
             .into_iter()
             .filter(|record| record.record_type() != RecordType::SOA)
             .collect();
+        // DNSKEY/RRSIG/NSEC live in the signing overlay, never in ZoneData, so
+        // a signed zone would otherwise transfer unsigned. The overlay also
+        // keeps copies of the RRsets it signed (its MAC input), which the zone
+        // data already has: merge only the DNSSEC types. Overlay owners are
+        // exactly the names in `existing` (DNSKEY at the apex, one RRSIG per
+        // signed RRset, the NSEC chain). Secondaries of signed zones have these
+        // records in ZoneData already (they arrived by transfer), and their
+        // overlay is empty.
+        if let Some(signing) = self.signing() {
+            for owner in &data.existing {
+                records.extend(
+                    signing
+                        .records_at(owner)
+                        .filter(|record| {
+                            matches!(
+                                record.record_type(),
+                                RecordType::DNSKEY | RecordType::RRSIG | RecordType::NSEC
+                            )
+                        })
+                        .cloned(),
+                );
+            }
+            sort_records(&mut records);
+        }
         let mut transfer = Vec::with_capacity(records.len() + 2);
         transfer.push(soa.clone());
         transfer.append(&mut records);
@@ -1226,6 +1345,15 @@ impl Zone {
             state.last_success = Some(Instant::now());
             state.last_serial = serial;
         }
+    }
+
+    /// Write the last successful refresh into the metadata sidecar, so a
+    /// restart resumes the SOA expire timer instead of resetting it.
+    fn persist_runtime_meta(&self, last_success_unix: u64, serial: u32) -> Result<()> {
+        let mut meta = read_zone_meta(&self.file)?.unwrap_or_else(|| self.meta.clone());
+        meta.last_success_unix = Some(last_success_unix);
+        meta.last_serial = Some(serial);
+        write_zone_meta(&self.file, &meta)
     }
 
     /// Whether a secondary zone currently answers authoritatively.
@@ -1567,8 +1695,7 @@ impl ZoneStore {
         let meta = ZoneMeta {
             kind: options.kind,
             xfr_tsig_keys: options.xfr_tsig_keys,
-            disabled: false,
-            notify: true,
+            ..ZoneMeta::default()
         };
         if let ZoneKind::Secondary { primaries, .. } | ZoneKind::Stub { primaries } = &meta.kind
             && primaries.is_empty()
@@ -1727,6 +1854,55 @@ impl ZoneStore {
         Ok(removed)
     }
 
+    /// Apply an RFC 2136 dynamic update to a primary zone.
+    ///
+    /// The edit runs through [`Zone::mutate`], so it is validated, saved to
+    /// disk, serial-bumped, swapped in, re-signed and NOTIFYed exactly like an
+    /// API record edit. Prerequisites are evaluated against the current
+    /// snapshot before any change is made.
+    pub fn apply_update(
+        &self,
+        origin: &Name,
+        prereqs: &[Record],
+        updates: &[Record],
+    ) -> std::result::Result<(), UpdateError> {
+        let origin = origin.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| UpdateError::new(ResponseCode::ServFail, "zone admin lock poisoned"))?;
+        let zone = self.find_zone(&origin).ok_or_else(|| {
+            UpdateError::new(ResponseCode::NotAuth, format!("zone {origin} not found"))
+        })?;
+        if !zone.kind().is_primary() {
+            return Err(UpdateError::new(
+                ResponseCode::Refused,
+                format!("zone {origin} is not a primary zone"),
+            ));
+        }
+
+        // `mutate` reports a plain error; remember the RFC 2136 rcode that
+        // `process_update` produced so it is not lost.
+        let mut rcode = None;
+        let result = zone.mutate(|data| {
+            match crate::update::process_update(data, &origin, prereqs, updates) {
+                Ok(next) => {
+                    *data = next;
+                    Ok(true)
+                }
+                Err(rejected) => {
+                    rcode = Some(rejected);
+                    Err(Error::zone(format!(
+                        "dynamic update rejected: {rejected:?}"
+                    )))
+                }
+            }
+        });
+        result.map_err(|error| {
+            UpdateError::new(rcode.unwrap_or(ResponseCode::ServFail), error.to_string())
+        })
+    }
+
     pub fn import(&self, origin: &Name, text: &str) -> Result<ZoneInfo> {
         let origin = origin.canonical();
         let _admin = self
@@ -1770,6 +1946,21 @@ impl ZoneStore {
         self.find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?
             .axfr_records()
+    }
+
+    /// Persist the last successful secondary refresh (Unix time and serial)
+    /// in the zone's metadata sidecar. Called only on refresh success, never
+    /// per query.
+    pub fn persist_meta_runtime(
+        &self,
+        origin: &Name,
+        last_success_unix: u64,
+        serial: u32,
+    ) -> Result<()> {
+        let zone = self
+            .find_zone(origin)
+            .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        zone.persist_runtime_meta(last_success_unix, serial)
     }
 
     pub fn set_serial(&self, zone: &Name, serial: u32) -> Result<()> {
@@ -1932,6 +2123,51 @@ fn zone_file_name(origin: &Name) -> String {
     format!("z-{readable}-{}.zone", &digest[..16])
 }
 
+/// Marker prefix for DNSSEC records embedded in a zone file.
+///
+/// hickory's text parser refuses DNSKEY/NSEC/RRSIG ("should be dynamically
+/// generated"), so a secondary of a signed zone cannot round-trip them as
+/// ordinary lines. Each marker is a base64 wire-encoded DNS message with one
+/// answer record; the leading `;` keeps it a comment for every other tool.
+const DNSSEC_RECORD_MARKER: &str = ";@tdns-dnssec ";
+
+/// DNSSEC types the BIND-text parser cannot read back.
+fn is_unparseable_dnssec(record_type: RecordType) -> bool {
+    matches!(
+        record_type,
+        RecordType::DNSKEY
+            | RecordType::RRSIG
+            | RecordType::NSEC
+            | RecordType::NSEC3
+            | RecordType::NSEC3PARAM
+    )
+}
+
+fn encode_dnssec_record(record: &Record) -> Option<String> {
+    use base64::Engine;
+    let mut message = tdns_proto::dns::Message::query();
+    message.add_answer(record.clone());
+    let wire = tdns_proto::wire::encode(&message).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(wire))
+}
+
+fn decode_dnssec_record(payload: &str) -> Option<Record> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .ok()?;
+    let message = tdns_proto::wire::decode(&bytes).ok()?;
+    message.answers.into_iter().next()
+}
+
+/// DNSSEC records carried by marker lines in zone text.
+fn extract_dnssec_markers(text: &str) -> Vec<Record> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix(DNSSEC_RECORD_MARKER))
+        .filter_map(decode_dnssec_record)
+        .collect()
+}
+
 fn render_zone_text(origin: &Name, data: &ZoneData) -> String {
     let mut out = String::new();
     out.push_str("; Managed by TechnitiumDNSRust. Edits are overwritten.\n");
@@ -1939,6 +2175,16 @@ fn render_zone_text(origin: &Name, data: &ZoneData) -> String {
     let default_ttl = data.soa().map(|record| record.ttl).unwrap_or(300).max(1);
     out.push_str(&format!("$TTL {default_ttl}\n"));
     for record in data.flatten() {
+        // DNSSEC records of a transferred zone go into marker comments that
+        // only this server reads back (see DNSSEC_RECORD_MARKER).
+        if is_unparseable_dnssec(record.record_type()) {
+            if let Some(payload) = encode_dnssec_record(&record) {
+                out.push_str(DNSSEC_RECORD_MARKER);
+                out.push_str(&payload);
+                out.push('\n');
+            }
+            continue;
+        }
         out.push_str(&record.to_string());
         out.push('\n');
     }
@@ -1975,11 +2221,15 @@ fn cname_target(record: &Record) -> Option<Name> {
     }
 }
 
-fn unix_serial() -> u32 {
+fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as u32
+        .as_secs()
+}
+
+fn unix_serial() -> u32 {
+    unix_now_secs() as u32
 }
 
 /// `$INCLUDE` lets a zone file read arbitrary paths from disk. Zone text can
@@ -2600,6 +2850,65 @@ b IN CNAME a
                 .iter()
                 .any(|record| record.record_type() == RecordType::DNSKEY)
         );
+    }
+
+    #[test]
+    fn axfr_of_signed_zone_carries_dnssec_records() {
+        use crate::dnssec::DnssecAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("api.example.com."), 60, "192.0.2.2".parse().unwrap()),
+            )
+            .unwrap();
+        store.sign_zone(&origin, DnssecAlgorithm::Ed25519).unwrap();
+
+        let records = store.axfr(&origin).unwrap();
+        assert_eq!(records.first().unwrap().record_type(), RecordType::SOA);
+        assert_eq!(records.last().unwrap().record_type(), RecordType::SOA);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.record_type() == RecordType::SOA)
+                .count(),
+            2
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.record_type() == RecordType::DNSKEY)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.record_type() == RecordType::NSEC)
+        );
+        for covered in [
+            RecordType::SOA,
+            RecordType::NS,
+            RecordType::DNSKEY,
+            RecordType::NSEC,
+            RecordType::A,
+        ] {
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.record_type() == RecordType::RRSIG
+                        && rrsig_covers(record, covered)),
+                "missing RRSIG({covered}) in the transfer"
+            );
+        }
     }
 
     #[test]
