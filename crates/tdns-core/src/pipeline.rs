@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use hickory_proto::rr::rdata::opt::ClientSubnet;
 use tdns_proto::{
     dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
     message::{RequestView, ResponseBuilder, Transport},
@@ -16,12 +17,16 @@ use tdns_proto::{
 use tracing::{trace, warn};
 
 use crate::{
+    apps::{
+        AppResponse, ControllerAction, PostAction, RequestInfo, call_authoritative, call_blocking,
+        call_controller, call_log_query, call_post_process,
+    },
     blocklist::BlockMatch,
     cache::{CacheKey, DnsCache, StaleHit},
     config::{BlockingMode, ForwarderProtocol},
     control::{RefreshReason, ServerControl},
     dnssec_validate::SecurityStatus,
-    forwarder::Forwarder,
+    forwarder::{Forwarder, derive_ecs},
     recursor::Recursor,
     stats::QuerySource,
     tsig::{self, TsigKey},
@@ -32,12 +37,15 @@ use crate::{
 const BUILTIN_TTL: u32 = 300;
 
 /// Resolve one validated request into a complete response message.
+///
+/// Returns `None` when an app asked for the query to be dropped silently: the
+/// transport must then send nothing back.
 pub async fn resolve(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
     transport: Transport,
-) -> Message {
+) -> Option<Message> {
     trace!(
         ?transport,
         client = %peer,
@@ -45,79 +53,125 @@ pub async fn resolve(
         "resolving query"
     );
     let recursion = control.recursion_allowed(peer);
-    let builder = ResponseBuilder::from_request(request, recursion)
+    let mut builder = ResponseBuilder::from_request(request, recursion)
         .with_max_payload(control.config().server.max_udp_payload);
+    // RFC 7871 section 7.2.2: echo the client's ECS option (source prefix as
+    // received, scope 0) on every response we build from the request. Error
+    // responses built from raw headers in server.rs bypass this builder.
+    builder.set_client_subnet_echo(
+        request
+            .client_subnet()
+            .map(|subnet| ClientSubnet::new(subnet.addr(), subnet.source_prefix(), 0)),
+    );
 
     if request.edns_version() > 0 {
-        return finish(
+        return Some(finish(
             control,
             request,
             peer,
             builder.rcode(ResponseCode::BADVERS).message(),
             QuerySource::Error,
-        );
+        ));
     }
     // NOTIFY (RFC 1996) is a query-opcode message handled before the
     // "not implemented" reply for every other non-QUERY opcode.
     if request.op_code() == OpCode::Notify {
-        return handle_notify(control, request, peer, builder);
+        return Some(handle_notify(control, request, peer, builder));
     }
     // Dynamic updates (RFC 2136): the zone section is RequestView's single
     // question, the prerequisite and update sections are the message's answer
     // and authority sections.
     if request.op_code() == OpCode::Update {
-        return handle_update(control, request, peer, builder);
+        return Some(handle_update(control, request, peer, builder));
     }
     if request.op_code() != OpCode::Query {
-        return finish(
+        return Some(finish(
             control,
             request,
             peer,
             builder.rcode(ResponseCode::NotImp).message(),
             QuerySource::Error,
-        );
+        ));
     }
 
     let question = request.question();
     if question.query_class() != DNSClass::IN {
-        return finish(
+        return Some(finish(
             control,
             request,
             peer,
             builder.rcode(ResponseCode::Refused).message(),
             QuerySource::Refused,
-        );
+        ));
     }
     let qtype = question.query_type();
     if matches!(qtype, RecordType::AXFR | RecordType::IXFR) {
         // Zone transfers are handled on the TCP path with their own ACL.
-        return finish(
+        return Some(finish(
             control,
             request,
             peer,
             builder.rcode(ResponseCode::Refused).message(),
             QuerySource::Refused,
-        );
+        ));
     }
 
-    match builtin(control, request, peer, builder) {
-        BuiltinOutcome::Answered(response) => response,
-        BuiltinOutcome::NotHandled(builder) => {
-            resolve_after_builtin(control, request, peer, builder).await
+    // Request-controller apps run after the request-shape checks and before
+    // the built-in answers, mirroring upstream's controller stage: they may
+    // allow the query, drop it silently or refuse it.
+    let info = RequestInfo::from_request(request, peer, transport);
+    if !control.apps().is_empty() {
+        match apps_controller(control, &info) {
+            ControllerAction::Allow => {}
+            ControllerAction::DropSilently => return None,
+            ControllerAction::Refuse => {
+                return app_post(
+                    control,
+                    &info,
+                    finish(
+                        control,
+                        request,
+                        peer,
+                        builder.rcode(ResponseCode::Refused).message(),
+                        QuerySource::Refused,
+                    ),
+                );
+            }
         }
     }
+
+    let message = match builtin(control, request, peer, builder) {
+        BuiltinOutcome::Answered(response) => response,
+        BuiltinOutcome::NotHandled(builder) => {
+            resolve_after_builtin(control, request, peer, &info, builder).await
+        }
+    };
+    app_post(control, &info, message)
 }
 
 async fn resolve_after_builtin(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    info: &RequestInfo,
     builder: ResponseBuilder,
 ) -> Message {
     let qname = request.question().name().canonical();
     let qtype = request.question().query_type();
     let recursion = control.recursion_allowed(peer);
-    if let Some(matched) = control.blocklist().check(&qname) {
+
+    // App blocking hooks wrap the block list: an explicit block from any app
+    // wins, otherwise an explicit allow bypasses the list, and apps that
+    // abstain leave the normal block-list decision in place.
+    let matched = match apps_blocking(control, info) {
+        Some(false) => Some(BlockMatch {
+            rule: "app".into(),
+            source: "app".into(),
+        }),
+        Some(true) => None,
+        None => control.blocklist().check(&qname),
+    };
+    if let Some(matched) = matched {
         let response = blocked(control, request, builder, &matched);
         return finish(control, request, peer, response, QuerySource::Blocked);
     }
@@ -155,6 +209,31 @@ async fn resolve_after_builtin(
         );
     }
 
+    // App authoritative hook: a matching app answers the zone-miss before the
+    // recursion gate, like a zone would. The response is shaped through the
+    // same record-filtering path as upstream answers and counted as
+    // authoritative.
+    if !control.apps().is_empty()
+        && let Some(app_answer) = apps_authoritative(control, info)
+    {
+        return finish(
+            control,
+            request,
+            peer,
+            from_records(
+                request,
+                builder.authoritative(app_answer.authoritative),
+                app_answer.rcode,
+                app_answer.answers,
+                app_answer.authorities,
+                app_answer.additionals,
+                // App answers are synthesized locally; they get no AD bit.
+                SecurityStatus::Insecure,
+            ),
+            QuerySource::Authoritative,
+        );
+    }
+
     if !request.recursion_desired() || !recursion {
         return finish(
             control,
@@ -164,6 +243,12 @@ async fn resolve_after_builtin(
             QuerySource::Refused,
         );
     }
+
+    // Derive EDNS Client Subnet once per query (RFC 7871): it keys the cache
+    // and is attached to every upstream query. When ECS is disabled this is
+    // `None`, so responses are shared regardless of the client's subnet.
+    let derived_ecs = derive_ecs(&control.config().recursion, peer, request.client_subnet());
+    let key = DnsCache::key_for_with_ecs(request, derived_ecs);
 
     // Stub and forwarder zones resolve through their own upstream set. Both
     // need recursion to be allowed (v1 decision, matching the global
@@ -197,12 +282,19 @@ async fn resolve_after_builtin(
                 // on a non-standard port resolves directly answered names but
                 // may lose glue-only delegations (v1 limitation).
                 match recursor
-                    .resolve_from_validated(request.message(), &servers, zone.name())
+                    .resolve_from_validated_with_ecs(
+                        request.message(),
+                        &servers,
+                        zone.name(),
+                        key.ecs,
+                    )
                     .await
                 {
                     Ok((upstream, security)) => {
-                        let key = DnsCache::key_for(request);
-                        control.cache().insert(key, &upstream, security).await;
+                        control
+                            .cache()
+                            .insert(key.clone(), &upstream, security)
+                            .await;
                         let message = from_records(
                             request,
                             builder,
@@ -240,19 +332,18 @@ async fn resolve_after_builtin(
                     ForwarderProtocol::Udp
                 };
                 let resolved = match Forwarder::new(&forwarder_config) {
-                    Ok(forwarder) => forwarder.resolve(request.message()).await,
+                    Ok(forwarder) => forwarder.resolve_with_ecs(request.message(), key.ecs).await,
                     Err(error) => Err(error),
                 };
                 match resolved {
                     Ok(mut upstream) => {
                         crate::util::sanitize_forwarded_response(&qname, &mut upstream);
-                        let key = DnsCache::key_for(request);
                         // Forwarder answers are not validated (per-forwarder
                         // validation is an upstream opt-in we do not model in
                         // v1): they are cached as Insecure and never get AD.
                         control
                             .cache()
-                            .insert(key, &upstream, SecurityStatus::Insecure)
+                            .insert(key.clone(), &upstream, SecurityStatus::Insecure)
                             .await;
                         let message = from_records(
                             request,
@@ -280,8 +371,6 @@ async fn resolve_after_builtin(
             ZoneKind::Primary | ZoneKind::Secondary { .. } => {}
         }
     }
-
-    let key = DnsCache::key_for(request);
 
     // Fresh cache hit: answer immediately and refresh in the background when
     // the entry is close to expiry.
@@ -311,6 +400,7 @@ async fn resolve_after_builtin(
         control.forwarder(),
         control.recursor().map(AsRef::as_ref),
         request,
+        &key,
     )
     .await;
     match upstream {
@@ -588,7 +678,8 @@ fn update_response(
 }
 
 /// Resolve through the configured upstream (forwarder first, then recursor),
-/// sanitize the response and cache it.
+/// sanitize the response and cache it under `key` (which carries the derived
+/// EDNS Client Subnet, so the upstream query and the cache entry agree).
 ///
 /// Shared by the client path and background refreshes; deliberately does not
 /// touch built-ins, block lists, recursion policy or client statistics.
@@ -597,19 +688,25 @@ async fn fetch_upstream(
     forwarder: &Forwarder,
     recursor: Option<&Recursor>,
     request: &RequestView<'_>,
+    key: &CacheKey,
 ) -> crate::Result<(Message, QuerySource, SecurityStatus)> {
     let qname = request.question().name().canonical();
-    let key = DnsCache::key_for(request);
     if forwarder.is_configured() {
-        let mut upstream = forwarder.resolve(request.message()).await?;
+        let mut upstream = forwarder
+            .resolve_with_ecs(request.message(), key.ecs)
+            .await?;
         crate::util::sanitize_forwarded_response(&qname, &mut upstream);
         // Forwarded answers are not validated in v1 (documented): Insecure.
-        cache.insert(key, &upstream, SecurityStatus::Insecure).await;
+        cache
+            .insert(key.clone(), &upstream, SecurityStatus::Insecure)
+            .await;
         return Ok((upstream, QuerySource::Forwarder, SecurityStatus::Insecure));
     }
     if let Some(recursor) = recursor {
-        let (upstream, security) = recursor.resolve_validated(request.message()).await?;
-        cache.insert(key, &upstream, security).await;
+        let (upstream, security) = recursor
+            .resolve_validated_with_ecs(request.message(), key.ecs)
+            .await?;
+        cache.insert(key.clone(), &upstream, security).await;
         return Ok((upstream, QuerySource::Recursor, security));
     }
     Err(crate::Error::Upstream("no resolver available".into()))
@@ -634,7 +731,7 @@ fn spawn_refresh(control: &ServerControl, query: Message, key: CacheKey, reason:
         let Ok(request) = RequestView::new(&query) else {
             return;
         };
-        match fetch_upstream(&cache, &forwarder, recursor.as_deref(), &request).await {
+        match fetch_upstream(&cache, &forwarder, recursor.as_deref(), &request, &key).await {
             Ok(_) => {}
             Err(error) => {
                 warn!(
@@ -912,4 +1009,83 @@ fn finish(
         );
     }
     message
+}
+
+// ---- App hook drivers -----------------------------------------------------
+//
+// The registry is always iterated in preference order. Every trait call goes
+// through the panic-isolating wrappers in `crate::apps`.
+
+fn apps_controller(control: &ServerControl, info: &RequestInfo) -> ControllerAction {
+    for app in control.apps().apps() {
+        let action = call_controller(app.as_ref(), info);
+        if action != ControllerAction::Allow {
+            return action;
+        }
+    }
+    ControllerAction::Allow
+}
+
+/// Any explicit block wins; otherwise an explicit allow bypasses the block
+/// list; otherwise every app abstained.
+fn apps_blocking(control: &ServerControl, info: &RequestInfo) -> Option<bool> {
+    let mut allow = false;
+    for app in control.apps().apps() {
+        match call_blocking(app.as_ref(), info) {
+            Some(false) => return Some(false),
+            Some(true) => allow = true,
+            None => {}
+        }
+    }
+    allow.then_some(true)
+}
+
+fn apps_authoritative(control: &ServerControl, info: &RequestInfo) -> Option<AppResponse> {
+    control
+        .apps()
+        .apps()
+        .iter()
+        .find_map(|app| call_authoritative(app.as_ref(), info))
+}
+
+fn apps_post_process(
+    control: &ServerControl,
+    info: &RequestInfo,
+    response: &mut AppResponse,
+) -> PostAction {
+    for app in control.apps().apps() {
+        if call_post_process(app.as_ref(), info, response) == PostAction::Drop {
+            return PostAction::Drop;
+        }
+    }
+    PostAction::Continue
+}
+
+fn apps_log_query(control: &ServerControl, info: &RequestInfo, response: &AppResponse) {
+    for app in control.apps().apps() {
+        call_log_query(app.as_ref(), info, response);
+    }
+}
+
+/// Run the post-resolution hooks over a completed response.
+///
+/// Apps may modify the modelled response fields; the changes are written back
+/// onto the message. Returns `None` when an app asked for the response to be
+/// dropped. Query-logger apps are notified with the final response - even one
+/// a later hook drops, but never for queries the controller hook dropped,
+/// which produce no response at all. Statistics were already recorded by
+/// [`finish`], so a post-process rcode change is not re-counted.
+fn app_post(control: &ServerControl, info: &RequestInfo, message: Message) -> Option<Message> {
+    if control.apps().is_empty() {
+        return Some(message);
+    }
+    let mut response = AppResponse::from_message(&message);
+    let drop = apps_post_process(control, info, &mut response) == PostAction::Drop;
+    apps_log_query(control, info, &response);
+    if drop {
+        return None;
+    }
+    let mut message = message;
+    response.apply_to(&mut message);
+    Some(message)
 }

@@ -3,8 +3,9 @@
 //! Precedence: built-in defaults < TOML file < `TDNS_*` environment variables.
 
 use std::{
+    collections::BTreeMap,
     env,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tdns_proto::name::NameExt;
 
 use crate::{
-    acl::NetworkAcl,
+    acl::{NetworkAcl, is_private_address},
     error::{Error, Result},
 };
 
@@ -29,6 +30,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     pub dhcp: DhcpConfig,
     pub transports: TransportsConfig,
+    pub apps: AppsConfig,
+    pub cluster: ClusterConfig,
 }
 
 impl Config {
@@ -85,6 +88,30 @@ impl Config {
         if let Some(value) = env_str("TDNS_RECURSION_DNSSEC_VALIDATION") {
             self.recursion.dnssec_validation =
                 parse_value(&value, "TDNS_RECURSION_DNSSEC_VALIDATION")?;
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_ECS_ENABLED") {
+            self.recursion.ecs_enabled = parse_value(&value, "TDNS_RECURSION_ECS_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_ECS_IPV4_PREFIX") {
+            self.recursion.ecs_ipv4_prefix = parse_value(&value, "TDNS_RECURSION_ECS_IPV4_PREFIX")?;
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_ECS_IPV6_PREFIX") {
+            self.recursion.ecs_ipv6_prefix = parse_value(&value, "TDNS_RECURSION_ECS_IPV6_PREFIX")?;
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_ECS_IPV4_OVERRIDE") {
+            self.recursion.ecs_ipv4_override =
+                Some(parse_value(&value, "TDNS_RECURSION_ECS_IPV4_OVERRIDE")?);
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_ECS_IPV6_OVERRIDE") {
+            self.recursion.ecs_ipv6_override =
+                Some(parse_value(&value, "TDNS_RECURSION_ECS_IPV6_OVERRIDE")?);
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_QNAME_MINIMISATION") {
+            self.recursion.qname_minimisation =
+                parse_value(&value, "TDNS_RECURSION_QNAME_MINIMISATION")?;
+        }
+        if let Some(value) = env_str("TDNS_RECURSION_RANDOMIZE_NAME") {
+            self.recursion.randomize_name = parse_value(&value, "TDNS_RECURSION_RANDOMIZE_NAME")?;
         }
         if let Some(value) = env_str("TDNS_CACHE_ENABLED") {
             self.cache.enabled = parse_value(&value, "TDNS_CACHE_ENABLED")?;
@@ -143,6 +170,35 @@ impl Config {
         if let Some(value) = env_str("TDNS_TLS_PRIVATE_KEY") {
             self.transports.tls_private_key = Some(PathBuf::from(value));
         }
+        if let Some(value) = env_str("TDNS_APPS_ENABLED") {
+            self.apps.enabled = split_csv(&value);
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_ENABLED") {
+            self.cluster.enabled = parse_value(&value, "TDNS_CLUSTER_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_ROLE") {
+            self.cluster.role = value
+                .trim()
+                .parse()
+                .map_err(|err| Error::Config(format!("TDNS_CLUSTER_ROLE: {err}")))?;
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_PRIMARY_URL") {
+            self.cluster.primary_url = Some(value);
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_DOMAIN") {
+            self.cluster.cluster_domain = Some(value);
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_POLL_INTERVAL_SECS") {
+            self.cluster.poll_interval_secs =
+                parse_value(&value, "TDNS_CLUSTER_POLL_INTERVAL_SECS")?;
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_HEARTBEAT_INTERVAL_SECS") {
+            self.cluster.heartbeat_interval_secs =
+                parse_value(&value, "TDNS_CLUSTER_HEARTBEAT_INTERVAL_SECS")?;
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_API_TOKEN") {
+            self.cluster.api_token = Some(value);
+        }
         Ok(())
     }
 
@@ -179,6 +235,16 @@ impl Config {
             if !line.trim().is_empty() {
                 crate::dnssec_validate::parse_anchor_line(line)?;
             }
+        }
+        if self.recursion.ecs_ipv4_prefix > 32 {
+            return Err(Error::Config(
+                "recursion.ecs_ipv4_prefix must be between 0 and 32".into(),
+            ));
+        }
+        if self.recursion.ecs_ipv6_prefix > 128 {
+            return Err(Error::Config(
+                "recursion.ecs_ipv6_prefix must be between 0 and 128".into(),
+            ));
         }
         if self.cache.enabled && self.cache.max_entries == 0 {
             return Err(Error::Config(
@@ -228,6 +294,8 @@ impl Config {
         self.dhcp.validate()?;
         self.transports.validate()?;
         self.zones.validate()?;
+        self.apps.validate()?;
+        self.cluster.validate()?;
         Ok(())
     }
 
@@ -376,6 +444,23 @@ pub struct RecursionConfig {
     /// DS records as text lines (`"example.com. IN DS 12345 13 2 AB..CD"`).
     /// Empty selects the built-in root anchors.
     pub trust_anchors: Vec<String>,
+    /// Send EDNS Client Subnet (RFC 7871) to upstream resolvers.
+    pub ecs_enabled: bool,
+    /// Maximum IPv4 prefix length forwarded as ECS.
+    pub ecs_ipv4_prefix: u8,
+    /// Maximum IPv6 prefix length forwarded as ECS.
+    pub ecs_ipv6_prefix: u8,
+    /// Use this address for ECS instead of the client address (IPv4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs_ipv4_override: Option<Ipv4Addr>,
+    /// Use this address for ECS instead of the client address (IPv6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs_ipv6_override: Option<Ipv6Addr>,
+    /// Ask for the next label only while descending (RFC 9156, QNAME
+    /// minimisation).
+    pub qname_minimisation: bool,
+    /// Randomise the case of upstream query names (0x20 encoding).
+    pub randomize_name: bool,
 }
 
 impl Default for RecursionConfig {
@@ -391,6 +476,13 @@ impl Default for RecursionConfig {
             root_hints: None,
             dnssec_validation: true,
             trust_anchors: Vec::new(),
+            ecs_enabled: false,
+            ecs_ipv4_prefix: 24,
+            ecs_ipv6_prefix: 56,
+            ecs_ipv4_override: None,
+            ecs_ipv6_override: None,
+            qname_minimisation: true,
+            randomize_name: false,
         }
     }
 }
@@ -820,6 +912,191 @@ impl Default for TransportsConfig {
     }
 }
 
+/// DNS app settings (`[apps]` in the configuration file).
+///
+/// Upstream Technitium loads apps as .NET assemblies from
+/// `<config>/apps/<Name>/`. The Rust ABI is unstable, so this v1 uses an
+/// in-process registry of built-in apps (documented deviation): `enabled`
+/// names them and `configs` carries each app's configuration string.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppsConfig {
+    /// Built-in app names to enable, e.g. `["synthesizer", "query-logger"]`.
+    pub enabled: Vec<String>,
+    /// Directory reserved for future dynamic (cdylib/WASM) app loading. It is
+    /// not read in v1 and only validated to be non-empty.
+    pub folder: PathBuf,
+    /// Per-app configuration string, keyed by app name. Built-in apps parse
+    /// it as JSON (see each app's documentation).
+    pub configs: BTreeMap<String, String>,
+}
+
+impl Default for AppsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Vec::new(),
+            folder: PathBuf::from("data/apps"),
+            configs: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppsConfig {
+    /// Check invariants that serde cannot express: non-empty folder and
+    /// unique, non-empty enabled names. Unknown names are not an error here:
+    /// they are skipped with a warning when the registry is built, so a
+    /// config written for a newer build still boots.
+    pub fn validate(&self) -> Result<()> {
+        if self.folder.as_os_str().is_empty() {
+            return Err(Error::Config("apps.folder must not be empty".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in &self.enabled {
+            if name.trim().is_empty() {
+                return Err(Error::Config(
+                    "apps.enabled entries must not be empty".into(),
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(Error::Config(format!(
+                    "duplicate app {name:?} in apps.enabled"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Role of this node in a Technitium-style cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterRole {
+    /// The source of truth; serves configuration to secondaries.
+    #[default]
+    Primary,
+    /// A read-only replica pulling configuration from the primary.
+    Secondary,
+}
+
+impl FromStr for ClusterRole {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "primary" => Ok(Self::Primary),
+            "secondary" => Ok(Self::Secondary),
+            other => Err(format!("unknown cluster role {other:?}")),
+        }
+    }
+}
+
+/// Cluster settings (`[cluster]` in the configuration file).
+///
+/// A cluster is exactly one primary plus any number of secondaries. The
+/// secondary pulls the primary's configuration snapshot over the HTTP API,
+/// authenticating with `api_token`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    pub role: ClusterRole,
+    /// Base URL of the primary's HTTP API, e.g. `https://dns1.example:5380`.
+    /// Required on an enabled secondary and ignored on a primary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_url: Option<String>,
+    /// Informational cluster name in v1; it is not used for discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_domain: Option<String>,
+    /// How often the secondary polls the primary, in seconds.
+    pub poll_interval_secs: u64,
+    /// How often the secondary checks the primary is reachable, in seconds.
+    pub heartbeat_interval_secs: u64,
+    /// Bearer token used by the secondary to authenticate to the primary, and
+    /// by the primary (if it pushes) to authenticate to the notify endpoint.
+    ///
+    /// SECURITY: this value is a plaintext secret in the configuration file.
+    /// Prefer `TDNS_CLUSTER_API_TOKEN` (environment) and keep the file readable
+    /// only by the service account. Unlike upstream Technitium, which creates
+    /// short-lived `ClusterApiToken` sessions, this v1 sends the configured
+    /// token directly (documented deviation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_token: Option<String>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            role: ClusterRole::Primary,
+            primary_url: None,
+            cluster_domain: None,
+            poll_interval_secs: 900,
+            heartbeat_interval_secs: 30,
+            api_token: None,
+        }
+    }
+}
+
+impl ClusterConfig {
+    /// Check invariants that serde cannot express: interval bounds and, for
+    /// an enabled secondary, a reachable primary URL.
+    pub fn validate(&self) -> Result<()> {
+        if !(10..=86_400).contains(&self.poll_interval_secs) {
+            return Err(Error::Config(
+                "cluster.poll_interval_secs must be between 10 and 86400".into(),
+            ));
+        }
+        if !(5..=3_600).contains(&self.heartbeat_interval_secs) {
+            return Err(Error::Config(
+                "cluster.heartbeat_interval_secs must be between 5 and 3600".into(),
+            ));
+        }
+        if !self.enabled {
+            // A dormant secondary may keep an incomplete or stale URL.
+            return Ok(());
+        }
+        match (self.role, self.primary_url.as_deref()) {
+            (ClusterRole::Secondary, None) => Err(Error::Config(
+                "cluster.primary_url is required when cluster is enabled with role \"secondary\""
+                    .into(),
+            )),
+            (_, Some(url)) => validate_primary_url(url),
+            (ClusterRole::Primary, None) => Ok(()),
+        }
+    }
+}
+
+/// Validate the primary URL and refuse plain HTTP to a non-local host, which
+/// would leak the API token and zone data over the network in clear text.
+fn validate_primary_url(value: &str) -> Result<()> {
+    let url = reqwest::Url::parse(value.trim()).map_err(|error| {
+        Error::Config(format!("invalid cluster.primary_url {value:?}: {error}"))
+    })?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(Error::Config(format!(
+                "cluster.primary_url must use http or https, got {other:?}"
+            )));
+        }
+    }
+    if url.scheme() == "http" {
+        let host = url.host_str().unwrap_or_default();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let local = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<IpAddr>()
+                .map(is_private_address)
+                .unwrap_or(false);
+        if !local {
+            return Err(Error::Config(format!(
+                "cluster.primary_url {value:?} uses plain HTTP to a non-local host; use https"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn env_str(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.trim().is_empty())
 }
@@ -1079,6 +1356,140 @@ mod tests {
     }
 
     #[test]
+    fn apps_default_to_disabled() {
+        let config = Config::default();
+        assert!(config.apps.enabled.is_empty());
+        assert!(config.apps.configs.is_empty());
+        assert_eq!(config.apps.folder, PathBuf::from("data/apps"));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn apps_reject_duplicates_and_empty_folder() {
+        let mut config = Config::default();
+        config.apps.enabled = vec!["synthesizer".into(), "synthesizer".into()];
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.apps.folder = PathBuf::new();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn parses_apps_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [apps]
+            enabled = ["synthesizer", "query-logger"]
+            folder = "apps"
+            [apps.configs]
+            synthesizer = '{"suffix":"synth.example.com"}'
+            query-logger = '{"path":"queries.log"}'
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.apps.enabled.len(), 2);
+        assert_eq!(config.apps.folder, PathBuf::from("apps"));
+        assert_eq!(
+            config.apps.configs.get("synthesizer").map(String::as_str),
+            Some(r#"{"suffix":"synth.example.com"}"#)
+        );
+        config.validate().unwrap();
+
+        let result: std::result::Result<Config, _> = toml::from_str("[apps]\nbogus = true\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cluster_defaults_and_validation() {
+        let config = Config::default();
+        assert!(!config.cluster.enabled);
+        assert_eq!(config.cluster.role, ClusterRole::Primary);
+        assert_eq!(config.cluster.poll_interval_secs, 900);
+        assert_eq!(config.cluster.heartbeat_interval_secs, 30);
+        config.validate().unwrap();
+
+        // An enabled secondary needs a primary URL.
+        let mut config = Config::default();
+        config.cluster.enabled = true;
+        config.cluster.role = ClusterRole::Secondary;
+        assert!(config.validate().is_err());
+        config.cluster.primary_url = Some("not a url".into());
+        assert!(config.validate().is_err());
+
+        // Plain HTTP is only accepted to loopback/private/localhost hosts.
+        config.cluster.primary_url = Some("http://dns1.example.com:5380".into());
+        assert!(config.validate().is_err());
+        config.cluster.primary_url = Some("https://dns1.example.com:5380".into());
+        config.validate().unwrap();
+        config.cluster.primary_url = Some("http://127.0.0.1:5380".into());
+        config.validate().unwrap();
+        config.cluster.primary_url = Some("http://localhost:5380".into());
+        config.validate().unwrap();
+        config.cluster.primary_url = Some("ftp://127.0.0.1".into());
+        assert!(config.validate().is_err());
+
+        // An enabled primary has no URL requirement.
+        let mut config = Config::default();
+        config.cluster.enabled = true;
+        config.validate().unwrap();
+
+        // A dormant secondary may keep an incomplete URL.
+        let mut config = Config::default();
+        config.cluster.role = ClusterRole::Secondary;
+        config.validate().unwrap();
+
+        // Interval bounds.
+        let mut config = Config::default();
+        config.cluster.poll_interval_secs = 9;
+        assert!(config.validate().is_err());
+        config.cluster.poll_interval_secs = 86_401;
+        assert!(config.validate().is_err());
+        config.cluster.poll_interval_secs = 10;
+        config.cluster.heartbeat_interval_secs = 4;
+        assert!(config.validate().is_err());
+        config.cluster.heartbeat_interval_secs = 3_601;
+        assert!(config.validate().is_err());
+        config.cluster.heartbeat_interval_secs = 5;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_cluster_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [cluster]
+            enabled = true
+            role = "secondary"
+            primary_url = "https://dns1.example:5380"
+            cluster_domain = "cluster.example"
+            poll_interval_secs = 300
+            heartbeat_interval_secs = 15
+            api_token = "secret-token"
+            "#,
+        )
+        .unwrap();
+        assert!(config.cluster.enabled);
+        assert_eq!(config.cluster.role, ClusterRole::Secondary);
+        assert_eq!(
+            config.cluster.primary_url.as_deref(),
+            Some("https://dns1.example:5380")
+        );
+        assert_eq!(config.cluster.poll_interval_secs, 300);
+        assert_eq!(config.cluster.api_token.as_deref(), Some("secret-token"));
+        config.validate().unwrap();
+
+        assert_eq!(
+            "secondary".parse::<ClusterRole>().unwrap(),
+            ClusterRole::Secondary
+        );
+        assert!("bogus".parse::<ClusterRole>().is_err());
+
+        let result: std::result::Result<Config, _> = toml::from_str("[cluster]\nbogus = true\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn dnssec_validation_defaults_and_trust_anchors() {
         let config = Config::default();
         assert!(config.recursion.dnssec_validation);
@@ -1090,6 +1501,60 @@ mod tests {
 
         config.recursion.trust_anchors = vec!["example.com. IN DS 12345 13 2 AB".into()];
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn ecs_and_qname_options_default_and_validate() {
+        let config = Config::default();
+        assert!(!config.recursion.ecs_enabled);
+        assert_eq!(config.recursion.ecs_ipv4_prefix, 24);
+        assert_eq!(config.recursion.ecs_ipv6_prefix, 56);
+        assert!(config.recursion.ecs_ipv4_override.is_none());
+        assert!(config.recursion.ecs_ipv6_override.is_none());
+        assert!(config.recursion.qname_minimisation, "on by default");
+        assert!(!config.recursion.randomize_name);
+
+        let mut config = Config::default();
+        config.recursion.ecs_ipv4_prefix = 33;
+        assert!(config.validate().is_err());
+        config.recursion.ecs_ipv4_prefix = 32;
+        config.validate().unwrap();
+
+        let mut config = Config::default();
+        config.recursion.ecs_ipv6_prefix = 129;
+        assert!(config.validate().is_err());
+        config.recursion.ecs_ipv6_prefix = 128;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_ecs_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [recursion]
+            ecs_enabled = true
+            ecs_ipv4_prefix = 20
+            ecs_ipv6_prefix = 48
+            ecs_ipv4_override = "203.0.113.7"
+            ecs_ipv6_override = "2001:db8::7"
+            qname_minimisation = false
+            randomize_name = true
+            "#,
+        )
+        .unwrap();
+        assert!(config.recursion.ecs_enabled);
+        assert_eq!(config.recursion.ecs_ipv4_prefix, 20);
+        assert_eq!(config.recursion.ecs_ipv6_prefix, 48);
+        assert_eq!(
+            config.recursion.ecs_ipv4_override,
+            Some("203.0.113.7".parse().unwrap())
+        );
+        assert_eq!(
+            config.recursion.ecs_ipv6_override,
+            Some("2001:db8::7".parse().unwrap())
+        );
+        assert!(!config.recursion.qname_minimisation);
+        assert!(config.recursion.randomize_name);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std::{
 use hickory_proto::{
     dnssec::rdata::{DNSSECRData, DS},
     op::{Query, ResponseCode},
+    rr::rdata::opt::{ClientSubnet, EdnsOption},
     rr::{DNSClass, LowerName, Name, RData, Record, RecordType},
     serialize::txt::Parser,
 };
@@ -56,6 +57,10 @@ pub struct Recursor {
     default_port: u16,
     dnssec_validation: bool,
     trust_anchors: TrustAnchorMap,
+    /// QNAME minimisation (RFC 9156) while descending the delegation tree.
+    qname_minimisation: bool,
+    /// Randomise the case of upstream query names (0x20 encoding).
+    randomize_name: bool,
 }
 
 impl Recursor {
@@ -78,6 +83,8 @@ impl Recursor {
         )?;
         recursor.dnssec_validation = config.dnssec_validation;
         recursor.trust_anchors = dnssec_validate::anchors_for_config(&config.trust_anchors)?;
+        recursor.qname_minimisation = config.qname_minimisation;
+        recursor.randomize_name = config.randomize_name;
         Ok(recursor)
     }
 
@@ -111,6 +118,9 @@ impl Recursor {
             default_port,
             dnssec_validation: false,
             trust_anchors: TrustAnchorMap::new(),
+            // Upstream defaults: minimisation on, 0x20 off.
+            qname_minimisation: true,
+            randomize_name: false,
         })
     }
 
@@ -142,8 +152,18 @@ impl Recursor {
     /// Like [`resolve`](Self::resolve), also returning the security status of
     /// the answer (for the AD bit and the cache).
     pub async fn resolve_validated(&self, request: &Message) -> Result<(Message, SecurityStatus)> {
+        self.resolve_validated_with_ecs(request, None).await
+    }
+
+    /// Like [`resolve_validated`](Self::resolve_validated), attaching EDNS
+    /// Client Subnet (RFC 7871) to every upstream query when `ecs` is `Some`.
+    pub async fn resolve_validated_with_ecs(
+        &self,
+        request: &Message,
+        ecs: Option<ClientSubnet>,
+    ) -> Result<(Message, SecurityStatus)> {
         let servers = self.root_servers.clone();
-        self.resolve_from_validated(request, &servers, &Name::root())
+        self.resolve_from_validated_with_ecs(request, &servers, &Name::root(), ecs)
             .await
     }
 
@@ -166,6 +186,19 @@ impl Recursor {
         servers: &[SocketAddr],
         zone: &Name,
     ) -> Result<(Message, SecurityStatus)> {
+        self.resolve_from_validated_with_ecs(request, servers, zone, None)
+            .await
+    }
+
+    /// Like [`resolve_from_validated`](Self::resolve_from_validated),
+    /// attaching EDNS Client Subnet to upstream queries when `ecs` is `Some`.
+    pub async fn resolve_from_validated_with_ecs(
+        &self,
+        request: &Message,
+        servers: &[SocketAddr],
+        zone: &Name,
+        ecs: Option<ClientSubnet>,
+    ) -> Result<(Message, SecurityStatus)> {
         if request.queries.len() != 1 {
             return Err(Error::Upstream(
                 "recursive resolution requires exactly one question".into(),
@@ -181,7 +214,8 @@ impl Recursor {
             validation,
             client_dnssec_ok || validation,
             dnssec_validate::now_unix(),
-        );
+        )
+        .with_upstream_options(ecs, self.randomize_name);
         let initial_servers = servers.to_vec();
         let initial_zone = zone.canonical();
         let question = &request.queries[0];
@@ -259,15 +293,35 @@ impl Recursor {
         let mut zone = initial_zone.canonical();
         let mut visited_zones = HashSet::new();
         let mut chain = self.initial_keys(&zone, &servers, state).await?;
+        let qname = qname.canonical();
+        // QNAME minimisation (RFC 9156): while descending, ask for the NS
+        // set of the next label below the current cut instead of the full
+        // name. `minimise` is cleared for the rest of this resolution once a
+        // server fails to handle an intermediate query.
+        let mut minimise = self.qname_minimisation;
+        let mut query_name = if minimise {
+            minimised_query_name(&zone, &qname)
+        } else {
+            qname.clone()
+        };
 
         for _ in 0..MAX_DEPTH {
             if servers.is_empty() {
                 return Err(Error::Upstream("no nameservers left to query".into()));
             }
-            let query = build_query(qname, qtype, state.dnssec_ok);
+            let at_target = query_name == qname;
+            let query_type = if at_target { qtype } else { RecordType::NS };
+            let query = build_query(
+                &query_name,
+                query_type,
+                state.dnssec_ok,
+                state.ecs,
+                state.randomize,
+            );
             let response = self.query_servers(&servers, &query, state).await?;
             trace!(
                 qname = %qname,
+                query_name = %query_name,
                 qtype = ?qtype,
                 zone = %zone,
                 rcode = ?response.metadata.response_code,
@@ -275,10 +329,39 @@ impl Recursor {
                 "recursion step"
             );
 
+            if !at_target {
+                // A server that answers NXDOMAIN/NODATA to the minimised
+                // name (or ignores it) gets one full-name query; if that
+                // works, minimisation stays off for this resolution.
+                let usable = match response.metadata.response_code {
+                    ResponseCode::NoError => {
+                        find_delegation(&response, &zone, &qname).is_some()
+                            || response.answers.iter().any(|record| {
+                                record.record_type() == RecordType::NS
+                                    && record.name.canonical() == query_name
+                            })
+                    }
+                    ResponseCode::NXDomain => false,
+                    // Errors keep the normal retry/failover path below.
+                    _ => true,
+                };
+                if !usable {
+                    debug!(
+                        %qname,
+                        %query_name,
+                        rcode = ?response.metadata.response_code,
+                        "minimised query unusable, retrying with the full name"
+                    );
+                    minimise = false;
+                    query_name = qname.clone();
+                    continue;
+                }
+            }
+
             match response.metadata.response_code {
                 ResponseCode::NXDomain => {
-                    let response = self.sanitize(response, &zone, qname);
-                    let status = self.validate_negative(&response, qname, &chain, state)?;
+                    let response = self.sanitize(response, &zone, &qname);
+                    let status = self.validate_negative(&response, &qname, &chain, state)?;
                     return Ok((response, status));
                 }
                 ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::NotImp => {
@@ -290,37 +373,67 @@ impl Recursor {
                 _ => {}
             }
 
-            if qtype == RecordType::ANY
-                || response.answers.iter().any(|record| {
-                    record.record_type() == qtype || record.record_type() == RecordType::CNAME
-                })
+            if at_target
+                && (qtype == RecordType::ANY
+                    || response.answers.iter().any(|record| {
+                        record.record_type() == qtype || record.record_type() == RecordType::CNAME
+                    }))
             {
-                let response = self.sanitize(response, &zone, qname);
-                let status = self.validate_answer(&response, qname, qtype, &chain, state)?;
+                let response = self.sanitize(response, &zone, &qname);
+                let status = self.validate_answer(&response, &qname, qtype, &chain, state)?;
                 return Ok((response, status));
             }
 
-            let Some((child, ns_records)) = find_delegation(&response, &zone, qname) else {
+            let delegation = match find_delegation(&response, &zone, &qname) {
+                Some(found) => Some(found),
+                None if !at_target => {
+                    // Delegation-owned NS answer for the minimised name: the
+                    // server itself is authoritative for the parent, so the
+                    // NS RRset in the answer section names the child.
+                    let ns_records: Vec<Record> = response
+                        .answers
+                        .iter()
+                        .filter(|record| {
+                            record.record_type() == RecordType::NS
+                                && record.name.canonical() == query_name
+                        })
+                        .cloned()
+                        .collect();
+                    if ns_records.is_empty() {
+                        debug!(
+                            %qname,
+                            %query_name,
+                            "no delegation for the minimised name, retrying with the full name"
+                        );
+                        minimise = false;
+                        query_name = qname.clone();
+                        continue;
+                    }
+                    Some((query_name.clone(), ns_records))
+                }
+                None => None,
+            };
+            let Some((child, ns_records)) = delegation else {
                 // NODATA or a lame response: return it sanitized.
-                let response = self.sanitize(response, &zone, qname);
-                let status = self.validate_answer(&response, qname, qtype, &chain, state)?;
+                let response = self.sanitize(response, &zone, &qname);
+                let status = self.validate_answer(&response, &qname, qtype, &chain, state)?;
                 return Ok((response, status));
             };
 
-            if qtype == RecordType::DS && child == *qname {
-                let mut response = self.sanitize(response, &zone, qname);
+            if qtype == RecordType::DS && child == qname {
+                let mut response = self.sanitize(response, &zone, &qname);
                 let ds: Vec<Record> = response
                     .authorities
                     .iter()
                     .filter(|record| {
-                        record.record_type() == RecordType::DS && record.name.canonical() == *qname
+                        record.record_type() == RecordType::DS && record.name.canonical() == qname
                     })
                     .cloned()
                     .collect();
                 if !ds.is_empty() {
                     response.authorities.retain(|record| {
                         !(record.record_type() == RecordType::DS
-                            && record.name.canonical() == *qname)
+                            && record.name.canonical() == qname)
                     });
                     response.answers.extend(ds);
                 }
@@ -373,6 +486,9 @@ impl Recursor {
             chain = next;
             servers = addresses;
             zone = child;
+            if minimise {
+                query_name = minimised_query_name(&zone, &qname);
+            }
         }
 
         Err(Error::Upstream("maximum recursion depth reached".into()))
@@ -408,7 +524,7 @@ impl Recursor {
         state: &ResolveState,
     ) -> Result<ZoneKeys> {
         let zone = zone.canonical();
-        let query = build_query(&zone, RecordType::DNSKEY, true);
+        let query = build_query(&zone, RecordType::DNSKEY, true, state.ecs, state.randomize);
         let response = self.query_servers(servers, &query, state).await?;
         let keys: Vec<Record> = response
             .answers
@@ -465,7 +581,7 @@ impl Recursor {
             // Below an insecure delegation everything stays insecure.
             return Ok(ZoneKeys::insecure(child));
         }
-        let ds_query = build_query(child, RecordType::DS, true);
+        let ds_query = build_query(child, RecordType::DS, true, state.ecs, state.randomize);
         let ds_response = self.query_servers(parent_servers, &ds_query, state).await?;
         let ds_rrset: Vec<Record> = ds_response
             .answers
@@ -704,7 +820,12 @@ impl Recursor {
         for _ in 0..=self.retries {
             for offset in 0..servers.len() {
                 let server = servers[(start + offset) % servers.len()];
-                match client::exchange_udp(query, server, self.timeout).await {
+                let exchange = if state.randomize {
+                    client::exchange_udp_strict_case(query, server, self.timeout).await
+                } else {
+                    client::exchange_udp(query, server, self.timeout).await
+                };
+                match exchange {
                     Ok(response) => match response.metadata.response_code {
                         ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::NotImp => {
                             last_error = Some(Error::Upstream(format!(
@@ -751,7 +872,7 @@ impl Recursor {
     }
 }
 
-/// Per-resolution state: clock, DNSSEC query budget and outbound DO flag.
+/// Per-resolution state: clock, DNSSEC query budget and outbound options.
 struct ResolveState {
     now: u32,
     queries: AtomicU32,
@@ -759,6 +880,10 @@ struct ResolveState {
     limit: Option<u32>,
     /// Whether upstream queries ask for DNSSEC records.
     dnssec_ok: bool,
+    /// EDNS Client Subnet sent with every upstream query (RFC 7871).
+    ecs: Option<ClientSubnet>,
+    /// Randomise the case of upstream query names (0x20 encoding).
+    randomize: bool,
 }
 
 impl ResolveState {
@@ -768,7 +893,15 @@ impl ResolveState {
             queries: AtomicU32::new(0),
             limit: validation.then_some(MAX_VALIDATION_QUERIES),
             dnssec_ok,
+            ecs: None,
+            randomize: false,
         }
+    }
+
+    fn with_upstream_options(mut self, ecs: Option<ClientSubnet>, randomize: bool) -> Self {
+        self.ecs = ecs;
+        self.randomize = randomize;
+        self
     }
 
     fn validation(&self) -> bool {
@@ -841,17 +974,75 @@ fn group_rrsets(records: &[Record]) -> Vec<(Name, RecordType, Vec<Record>)> {
     groups
 }
 
-fn build_query(qname: &Name, qtype: RecordType, dnssec_ok: bool) -> Message {
+fn build_query(
+    qname: &Name,
+    qtype: RecordType,
+    dnssec_ok: bool,
+    ecs: Option<ClientSubnet>,
+    randomize: bool,
+) -> Message {
     let mut query = Message::query();
     query.metadata.recursion_desired = false;
     // This resolver does its own checking: upstreams always see CD=0.
     query.metadata.checking_disabled = false;
-    query.add_query(Query::query(qname.clone(), qtype));
+    let name = if randomize {
+        randomize_case(qname)
+    } else {
+        qname.clone()
+    };
+    query.add_query(Query::query(name, qtype));
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
     edns.set_dnssec_ok(dnssec_ok);
+    if let Some(subnet) = ecs {
+        edns.options_mut().insert(EdnsOption::Subnet(subnet));
+    }
     query.set_edns(edns);
     query
+}
+
+/// Randomly change the case of every ASCII letter of `name` (0x20 encoding,
+/// draft-vixie-dnsext-dns0x20). Non-letters are preserved byte for byte, and
+/// mixed-case input is normalised: each letter independently becomes upper or
+/// lower case.
+pub(crate) fn randomize_case(name: &Name) -> Name {
+    let labels: Vec<Vec<u8>> = name
+        .iter()
+        .map(|label| {
+            label
+                .iter()
+                .map(|byte| {
+                    if byte.is_ascii_alphabetic() && rand::random_bool(0.5) {
+                        byte.to_ascii_uppercase()
+                    } else {
+                        *byte
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    Name::from_labels(labels).unwrap_or_else(|_| name.clone())
+}
+
+/// The next name to ask for while minimising: `cut` plus exactly one label
+/// toward `qname`. Returns `qname` when `cut` is not a strict ancestor of it.
+pub(crate) fn minimised_query_name(cut: &Name, qname: &Name) -> Name {
+    let cut = cut.canonical();
+    let qname = qname.canonical();
+    if !qname.is_subdomain_of(&cut) {
+        return qname;
+    }
+    let cut_labels = usize::from(cut.num_labels());
+    let labels: Vec<&[u8]> = qname.iter().collect();
+    if labels.len() <= cut_labels {
+        return qname;
+    }
+    let keep = cut_labels + 1;
+    let labels: Vec<Vec<u8>> = labels[labels.len() - keep..]
+        .iter()
+        .map(|label| label.to_vec())
+        .collect();
+    Name::from_labels(labels).unwrap_or(qname)
 }
 
 fn final_message(
@@ -1270,6 +1461,217 @@ mod tests {
     }
 
     #[test]
+    fn minimises_one_label_at_a_time() {
+        let root = Name::root();
+        let qname = name("www.example.com.");
+        assert_eq!(minimised_query_name(&root, &qname), name("com."));
+        assert_eq!(
+            minimised_query_name(&name("com."), &qname),
+            name("example.com.")
+        );
+        assert_eq!(minimised_query_name(&name("example.com."), &qname), qname);
+        assert_eq!(minimised_query_name(&qname, &qname), qname);
+        // A cut that is not a parent of the name leaves it untouched.
+        assert_eq!(minimised_query_name(&name("other.org."), &qname), qname);
+        assert_eq!(
+            minimised_query_name(&name("a.www.example.com."), &qname),
+            qname
+        );
+    }
+
+    #[test]
+    fn randomizes_letter_case_without_changing_the_name() {
+        let original = name("WwW.ExAmPlE-1.CoM.");
+        for _ in 0..100 {
+            let randomized = randomize_case(&original);
+            assert_eq!(randomized.canonical(), original.canonical());
+            for (out, input) in randomized.iter().zip(original.iter()) {
+                assert_eq!(out.len(), input.len());
+                for (a, b) in out.iter().zip(input.iter()) {
+                    if b.is_ascii_alphabetic() {
+                        assert!(a.is_ascii_alphabetic());
+                        assert_eq!(a.to_ascii_lowercase(), b.to_ascii_lowercase());
+                    } else {
+                        assert_eq!(a, b, "non-letters are preserved");
+                    }
+                }
+            }
+        }
+        // The case must actually vary between draws: for a long name the
+        // chance of 200 identical draws is negligible.
+        let long = name("abcdefghijklmnop.example.com.");
+        let patterns: std::collections::HashSet<Vec<bool>> = (0..200)
+            .map(|_| {
+                randomize_case(&long)
+                    .iter()
+                    .flatten()
+                    .map(u8::is_ascii_uppercase)
+                    .collect()
+            })
+            .collect();
+        assert!(patterns.len() > 1, "0x20 must vary the case");
+    }
+
+    #[test]
+    fn build_query_carries_ecs_and_keeps_the_name() {
+        let subnet = ClientSubnet::new("198.51.100.0".parse().unwrap(), 24, 0);
+        let query = build_query(
+            &name("example.com."),
+            RecordType::A,
+            false,
+            Some(subnet),
+            false,
+        );
+        let option = query
+            .edns
+            .as_ref()
+            .unwrap()
+            .option(hickory_proto::rr::rdata::opt::EdnsCode::Subnet);
+        match option {
+            Some(EdnsOption::Subnet(seen)) => {
+                assert_eq!(seen.source_prefix(), 24);
+                assert_eq!(seen.addr(), "198.51.100.0".parse::<IpAddr>().unwrap());
+            }
+            other => panic!("expected ECS in the upstream query, got {other:?}"),
+        }
+        let plain = build_query(&name("example.com."), RecordType::A, false, None, false);
+        assert!(
+            plain
+                .edns
+                .as_ref()
+                .unwrap()
+                .option(hickory_proto::rr::rdata::opt::EdnsCode::Subnet)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn minimises_queries_while_descending() {
+        type Seen = Arc<std::sync::Mutex<Vec<(Name, RecordType)>>>;
+        let seen: Seen = Arc::default();
+
+        let auth_socket = UdpSocket::bind("127.0.0.4:0").await.unwrap();
+        let port = auth_socket.local_addr().unwrap().port();
+        let tld_socket = UdpSocket::bind(("127.0.0.3", port)).await.unwrap();
+        let root_socket = UdpSocket::bind(("127.0.0.2", port)).await.unwrap();
+        let auth_address = auth_socket.local_addr().unwrap();
+        let tld_address = tld_socket.local_addr().unwrap();
+        let root_address = root_socket.local_addr().unwrap();
+
+        let record = |seen: Seen, q: &Message| {
+            seen.lock()
+                .unwrap()
+                .push((q.queries[0].name().canonical(), q.queries[0].query_type()));
+        };
+
+        let root_seen = Arc::clone(&seen);
+        let root_task = serve(
+            root_socket,
+            Arc::new(move |q: &Message| {
+                record(Arc::clone(&root_seen), q);
+                Some(referral(
+                    q,
+                    &name("test."),
+                    &name("ns.test."),
+                    tld_address.ip(),
+                ))
+            }),
+        )
+        .await;
+        let tld_seen = Arc::clone(&seen);
+        let tld_task = serve(
+            tld_socket,
+            Arc::new(move |q: &Message| {
+                record(Arc::clone(&tld_seen), q);
+                Some(referral(
+                    q,
+                    &name("example.test."),
+                    &name("ns.example.test."),
+                    auth_address.ip(),
+                ))
+            }),
+        )
+        .await;
+        let auth_seen = Arc::clone(&seen);
+        let auth_task = serve(
+            auth_socket,
+            Arc::new(move |q: &Message| {
+                record(Arc::clone(&auth_seen), q);
+                Some(answer_a(q, &name("www.example.test."), "192.0.2.7"))
+            }),
+        )
+        .await;
+
+        let recursor =
+            Recursor::from_servers(vec![root_address], Duration::from_millis(1000), 0, false)
+                .unwrap();
+        let response = recursor
+            .resolve(&query("www.example.test.", RecordType::A))
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (name("test."), RecordType::NS),
+                (name("example.test."), RecordType::NS),
+                (name("www.example.test."), RecordType::A),
+            ],
+            "intermediate queries must only ask for the next label"
+        );
+        root_task.abort();
+        tld_task.abort();
+        auth_task.abort();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_full_name_after_nxdomain() {
+        type Seen = Arc<std::sync::Mutex<Vec<(Name, RecordType)>>>;
+        let seen: Seen = Arc::default();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let task_seen = Arc::clone(&seen);
+        let task = serve(
+            socket,
+            Arc::new(move |q: &Message| {
+                let qname = q.queries[0].name().canonical();
+                task_seen
+                    .lock()
+                    .unwrap()
+                    .push((qname.clone(), q.queries[0].query_type()));
+                if qname == name("www.example.test.") {
+                    Some(answer_a(q, &qname, "192.0.2.8"))
+                } else {
+                    Some(nxdomain(q, &name("test.")))
+                }
+            }),
+        )
+        .await;
+
+        let recursor =
+            Recursor::from_servers(vec![address], Duration::from_millis(1000), 0, false).unwrap();
+        let response = recursor
+            .resolve(&query("www.example.test.", RecordType::A))
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (name("test."), RecordType::NS),
+                (name("www.example.test."), RecordType::A),
+            ],
+            "one fallback to the full name, then no more minimisation"
+        );
+        task.abort();
+    }
+
+    #[test]
     fn parses_root_hints() {
         let hints = r"
 . 3600 IN NS a.root-servers.net.
@@ -1304,13 +1706,13 @@ a.root-servers.net. 3600 IN AAAA 2001:db8::1
 
     #[test]
     fn build_query_requests_dnssec_and_clears_cd() {
-        let secure = build_query(&name("example.com."), RecordType::A, true);
+        let secure = build_query(&name("example.com."), RecordType::A, true, None, false);
         assert!(secure.edns.as_ref().unwrap().flags().dnssec_ok);
         assert!(
             !secure.metadata.checking_disabled,
             "we do the checking ourselves"
         );
-        let plain = build_query(&name("example.com."), RecordType::A, false);
+        let plain = build_query(&name("example.com."), RecordType::A, false, None, false);
         assert!(!plain.edns.as_ref().unwrap().flags().dnssec_ok);
     }
 

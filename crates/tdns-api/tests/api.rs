@@ -1024,3 +1024,203 @@ async fn dhcp_lease_release_lifecycle_and_rbac() {
     let (status, _, _) = server.send(release).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// -- Cluster API ------------------------------------------------------------
+
+use tdns_core::{
+    cluster::sync_once,
+    config::{ClusterConfig, ClusterRole},
+};
+
+fn cluster_config(
+    role: ClusterRole,
+    primary_url: Option<String>,
+    api_token: Option<String>,
+) -> ClusterConfig {
+    ClusterConfig {
+        enabled: true,
+        role,
+        primary_url,
+        api_token,
+        ..ClusterConfig::default()
+    }
+}
+
+fn cluster_node(dir: &tempfile::TempDir, cluster: ClusterConfig) -> Arc<ServerControl> {
+    let mut config = Config::default();
+    config.zones.dir = dir.path().join("zones");
+    config.api.auth_file = dir.path().join("auth.json");
+    config.recursion.mode = RecursionMode::Deny;
+    config.cluster = cluster;
+    let init = AuthService::load(&config.api).expect("auth service");
+    ServerControl::new(config, Arc::new(init.service)).expect("control")
+}
+
+async fn send_app(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn cluster_state_etag_transfer_and_secondary_sync() {
+    // -- Primary node with one zone.
+    let primary_dir = tempfile::tempdir().expect("tempdir");
+    let primary = cluster_node(
+        &primary_dir,
+        cluster_config(ClusterRole::Primary, None, None),
+    );
+    let origin = Name::from_ascii("example.com.").expect("origin");
+    primary.zones().create(&origin).expect("zone");
+    let records =
+        tdns_core::zone::parse_records(&origin, "www 300 IN A 192.0.2.1").expect("records");
+    primary
+        .zones()
+        .add_records(&origin, &records)
+        .expect("record");
+    let api_token = primary.auth().rotate_api_token().expect("api token");
+
+    // Real HTTP server on an ephemeral loopback port.
+    let app = router(ApiState::new(Arc::clone(&primary)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    // -- State: hash in body and ETag, 304 with If-None-Match.
+    let state_app = router(ApiState::new(Arc::clone(&primary)));
+    let (status, headers, body) = send_app(
+        &state_app,
+        with_token(request(Method::GET, "/api/cluster/state"), &api_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let etag = headers[header::ETAG].to_str().expect("etag").to_owned();
+    let value = body_json(&body);
+    assert_eq!(value["role"], "primary");
+    assert_eq!(value["zone_count"], 1);
+    let config_hash = value["config_hash"].as_str().expect("hash").to_owned();
+    assert_eq!(etag.trim_matches('"'), config_hash);
+
+    let mut conditional = with_token(request(Method::GET, "/api/cluster/state"), &api_token);
+    conditional
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, etag.parse().expect("header"));
+    let (status, _, body) = send_app(&state_app, conditional).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+
+    // The snapshot endpoint serves the zone.
+    let (status, _, body) = send_app(
+        &state_app,
+        with_token(
+            request(Method::GET, "/api/cluster/transferConfig"),
+            &api_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let snapshot: Value = body_json(&body);
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["zones"].as_array().expect("zones").len(), 1);
+    assert_eq!(snapshot["zones"][0]["origin"], "example.com.");
+    assert!(
+        snapshot["zones"][0]["zone_text"]
+            .as_str()
+            .expect("text")
+            .contains("192.0.2.1")
+    );
+
+    // -- Secondary pulls over HTTP.
+    let secondary_dir = tempfile::tempdir().expect("tempdir");
+    let secondary = cluster_node(
+        &secondary_dir,
+        cluster_config(
+            ClusterRole::Secondary,
+            Some(format!("http://{address}")),
+            Some(api_token.clone()),
+        ),
+    );
+    let cfg = secondary.config().cluster.clone();
+    let (outcome, hash) = sync_once(&secondary, &cfg, None).await.expect("first sync");
+    assert!(!outcome.unchanged);
+    assert_eq!(outcome.imported, 1);
+    let hash = hash.expect("hash");
+    assert_eq!(
+        secondary.zones().export(&origin).expect("export"),
+        primary.zones().export(&origin).expect("export")
+    );
+    assert!(
+        secondary
+            .zones()
+            .find_zone(&origin)
+            .expect("zone")
+            .meta()
+            .cluster_managed
+    );
+
+    // The second sync is short-circuited by the 304.
+    let (outcome, hash2) = sync_once(&secondary, &cfg, Some(&hash))
+        .await
+        .expect("second sync");
+    assert!(outcome.unchanged);
+    assert_eq!(outcome.imported, 0);
+    assert_eq!(hash2.as_deref(), Some(hash.as_str()));
+
+    // -- Notify: 409 on the primary, accepted (and wakes) on the secondary.
+    let (status, _, body) = send_app(
+        &state_app,
+        with_token(request(Method::POST, "/api/cluster/notify"), &api_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+    assert!(body_json(&body)["error"].is_string());
+
+    let secondary_app = router(ApiState::new(Arc::clone(&secondary)));
+    // The primary's API token is the configured cluster token: the notify
+    // receiver accepts it even though it is not in the secondary's auth file.
+    let (status, _, body) = send_app(
+        &secondary_app,
+        with_token(request(Method::POST, "/api/cluster/notify"), &api_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["notified"], true);
+    let wake = secondary.cluster_wake();
+    tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified())
+        .await
+        .expect("wake permit");
+
+    // A local administration token is accepted as well.
+    let secondary_token = secondary
+        .auth()
+        .rotate_api_token()
+        .expect("secondary token");
+    let (status, _, body) = send_app(
+        &secondary_app,
+        with_token(
+            request(Method::POST, "/api/cluster/notify"),
+            &secondary_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    // Without a token the endpoint is unauthorized.
+    let (status, _, _) =
+        send_app(&secondary_app, request(Method::POST, "/api/cluster/notify")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    server.abort();
+    let _ = server.await;
+}

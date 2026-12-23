@@ -10,6 +10,7 @@ use std::{
 
 use tokio::time::Instant;
 
+use hickory_proto::rr::rdata::opt::ClientSubnet;
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use tdns_proto::{
@@ -20,7 +21,9 @@ use tdns_proto::{
 
 use crate::{config::CacheConfig, dnssec_validate::SecurityStatus};
 
-/// Cache key: one entry per question plus the DNSSEC-relevant request flags.
+/// Cache key: one entry per question plus the DNSSEC-relevant request flags
+/// and the EDNS Client Subnet derived for the querying peer (RFC 7871: a
+/// response scoped to one subnet must not be served to another).
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct CacheKey {
     pub name: Name,
@@ -28,6 +31,7 @@ pub struct CacheKey {
     pub qclass: DNSClass,
     pub dnssec_ok: bool,
     pub checking_disabled: bool,
+    pub ecs: Option<ClientSubnet>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +99,13 @@ impl DnsCache {
     }
 
     pub fn key_for(request: &RequestView<'_>) -> CacheKey {
+        Self::key_for_with_ecs(request, None)
+    }
+
+    /// Cache key for `request` where the upstream query carried `ecs` (the
+    /// derived EDNS Client Subnet, or `None` when ECS is disabled). Responses
+    /// obtained for different subnets never share an entry.
+    pub fn key_for_with_ecs(request: &RequestView<'_>, ecs: Option<ClientSubnet>) -> CacheKey {
         let question = request.question();
         CacheKey {
             name: question.name().canonical(),
@@ -102,6 +113,7 @@ impl DnsCache {
             qclass: question.query_class(),
             dnssec_ok: request.dnssec_ok(),
             checking_disabled: request.checking_disabled(),
+            ecs,
         }
     }
 
@@ -555,6 +567,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn separates_ecs_subnets() {
+        let cache = DnsCache::new(config());
+        let request = request("example.com.", RecordType::A, false);
+        let plain = DnsCache::key_for(&request);
+        let subnet_a = DnsCache::key_for_with_ecs(
+            &request,
+            Some(ClientSubnet::new("198.51.100.0".parse().unwrap(), 24, 0)),
+        );
+        let subnet_b = DnsCache::key_for_with_ecs(
+            &request,
+            Some(ClientSubnet::new("203.0.113.0".parse().unwrap(), 24, 0)),
+        );
+        assert_ne!(plain, subnet_a);
+        assert_ne!(subnet_a, subnet_b);
+
+        cache
+            .insert(
+                subnet_a.clone(),
+                &positive("example.com.", 60),
+                SecurityStatus::Insecure,
+            )
+            .await;
+        assert!(cache.get(&subnet_a).await.is_some());
+        assert!(
+            cache.get(&subnet_b).await.is_none(),
+            "a response for another subnet must not be served"
+        );
+        assert!(cache.get(&plain).await.is_none());
+    }
+
+    #[tokio::test]
     async fn clamps_ttl_to_maximum() {
         let cache = DnsCache::new(config());
         let request = request("example.com.", RecordType::A, false);
@@ -694,6 +737,7 @@ mod tests {
             qclass: DNSClass::IN,
             dnssec_ok: false,
             checking_disabled: false,
+            ecs: None,
         };
         let now = Instant::now();
         let small = Arc::new(CacheEntry {

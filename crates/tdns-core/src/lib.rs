@@ -1,10 +1,12 @@
 //! DNS server engine for TechnitiumDNSRust.
 
 pub mod acl;
+pub mod apps;
 pub mod auth;
 pub mod blocklist;
 pub mod cache;
 pub mod client;
+pub mod cluster;
 pub mod config;
 pub mod control;
 pub mod dhcp;

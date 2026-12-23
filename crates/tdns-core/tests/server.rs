@@ -279,6 +279,112 @@ async fn forwards_and_caches_upstream_answers() {
 }
 
 #[tokio::test]
+async fn forwards_ecs_for_the_client_subnet() {
+    use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
+
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<Option<ClientSubnet>>::new()));
+    let captured_task = Arc::clone(&captured);
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        loop {
+            let (received, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            let query = wire::decode(&buffer[..received]).unwrap();
+            let subnet = query
+                .edns
+                .as_ref()
+                .and_then(|edns| match edns.option(EdnsCode::Subnet) {
+                    Some(EdnsOption::Subnet(subnet)) => Some(*subnet),
+                    _ => None,
+                });
+            captured_task.lock().unwrap().push(subnet);
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            for question in &query.queries {
+                response.add_query(question.clone());
+            }
+            response.metadata.recursion_available = true;
+            response.add_answer(rr::a(
+                name("example.net."),
+                60,
+                "192.0.2.99".parse().unwrap(),
+            ));
+            upstream
+                .send_to(&wire::encode(&response).unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut config = Config::default();
+    config.recursion.mode = RecursionMode::Allow;
+    config.recursion.forwarders = vec![upstream_address];
+    config.recursion.ecs_enabled = true;
+    let running = start(config).await;
+
+    // A client that sends its own ECS: capped to /24 upstream, echoed back
+    // with its own source prefix and scope 0.
+    let mut message = query("example.net.", RecordType::A);
+    let mut edns = tdns_proto::dns::Edns::new();
+    edns.options_mut()
+        .insert(EdnsOption::Subnet(ClientSubnet::new(
+            "198.51.100.77".parse().unwrap(),
+            32,
+            0,
+        )));
+    message.set_edns(edns);
+    let response = udp_query(running.udp, &message).await;
+    assert_eq!(response.answers.len(), 1);
+    match response
+        .edns
+        .as_ref()
+        .and_then(|edns| edns.option(EdnsCode::Subnet))
+    {
+        Some(EdnsOption::Subnet(subnet)) => {
+            assert_eq!(subnet.source_prefix(), 32);
+            assert_eq!(subnet.scope_prefix(), 0);
+            assert_eq!(
+                subnet.addr(),
+                "198.51.100.77".parse::<std::net::IpAddr>().unwrap()
+            );
+        }
+        other => panic!("expected an ECS echo, got {other:?}"),
+    }
+
+    // Without a client ECS the peer address is synthesised: the test client
+    // is 127.0.0.1, so the upstream sees 127.0.0.0/24.
+    let plain = udp_query(running.udp, &query("example.net.", RecordType::A)).await;
+    assert_eq!(plain.answers.len(), 1);
+    assert!(
+        plain
+            .edns
+            .as_ref()
+            .and_then(|edns| edns.option(EdnsCode::Subnet))
+            .is_none(),
+        "nothing to echo when the client sent no ECS"
+    );
+
+    {
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let subnet = seen[0].expect("upstream saw the capped client ECS");
+        assert_eq!(
+            subnet.addr(),
+            "198.51.100.0".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(subnet.source_prefix(), 24);
+        assert_eq!(subnet.scope_prefix(), 0);
+        let subnet = seen[1].expect("upstream saw the synthesised peer ECS");
+        assert_eq!(
+            subnet.addr(),
+            "127.0.0.0".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(subnet.source_prefix(), 24);
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn refuses_recursion_when_policy_denies() {
     let mut config = Config::default();
     config.recursion.mode = RecursionMode::Deny;
@@ -1920,4 +2026,68 @@ async fn validates_signed_stub_zone_answers() {
     bogus.stop().await;
     running.stop().await;
     upstream.stop().await;
+}
+
+#[tokio::test]
+async fn apps_hooks_synthesize_refuse_and_log() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_path = log_dir.path().join("queries.log");
+
+    let mut config = Config::default();
+    config.apps.enabled = vec![
+        "synthesizer".into(),
+        "refuse-list".into(),
+        "query-logger".into(),
+    ];
+    config.apps.configs.insert(
+        "synthesizer".into(),
+        r#"{"suffix":"synth.example.com","a":"192.0.2.77","ttl":30}"#.into(),
+    );
+    config.apps.configs.insert(
+        "refuse-list".into(),
+        r#"{"names":["refused.example"]}"#.into(),
+    );
+    config.apps.configs.insert(
+        "query-logger".into(),
+        serde_json::json!({ "path": log_path.display().to_string() }).to_string(),
+    );
+    let running = start(config).await;
+
+    // The controller hook allows ordinary names and the authoritative hook
+    // synthesizes an answer even without recursion (RD=0).
+    let mut synth = query("host.synth.example.com.", RecordType::A);
+    synth.metadata.recursion_desired = false;
+    let response = udp_query(running.udp, &synth).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].record_type(), RecordType::A);
+
+    // A listed name is refused by the controller hook.
+    let response = udp_query(running.udp, &query("refused.example.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+
+    // The query logger appends one line per completed query.
+    running
+        .control
+        .zones()
+        .create(&name("example.com."))
+        .unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &name("example.com."),
+            rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap()),
+        )
+        .unwrap();
+    let response = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("host.synth.example.com."), "log: {log}");
+    assert!(log.contains("refused.example."), "log: {log}");
+    assert!(log.contains("www.example.com."), "log: {log}");
+
+    running.stop().await;
 }

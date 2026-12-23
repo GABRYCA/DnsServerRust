@@ -12,6 +12,8 @@
 //! [`Arc`].
 
 mod admin;
+mod apps;
+mod cluster;
 mod dhcp;
 mod doh;
 mod error;
@@ -72,7 +74,7 @@ impl ApiState {
 /// The returned router expects `ConnectInfo<SocketAddr>` to be provided by the
 /// server so that client addresses are available to handlers.
 pub fn router(state: ApiState) -> Router {
-    let protected = Router::new()
+    let mut protected = Router::new()
         .route("/api/logout", post(admin::logout))
         .route("/api/status", get(status::status))
         .route("/api/dashboard/stats", get(status::dashboard_stats))
@@ -99,6 +101,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/cache/flush", post(admin::flush_cache))
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))
+        .route("/api/apps", get(apps::list))
         .route("/api/dhcp/scopes", get(dhcp::list_scopes))
         .route("/api/dhcp/leases", get(dhcp::list_leases))
         .route("/api/dhcp/leases/release", post(dhcp::release_lease))
@@ -118,11 +121,21 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/users/{username}/groups", post(admin::set_user_groups))
         .route("/api/dnsClient/resolve", get(admin::resolve))
-        .route("/metrics", get(status::metrics))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            request::require_auth,
-        ));
+        .route("/metrics", get(status::metrics));
+
+    // Cluster endpoints exist only when clustering is enabled; disabled
+    // deployments keep the old route set (and its 404s). The notify receiver
+    // authenticates itself: the shared cluster token is not in the local auth
+    // file, so it cannot go through `require_auth`.
+    let mut cluster_notify = Router::new();
+    if state.control().config().cluster.enabled {
+        protected = protected.merge(cluster::routes());
+        cluster_notify = cluster_notify.merge(cluster::notify_routes());
+    }
+    let protected = protected.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        request::require_auth,
+    ));
 
     Router::new()
         .route("/", get(public::index))
@@ -137,6 +150,7 @@ pub fn router(state: ApiState) -> Router {
                 .post(doh::query_post)
                 .layer(DefaultBodyLimit::max(65_535)),
         )
+        .merge(cluster_notify)
         .merge(protected)
         .fallback(not_found)
         .layer(middleware::from_fn(request::security_headers))

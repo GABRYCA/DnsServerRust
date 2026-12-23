@@ -1,0 +1,778 @@
+//! DNS app plugin system: the hook trait, the in-process registry and the
+//! built-in example apps.
+//!
+//! Upstream Technitium loads DNS apps as .NET assemblies from
+//! `<config>/apps/<Name>/`, each optionally implementing a set of hook
+//! interfaces, ordered by preference and initialized with a configuration
+//! string. The Rust ABI is unstable, so dynamic .NET-style loading is not
+//! possible here: v1 is an in-process trait registry where built-in apps are
+//! enabled from `[apps]` in the configuration file. The `folder` setting is
+//! reserved for a future cdylib/WASM loader; the trait surface already
+//! mirrors upstream's six hooks so adding a loader later does not change the
+//! pipeline.
+//!
+//! Hooks (in pipeline order):
+//!
+//! 1. [`DnsApp::request_controller`] - allow, refuse or silently drop a query.
+//! 2. [`DnsApp::blocking`] - force-block or bypass the block list.
+//! 3. [`DnsApp::authoritative`] - synthesize an authoritative answer.
+//! 4. [`DnsApp::post_process`] - inspect or drop the completed response.
+//! 5. [`DnsApp::log_query`] - observe the completed response.
+//!
+//! [`DnsApp::initialize`] runs once at registry build time.
+
+use std::{
+    collections::HashSet,
+    fs::OpenOptions,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::Deserialize;
+use tdns_proto::{
+    dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
+    message::{RequestView, Transport},
+    name::NameExt,
+    record as rr,
+};
+use tracing::{debug, error, warn};
+
+use crate::config::AppsConfig;
+
+/// Everything an app hook may inspect about the query being resolved.
+#[derive(Debug, Clone)]
+pub struct RequestInfo {
+    /// Client address.
+    pub peer: IpAddr,
+    /// Transport the query arrived on.
+    pub transport: Transport,
+    /// Query name, as received (matching is case-insensitive).
+    pub name: Name,
+    pub qtype: RecordType,
+    pub qclass: DNSClass,
+    pub recursion_desired: bool,
+    pub dnssec_ok: bool,
+    pub checking_disabled: bool,
+    pub opcode: OpCode,
+}
+
+impl RequestInfo {
+    pub fn from_request(request: &RequestView<'_>, peer: IpAddr, transport: Transport) -> Self {
+        let question = request.question();
+        Self {
+            peer,
+            transport,
+            name: question.name().clone(),
+            qtype: question.query_type(),
+            qclass: question.query_class(),
+            recursion_desired: request.recursion_desired(),
+            dnssec_ok: request.dnssec_ok(),
+            checking_disabled: request.checking_disabled(),
+            opcode: request.op_code(),
+        }
+    }
+}
+
+/// A DNS response as seen by the app hooks.
+///
+/// Only the fields below are exposed: header bits outside this set (TC, RA,
+/// AD, EDNS) are not modelled and stay as the pipeline built them.
+#[derive(Debug, Clone)]
+pub struct AppResponse {
+    pub rcode: ResponseCode,
+    pub authoritative: bool,
+    pub answers: Vec<Record>,
+    pub authorities: Vec<Record>,
+    pub additionals: Vec<Record>,
+}
+
+impl AppResponse {
+    /// Snapshot `message` for the hooks.
+    pub fn from_message(message: &Message) -> Self {
+        Self {
+            rcode: message.metadata.response_code,
+            authoritative: message.metadata.authoritative,
+            answers: message.answers.clone(),
+            authorities: message.authorities.clone(),
+            additionals: message.additionals.clone(),
+        }
+    }
+
+    /// Copy the (possibly modified) fields back onto `message`.
+    pub fn apply_to(&self, message: &mut Message) {
+        message.metadata.response_code = self.rcode;
+        message.metadata.authoritative = self.authoritative;
+        message.answers = self.answers.clone();
+        message.authorities = self.authorities.clone();
+        message.additionals = self.additionals.clone();
+    }
+}
+
+/// What the request-controller hook decides for a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerAction {
+    /// Continue normal resolution.
+    Allow,
+    /// Send nothing back.
+    DropSilently,
+    /// Answer REFUSED.
+    Refuse,
+}
+
+/// What the post-resolution hook decides for a completed response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostAction {
+    /// Keep the (possibly modified) response.
+    Continue,
+    /// Send nothing back.
+    Drop,
+}
+
+/// One DNS app. Every method has an abstaining default, so an app implements
+/// only the hooks it needs - mirroring upstream's optional hook interfaces.
+pub trait DnsApp: Send + Sync {
+    /// Unique name, e.g. `"synthesizer"`.
+    fn name(&self) -> &'static str;
+
+    /// Execution order: lower runs first. Upstream's default is 100.
+    fn preference(&self) -> u32 {
+        100
+    }
+
+    /// Parse the app's configuration string (JSON for the built-ins).
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let _ = config;
+        Ok(())
+    }
+
+    /// First hook: run before built-ins and zone lookup.
+    fn request_controller(&self, request: &RequestInfo) -> ControllerAction {
+        let _ = request;
+        ControllerAction::Allow
+    }
+
+    /// Answer a query from the app instead of a zone or recursion.
+    fn authoritative(&self, request: &RequestInfo) -> Option<AppResponse> {
+        let _ = request;
+        None
+    }
+
+    /// Influence the block-list decision. `Some(true)` bypasses the block
+    /// list, `Some(false)` forces a block, `None` abstains.
+    fn blocking(&self, request: &RequestInfo) -> Option<bool> {
+        let _ = request;
+        None
+    }
+
+    /// Last hook before the response is sent: inspect, modify or drop it.
+    fn post_process(&self, request: &RequestInfo, response: &mut AppResponse) -> PostAction {
+        let _ = (request, response);
+        PostAction::Continue
+    }
+
+    /// Observe the completed response.
+    fn log_query(&self, request: &RequestInfo, response: &AppResponse) {
+        let _ = (request, response);
+    }
+}
+
+/// The enabled apps, sorted by preference (then name).
+#[derive(Default)]
+pub struct AppRegistry {
+    apps: Vec<Arc<dyn DnsApp>>,
+}
+
+impl std::fmt::Debug for AppRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_list()
+            .entries(self.apps.iter().map(|app| app.name()))
+            .finish()
+    }
+}
+
+impl AppRegistry {
+    /// No apps: every hook is skipped on the hot path.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Sort `apps` by preference (ascending), then name.
+    pub fn new(apps: Vec<Arc<dyn DnsApp>>) -> Self {
+        let mut apps = apps;
+        apps.sort_by(|a, b| {
+            a.preference()
+                .cmp(&b.preference())
+                .then_with(|| a.name().cmp(b.name()))
+        });
+        Self { apps }
+    }
+
+    /// Build the registry described by `[apps]`.
+    ///
+    /// Unknown names and initialization failures are collected as warnings
+    /// (and logged) and the app is skipped: a bad app config must not stop the
+    /// server from booting.
+    pub fn from_config(config: &AppsConfig) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut apps: Vec<Arc<dyn DnsApp>> = Vec::new();
+        let mut seen = HashSet::new();
+        for name in &config.enabled {
+            if !seen.insert(name.as_str()) {
+                let warning =
+                    format!("app {name:?} is enabled more than once; ignoring the duplicate");
+                warn!(%warning, "app skipped");
+                warnings.push(warning);
+                continue;
+            }
+            let mut app: Box<dyn DnsApp> = match name.as_str() {
+                "synthesizer" => Box::new(SynthesizerApp::default()),
+                "refuse-list" => Box::new(RefuseListApp::default()),
+                "query-logger" => Box::new(QueryLoggerApp::default()),
+                other => {
+                    let warning = format!(
+                        "unknown app {other:?}; built-in apps are {:?}",
+                        builtin_names()
+                    );
+                    warn!(%warning, "app skipped");
+                    warnings.push(warning);
+                    continue;
+                }
+            };
+            let app_config = config.configs.get(name).map(String::as_str).unwrap_or("");
+            if let Err(error) = app.initialize(app_config) {
+                let warning = format!("app {name:?} failed to initialize: {error}");
+                warn!(%warning, "app skipped");
+                warnings.push(warning);
+                continue;
+            }
+            apps.push(Arc::from(app));
+        }
+        (Self::new(apps), warnings)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.apps.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.apps.len()
+    }
+
+    /// The enabled apps in execution order.
+    pub fn apps(&self) -> &[Arc<dyn DnsApp>] {
+        &self.apps
+    }
+
+    /// Find an app by name.
+    pub fn find(&self, name: &str) -> Option<&Arc<dyn DnsApp>> {
+        self.apps.iter().find(|app| app.name() == name)
+    }
+}
+
+/// Names of the apps compiled into this build.
+pub fn builtin_names() -> &'static [&'static str] {
+    &["synthesizer", "refuse-list", "query-logger"]
+}
+
+// ---- Panic isolation ------------------------------------------------------
+//
+// App code is third-party by nature: a panic in one hook must not take the
+// query task down. The pipeline only calls these wrappers, never the trait
+// methods directly. Note that the release profile builds with
+// `panic = "abort"`, where a panic aborts the process regardless; the
+// isolation is effective in the (unwind) dev/test and default profiles.
+
+pub(crate) fn call_controller(app: &dyn DnsApp, request: &RequestInfo) -> ControllerAction {
+    catch_unwind(AssertUnwindSafe(|| app.request_controller(request))).unwrap_or_else(|_| {
+        error!(
+            app = app.name(),
+            "app panicked in request_controller; allowing"
+        );
+        ControllerAction::Allow
+    })
+}
+
+pub(crate) fn call_authoritative(app: &dyn DnsApp, request: &RequestInfo) -> Option<AppResponse> {
+    catch_unwind(AssertUnwindSafe(|| app.authoritative(request))).unwrap_or_else(|_| {
+        error!(app = app.name(), "app panicked in authoritative; ignoring");
+        None
+    })
+}
+
+pub(crate) fn call_blocking(app: &dyn DnsApp, request: &RequestInfo) -> Option<bool> {
+    catch_unwind(AssertUnwindSafe(|| app.blocking(request))).unwrap_or_else(|_| {
+        error!(app = app.name(), "app panicked in blocking; abstaining");
+        None
+    })
+}
+
+pub(crate) fn call_post_process(
+    app: &dyn DnsApp,
+    request: &RequestInfo,
+    response: &mut AppResponse,
+) -> PostAction {
+    catch_unwind(AssertUnwindSafe(|| app.post_process(request, response))).unwrap_or_else(|_| {
+        error!(app = app.name(), "app panicked in post_process; continuing");
+        PostAction::Continue
+    })
+}
+
+pub(crate) fn call_log_query(app: &dyn DnsApp, request: &RequestInfo, response: &AppResponse) {
+    if catch_unwind(AssertUnwindSafe(|| app.log_query(request, response))).is_err() {
+        error!(app = app.name(), "app panicked in log_query; ignoring");
+    }
+}
+
+// ---- Built-in apps --------------------------------------------------------
+
+fn default_app_ttl() -> u32 {
+    60
+}
+
+/// Parse a configuration value into an absolute DNS name.
+fn parse_fqdn(value: &str) -> Result<Name, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("name must not be empty".into());
+    }
+    let absolute = if value.ends_with('.') {
+        value.to_owned()
+    } else {
+        format!("{value}.")
+    };
+    Name::from_ascii(&absolute).map_err(|error| format!("invalid DNS name {value:?}: {error}"))
+}
+
+#[derive(Debug, Deserialize)]
+struct SynthesizerConfig {
+    suffix: String,
+    #[serde(default)]
+    a: Option<String>,
+    #[serde(default)]
+    aaaa: Option<String>,
+    #[serde(default = "default_app_ttl")]
+    ttl: u32,
+}
+
+/// `synthesizer`: answers A/AAAA for a name suffix with a fixed address.
+///
+/// Configuration: `{"suffix":"synth.example.com","a":"192.0.2.1",
+/// "aaaa":"2001:db8::1","ttl":60}`. The suffix itself and every name below it
+/// match; other record types get an authoritative empty NOERROR (NODATA).
+/// Unlike a real authoritative zone there is no SOA on the NODATA answer
+/// (documented deviation: negative caching is the client's problem).
+#[derive(Debug, Default)]
+pub struct SynthesizerApp {
+    suffix: Option<Name>,
+    a: Option<Ipv4Addr>,
+    aaaa: Option<Ipv6Addr>,
+    ttl: u32,
+}
+
+impl DnsApp for SynthesizerApp {
+    fn name(&self) -> &'static str {
+        "synthesizer"
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: SynthesizerConfig = serde_json::from_str(config)
+            .map_err(|error| format!("invalid synthesizer config: {error}"))?;
+        let suffix = parse_fqdn(&parsed.suffix)?;
+        let a = parsed
+            .a
+            .as_deref()
+            .map(|value| {
+                value
+                    .trim()
+                    .parse()
+                    .map_err(|error| format!("invalid A address {value:?}: {error}"))
+            })
+            .transpose()?;
+        let aaaa = parsed
+            .aaaa
+            .as_deref()
+            .map(|value| {
+                value
+                    .trim()
+                    .parse()
+                    .map_err(|error| format!("invalid AAAA address {value:?}: {error}"))
+            })
+            .transpose()?;
+        self.suffix = Some(suffix);
+        self.a = a;
+        self.aaaa = aaaa;
+        self.ttl = parsed.ttl;
+        Ok(())
+    }
+
+    fn authoritative(&self, request: &RequestInfo) -> Option<AppResponse> {
+        let suffix = self.suffix.as_ref()?;
+        if !request.name.is_subdomain_of(suffix) {
+            return None;
+        }
+        let mut answers = Vec::new();
+        match request.qtype {
+            RecordType::A => {
+                if let Some(address) = self.a {
+                    answers.push(rr::a(request.name.clone(), self.ttl, address));
+                }
+            }
+            RecordType::AAAA => {
+                if let Some(address) = self.aaaa {
+                    answers.push(rr::aaaa(request.name.clone(), self.ttl, address));
+                }
+            }
+            _ => {}
+        }
+        Some(AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: true,
+            answers,
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RefuseListConfig {
+    names: Vec<String>,
+}
+
+/// `refuse-list`: refuses queries for configured names and their subdomains.
+///
+/// Configuration: `{"names":["blocked.example.com"]}`.
+#[derive(Debug, Default)]
+pub struct RefuseListApp {
+    names: Vec<Name>,
+}
+
+impl DnsApp for RefuseListApp {
+    fn name(&self) -> &'static str {
+        "refuse-list"
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: RefuseListConfig = serde_json::from_str(config)
+            .map_err(|error| format!("invalid refuse-list config: {error}"))?;
+        self.names = parsed
+            .names
+            .iter()
+            .map(|name| parse_fqdn(name))
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
+    fn request_controller(&self, request: &RequestInfo) -> ControllerAction {
+        if self
+            .names
+            .iter()
+            .any(|name| request.name.is_subdomain_of(name))
+        {
+            ControllerAction::Refuse
+        } else {
+            ControllerAction::Allow
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QueryLoggerConfig {
+    path: String,
+}
+
+/// `query-logger`: appends one line per completed query to a file.
+///
+/// Configuration: `{"path":"queries.log"}`. Line format:
+/// `{unix} {peer} {name} {qtype} {rcode}`. The file is opened and appended
+/// synchronously on the query path - acceptable for a low-volume builtin,
+/// but a future loader should hand this to a background task. I/O errors are
+/// ignored (logged at debug level).
+#[derive(Debug, Default)]
+pub struct QueryLoggerApp {
+    path: Option<PathBuf>,
+}
+
+impl DnsApp for QueryLoggerApp {
+    fn name(&self) -> &'static str {
+        "query-logger"
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: QueryLoggerConfig = serde_json::from_str(config)
+            .map_err(|error| format!("invalid query-logger config: {error}"))?;
+        let path = parsed.path.trim();
+        if path.is_empty() {
+            return Err("query-logger path must not be empty".into());
+        }
+        self.path = Some(PathBuf::from(path));
+        Ok(())
+    }
+
+    fn log_query(&self, request: &RequestInfo, response: &AppResponse) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let line = format!(
+            "{unix} {} {} {} {:?}\n",
+            request.peer, request.name, request.qtype, response.rcode
+        );
+        let written = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = written {
+            debug!(%error, path = %path.display(), "query-logger write failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdns_proto::dns::Query;
+
+    #[derive(Debug)]
+    struct TestApp {
+        name: &'static str,
+        preference: u32,
+    }
+
+    impl DnsApp for TestApp {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn preference(&self) -> u32 {
+            self.preference
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanicApp;
+
+    impl DnsApp for PanicApp {
+        fn name(&self) -> &'static str {
+            "panic"
+        }
+
+        fn request_controller(&self, _request: &RequestInfo) -> ControllerAction {
+            panic!("controller panic");
+        }
+
+        fn authoritative(&self, _request: &RequestInfo) -> Option<AppResponse> {
+            panic!("authoritative panic");
+        }
+    }
+
+    fn request_info(value: &str, qtype: RecordType) -> RequestInfo {
+        let mut message = Message::query();
+        message.add_query(Query::query(Name::from_ascii(value).unwrap(), qtype));
+        let view = RequestView::new(&message).unwrap();
+        RequestInfo::from_request(&view, IpAddr::from(Ipv4Addr::LOCALHOST), Transport::Udp)
+    }
+
+    fn registry_sorted() -> AppRegistry {
+        AppRegistry::new(vec![
+            Arc::new(TestApp {
+                name: "late",
+                preference: 200,
+            }),
+            Arc::new(TestApp {
+                name: "early",
+                preference: 50,
+            }),
+            Arc::new(TestApp {
+                name: "zzz",
+                preference: 100,
+            }),
+            Arc::new(TestApp {
+                name: "aaa",
+                preference: 100,
+            }),
+        ])
+    }
+
+    #[test]
+    fn registry_sorts_by_preference_then_name() {
+        let registry = registry_sorted();
+        let names: Vec<_> = registry.apps().iter().map(|app| app.name()).collect();
+        assert_eq!(names, ["early", "aaa", "zzz", "late"]);
+        assert_eq!(registry.len(), 4);
+        assert!(!registry.is_empty());
+        assert!(AppRegistry::empty().is_empty());
+    }
+
+    #[test]
+    fn from_config_skips_unknown_apps_with_a_warning() {
+        let config = AppsConfig {
+            enabled: vec!["does-not-exist".into()],
+            ..AppsConfig::default()
+        };
+        let (registry, warnings) = AppRegistry::from_config(&config);
+        assert!(registry.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("does-not-exist"));
+    }
+
+    #[test]
+    fn from_config_skips_apps_that_fail_to_initialize() {
+        let mut config = AppsConfig {
+            enabled: vec!["synthesizer".into()],
+            ..AppsConfig::default()
+        };
+        config
+            .configs
+            .insert("synthesizer".into(), "not json".into());
+        let (registry, warnings) = AppRegistry::from_config(&config);
+        assert!(registry.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("synthesizer"));
+    }
+
+    #[test]
+    fn from_config_builds_enabled_apps() {
+        let mut config = AppsConfig {
+            enabled: vec!["synthesizer".into(), "query-logger".into()],
+            ..AppsConfig::default()
+        };
+        config.configs.insert(
+            "synthesizer".into(),
+            r#"{"suffix":"synth.example.com","a":"192.0.2.1"}"#.into(),
+        );
+        config
+            .configs
+            .insert("query-logger".into(), r#"{"path":"q.log"}"#.into());
+        let (registry, warnings) = AppRegistry::from_config(&config);
+        assert!(warnings.is_empty());
+        // Same default preference: ordered by name.
+        let names: Vec<_> = registry.apps().iter().map(|app| app.name()).collect();
+        assert_eq!(names, ["query-logger", "synthesizer"]);
+    }
+
+    #[test]
+    fn synthesizer_validates_its_config() {
+        let mut app = SynthesizerApp::default();
+        assert!(app.initialize("not json").is_err());
+        assert!(app.initialize(r#"{"a":"192.0.2.1"}"#).is_err());
+        assert!(
+            app.initialize(r#"{"suffix":"synth.example.com","a":"nope"}"#)
+                .is_err()
+        );
+        assert!(
+            app.initialize(r#"{"suffix":"synth.example.com","aaaa":"nope"}"#)
+                .is_err()
+        );
+        assert!(app.initialize(r#"{"suffix":"synth.example.com"}"#).is_ok());
+    }
+
+    #[test]
+    fn synthesizer_answers_matching_names() {
+        let mut app = SynthesizerApp::default();
+        app.initialize(
+            r#"{"suffix":"synth.example.com","a":"192.0.2.7","aaaa":"2001:db8::7","ttl":30}"#,
+        )
+        .unwrap();
+
+        let answer = app
+            .authoritative(&request_info("host.synth.example.com.", RecordType::A))
+            .expect("matching name");
+        assert!(answer.authoritative);
+        assert_eq!(answer.rcode, ResponseCode::NoError);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(answer.answers[0].ttl, 30);
+
+        // The suffix itself matches too.
+        let answer = app
+            .authoritative(&request_info("synth.example.com.", RecordType::AAAA))
+            .unwrap();
+        assert_eq!(answer.answers.len(), 1);
+
+        // Other types are an authoritative empty NOERROR (NODATA).
+        let answer = app
+            .authoritative(&request_info("host.synth.example.com.", RecordType::TXT))
+            .unwrap();
+        assert!(answer.authoritative);
+        assert!(answer.answers.is_empty());
+
+        // Non-matching names fall through.
+        assert!(
+            app.authoritative(&request_info("other.example.com.", RecordType::A))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn synthesizer_returns_nodata_when_only_aaaa_is_configured() {
+        let mut app = SynthesizerApp::default();
+        app.initialize(r#"{"suffix":"synth.example.com","aaaa":"2001:db8::1"}"#)
+            .unwrap();
+        let answer = app
+            .authoritative(&request_info("host.synth.example.com.", RecordType::A))
+            .expect("matching name");
+        assert!(answer.answers.is_empty());
+    }
+
+    #[test]
+    fn refuse_list_matches_names_and_subdomains() {
+        let mut app = RefuseListApp::default();
+        app.initialize(r#"{"names":["blocked.example.com"]}"#)
+            .unwrap();
+        assert_eq!(
+            app.request_controller(&request_info("blocked.example.com.", RecordType::A)),
+            ControllerAction::Refuse
+        );
+        assert_eq!(
+            app.request_controller(&request_info("sub.blocked.example.com.", RecordType::A)),
+            ControllerAction::Refuse
+        );
+        assert_eq!(
+            app.request_controller(&request_info("allowed.example.com.", RecordType::A)),
+            ControllerAction::Allow
+        );
+        assert!(app.initialize(r#"{"names":["not a name"]}"#).is_err());
+    }
+
+    #[test]
+    fn query_logger_appends_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queries.log");
+        let mut app = QueryLoggerApp::default();
+        app.initialize(&format!(r#"{{"path":{:?}}}"#, path.display().to_string()))
+            .unwrap();
+
+        let request = request_info("www.example.com.", RecordType::A);
+        let response = AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: false,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        app.log_query(&request, &response);
+        app.log_query(&request, &response);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("127.0.0.1 www.example.com. A NoError"));
+    }
+
+    #[test]
+    fn panic_isolation_returns_hook_defaults() {
+        let app = PanicApp;
+        let request = request_info("example.com.", RecordType::A);
+        assert_eq!(call_controller(&app, &request), ControllerAction::Allow);
+        assert!(call_authoritative(&app, &request).is_none());
+        assert_eq!(call_blocking(&app, &request), None);
+    }
+}

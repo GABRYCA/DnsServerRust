@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tdns_core::{
     auth::AuthService,
-    config::{Config, LogFormat, LoggingConfig},
+    config::{ClusterRole, Config, LogFormat, LoggingConfig},
     dhcp::DhcpServer,
     server::DnsServer,
 };
@@ -153,6 +153,16 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
         let control = Arc::clone(&control);
         tasks.spawn(async move {
             control.run_zone_refreshers().await;
+            Ok(())
+        });
+    }
+
+    // Cluster configuration sync (secondary role only): pulls the primary's
+    // snapshot and sends heartbeats in the same task.
+    if control.config().cluster.enabled && control.config().cluster.role == ClusterRole::Secondary {
+        let control = Arc::clone(&control);
+        tasks.spawn(async move {
+            control.run_cluster_sync().await;
             Ok(())
         });
     }

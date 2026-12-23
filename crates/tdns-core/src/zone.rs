@@ -126,6 +126,11 @@ pub struct ZoneMeta {
     /// Network ACL (same syntax as `zones.allow_axfr_from`) of peers allowed
     /// to send dynamic updates to this zone. Empty means no peer is allowed.
     pub update_acl: Vec<String>,
+    /// Zone was imported by cluster configuration sync. Such zones are
+    /// removed when they disappear from the primary's snapshot; locally
+    /// created zones are never touched by the sync.
+    #[serde(default)]
+    pub cluster_managed: bool,
 }
 
 impl Default for ZoneMeta {
@@ -139,6 +144,7 @@ impl Default for ZoneMeta {
             last_serial: None,
             update_tsig_keys: Vec::new(),
             update_acl: Vec::new(),
+            cluster_managed: false,
         }
     }
 }
@@ -1942,6 +1948,42 @@ impl ZoneStore {
         Ok(render_zone_text(&zone.origin, &zone.data.load()))
     }
 
+    /// Import a zone from BIND text with explicit metadata. Used by cluster
+    /// configuration sync, which must preserve the primary's zone kind and
+    /// mark the zone as cluster managed. The metadata sidecar is written next
+    /// to the zone file so the flag survives a restart.
+    pub(crate) fn import_with_meta(
+        &self,
+        origin: &Name,
+        text: &str,
+        meta: ZoneMeta,
+    ) -> Result<ZoneInfo> {
+        let origin = origin.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        if self.find_zone(&origin).is_some() {
+            return Err(Error::zone(format!("zone {origin} already exists")));
+        }
+        let file = self.zone_path(&origin);
+        let zone = Zone::from_text(Some(&origin), text, Some(file.clone()), file, meta)?;
+
+        let mut zones = self
+            .zones
+            .write()
+            .map_err(|_| Error::zone("zone map lock poisoned"))?;
+        if zones.contains_key(&origin) {
+            return Err(Error::zone(format!("zone {origin} already exists")));
+        }
+        zone.save(&zone.data.load_full())?;
+        write_zone_meta(zone.file(), zone.meta())?;
+        self.attach_notify(&zone);
+        let info = zone.info();
+        zones.insert(origin, Arc::new(zone));
+        Ok(info)
+    }
+
     pub fn axfr(&self, zone: &Name) -> Result<Vec<Record>> {
         self.find_zone(zone)
             .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?
@@ -3223,5 +3265,33 @@ b IN CNAME a
             )
             .unwrap();
         assert!(store.sign_zone(&origin, DnssecAlgorithm::Ed25519).is_err());
+    }
+
+    #[test]
+    fn cluster_managed_meta_roundtrips_through_the_sidecar() {
+        // Old sidecars without the field still parse.
+        let legacy: ZoneMeta = serde_json::from_str(r#"{"kind":"primary"}"#).unwrap();
+        assert!(!legacy.cluster_managed);
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("managed.example.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store
+            .create_with_options(
+                &origin,
+                ZoneCreateOptions {
+                    kind: ZoneKind::Primary,
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        let file = store.find_zone(&origin).unwrap().file().to_path_buf();
+        let mut meta = store.find_zone(&origin).unwrap().meta().clone();
+        meta.cluster_managed = true;
+        write_zone_meta(&file, &meta).unwrap();
+
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        reloaded.load_dir().unwrap();
+        assert!(reloaded.find_zone(&origin).unwrap().meta().cluster_managed);
     }
 }

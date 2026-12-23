@@ -15,8 +15,8 @@ use hickory_proto::{
     rr::{Name, RData, RecordType},
 };
 use tdns_proto::{
-    dns::{Message, Query},
-    message::{RequestView, Transport},
+    dns::{Message, Query, ResponseCode},
+    message::{RequestView, ResponseBuilder, Transport},
     name::NameExt,
 };
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     acl::{NetworkAcl, is_private_address},
+    apps::AppRegistry,
     auth::AuthService,
     blocklist::{BlockList, BlocklistStats},
     cache::{CacheKey, DnsCache},
@@ -163,12 +164,16 @@ pub struct ServerControl {
     dhcp_server: RwLock<Option<Arc<crate::dhcp::DhcpServer>>>,
     /// Wake handles of the per-zone refreshers, keyed by zone origin.
     zone_wakes: Mutex<HashMap<Name, Arc<Notify>>>,
+    /// Wake handle of the cluster configuration sync loop (secondary role).
+    cluster_wake: Arc<Notify>,
     /// NOTIFY messages produced by zones after changes. The matching sender
     /// lives in the zone store; this is the receiving half, taken by
     /// [`ServerControl::run_zone_refreshers`].
     notify_rx: Mutex<Option<mpsc::Receiver<(Name, u32)>>>,
     /// TSIG keys from `zones.tsig_keys`.
     tsig_keys: Vec<Arc<TsigKey>>,
+    /// Enabled DNS apps, sorted by preference. Empty disables every hook.
+    apps: Arc<AppRegistry>,
 }
 
 impl ServerControl {
@@ -230,6 +235,10 @@ impl ServerControl {
         let (notify_tx, notify_rx) = mpsc::channel(64);
         zones.set_notify_sender(notify_tx.clone());
 
+        // A bad app (unknown name, invalid config) is logged and skipped by
+        // `from_config`; it must never stop the server from booting.
+        let (apps, _warnings) = AppRegistry::from_config(&config.apps);
+
         let query_limit = Arc::new(Semaphore::new(config.server.max_concurrent_queries.max(1)));
         Ok(Arc::new(Self {
             config: Arc::new(config),
@@ -250,8 +259,10 @@ impl ServerControl {
             shutdown: CancellationToken::new(),
             dhcp_server: RwLock::new(None),
             zone_wakes: Mutex::new(HashMap::new()),
+            cluster_wake: Arc::new(Notify::new()),
             notify_rx: Mutex::new(Some(notify_rx)),
             tsig_keys,
+            apps: Arc::new(apps),
         }))
     }
 
@@ -412,6 +423,11 @@ impl ServerControl {
         &self.tsig_keys
     }
 
+    /// Enabled DNS apps, in execution order.
+    pub fn apps(&self) -> &AppRegistry {
+        &self.apps
+    }
+
     /// Find a TSIG key by DNS name.
     pub fn tsig_key(&self, name: &Name) -> Option<Arc<TsigKey>> {
         self.tsig_keys
@@ -442,6 +458,17 @@ impl ServerControl {
         // `notify_one` stores a permit when no waiter is registered, so a
         // wake sent while the refresher is busy is not lost.
         self.zone_wake(origin).notify_one();
+    }
+
+    /// Wake handle of the cluster configuration sync loop.
+    pub fn cluster_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.cluster_wake)
+    }
+
+    /// Ask the cluster sync loop (secondary role) to poll the primary now.
+    /// A no-op when cluster sync is not running; the permit is kept until it is.
+    pub fn trigger_cluster_sync(&self) {
+        self.cluster_wake.notify_one();
     }
 
     /// Start the per-zone refreshers (secondary/stub) and the NOTIFY sender.
@@ -498,18 +525,32 @@ impl ServerControl {
     ///
     /// The whole resolution is bounded by `server.query_timeout_ms` so a slow
     /// or malicious upstream cannot pin a concurrency permit indefinitely.
+    ///
+    /// A request-controller app may drop a query; the JSON API has no way to
+    /// express that, so this helper answers REFUSED instead (the DNS
+    /// transports use [`resolve_transport`](Self::resolve_transport) and send
+    /// nothing).
     pub async fn resolve(&self, request: &RequestView<'_>, peer: IpAddr) -> Message {
         // API callers have no DNS transport; treat them as stream clients.
-        self.resolve_transport(request, peer, Transport::Tcp).await
+        match self.resolve_transport(request, peer, Transport::Tcp).await {
+            Some(message) => message,
+            None => ResponseBuilder::from_request(request, self.recursion_allowed(peer))
+                .with_max_payload(self.config.server.max_udp_payload)
+                .rcode(ResponseCode::Refused)
+                .message(),
+        }
     }
 
     /// Like [`resolve`](Self::resolve), for a query received over `transport`.
+    ///
+    /// Returns `None` when an app dropped the query: the transport must send
+    /// nothing back.
     pub async fn resolve_transport(
         &self,
         request: &RequestView<'_>,
         peer: IpAddr,
         transport: Transport,
-    ) -> Message {
+    ) -> Option<Message> {
         let budget = std::time::Duration::from_millis(self.config.server.query_timeout_ms.max(1));
         match tokio::time::timeout(
             budget,
@@ -517,7 +558,7 @@ impl ServerControl {
         )
         .await
         {
-            Ok(message) => message,
+            Ok(outcome) => outcome,
             Err(_) => {
                 warn!(
                     qname = %request.question().name(),
@@ -526,16 +567,15 @@ impl ServerControl {
                 );
                 self.stats.record(
                     crate::stats::QuerySource::Error,
-                    tdns_proto::dns::ResponseCode::ServFail,
+                    ResponseCode::ServFail,
                     request.question().query_type(),
                 );
-                tdns_proto::message::ResponseBuilder::from_request(
-                    request,
-                    self.recursion_allowed(peer),
+                Some(
+                    ResponseBuilder::from_request(request, self.recursion_allowed(peer))
+                        .with_max_payload(self.config.server.max_udp_payload)
+                        .rcode(ResponseCode::ServFail)
+                        .message(),
                 )
-                .with_max_payload(self.config.server.max_udp_payload)
-                .rcode(tdns_proto::dns::ResponseCode::ServFail)
-                .message()
             }
         }
     }
@@ -912,6 +952,7 @@ mod tests {
             qclass: DNSClass::IN,
             dnssec_ok: false,
             checking_disabled: false,
+            ecs: None,
         }
     }
 

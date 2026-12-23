@@ -801,7 +801,11 @@ pub async fn handle_packet(
     };
     let response = match control.qpm().check(peer, class) {
         QpmDecision::Allow => match RequestView::new(&message) {
-            Ok(request) => control.resolve_transport(&request, peer, transport).await,
+            Ok(request) => match control.resolve_transport(&request, peer, transport).await {
+                Some(response) => response,
+                // A request-controller app dropped the query silently.
+                None => return None,
+            },
             Err(error) => {
                 debug!(%error, "invalid DNS request");
                 tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::FormErr)

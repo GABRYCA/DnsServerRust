@@ -1,5 +1,7 @@
 //! Request inspection and response construction.
 
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
+
 use crate::dns::{Edns, Message, MessageType, OpCode, Query, Record, ResponseCode};
 use crate::error::{ProtoError, Result};
 use crate::record::{decrement_ttl, min_ttl};
@@ -99,6 +101,14 @@ impl<'a> RequestView<'a> {
             None => 512,
         }
     }
+
+    /// EDNS Client Subnet option (RFC 7871) sent by the client, if any.
+    pub fn client_subnet(&self) -> Option<ClientSubnet> {
+        match self.edns()?.option(EdnsCode::Subnet)? {
+            EdnsOption::Subnet(subnet) => Some(*subnet),
+            _ => None,
+        }
+    }
 }
 
 /// Builds a DNS response based on an incoming request.
@@ -112,6 +122,8 @@ pub struct ResponseBuilder {
     edns_requested: bool,
     dnssec_ok: bool,
     max_payload: u16,
+    /// EDNS Client Subnet echoed back to the client (RFC 7871), scope 0.
+    client_subnet: Option<ClientSubnet>,
     rcode: ResponseCode,
     authoritative: bool,
     recursion_available: bool,
@@ -133,6 +145,7 @@ impl ResponseBuilder {
             edns_requested: request.edns().is_some(),
             dnssec_ok: request.dnssec_ok(),
             max_payload: request.max_payload(4096),
+            client_subnet: None,
             rcode: ResponseCode::NoError,
             authoritative: false,
             recursion_available,
@@ -164,6 +177,7 @@ impl ResponseBuilder {
                 .map(Edns::max_payload)
                 .unwrap_or(512)
                 .max(512),
+            client_subnet: None,
             rcode,
             authoritative: false,
             recursion_available: false,
@@ -198,6 +212,14 @@ impl ResponseBuilder {
     pub fn authentic_data(mut self, authentic: bool) -> Self {
         self.authentic_data = authentic;
         self
+    }
+
+    /// Echo the client's EDNS Client Subnet in the response (RFC 7871
+    /// section 7.2.2): the source prefix as received, with scope 0 when the
+    /// answer is not specific to a subnet. Ignored unless the request itself
+    /// carried EDNS.
+    pub fn set_client_subnet_echo(&mut self, subnet: Option<ClientSubnet>) {
+        self.client_subnet = subnet;
     }
 
     pub fn add_answer(&mut self, record: Record) -> &mut Self {
@@ -244,6 +266,9 @@ impl ResponseBuilder {
             edns.set_version(0);
             edns.set_dnssec_ok(self.dnssec_ok);
             edns.set_rcode_high(self.rcode.high());
+            if let Some(subnet) = self.client_subnet {
+                edns.options_mut().insert(EdnsOption::Subnet(subnet));
+            }
             message.edns = Some(edns);
         }
 
@@ -411,6 +436,70 @@ mod tests {
         edns.set_max_payload(600);
         message.set_edns(edns);
         assert_eq!(RequestView::new(&message).unwrap().max_payload(1232), 600);
+    }
+
+    #[test]
+    fn reads_client_subnet_option() {
+        let mut message = request();
+        assert!(
+            RequestView::new(&message)
+                .unwrap()
+                .client_subnet()
+                .is_none()
+        );
+
+        let subnet = ClientSubnet::new("198.51.100.0".parse().unwrap(), 24, 0);
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Subnet(subnet));
+        message.set_edns(edns);
+        let view = RequestView::new(&message).unwrap();
+        let parsed = view.client_subnet().expect("ECS option");
+        assert_eq!(
+            parsed.addr(),
+            "198.51.100.0".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(parsed.source_prefix(), 24);
+        assert_eq!(parsed.scope_prefix(), 0);
+    }
+
+    #[test]
+    fn echoes_client_subnet_in_the_response() {
+        let mut message = request();
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Subnet(ClientSubnet::new(
+                "198.51.100.0".parse().unwrap(),
+                24,
+                0,
+            )));
+        message.set_edns(edns);
+        let view = RequestView::new(&message).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.set_client_subnet_echo(view.client_subnet());
+        let response = builder.message();
+        let echoed = response
+            .edns
+            .as_ref()
+            .and_then(|edns| edns.option(EdnsCode::Subnet));
+        match echoed {
+            Some(EdnsOption::Subnet(subnet)) => {
+                assert_eq!(subnet.source_prefix(), 24);
+                assert_eq!(subnet.scope_prefix(), 0);
+            }
+            other => panic!("expected an ECS echo, got {other:?}"),
+        }
+
+        // Without EDNS in the request the echo is dropped: the response has
+        // no OPT record to carry it.
+        let plain = request();
+        let view = RequestView::new(&plain).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.set_client_subnet_echo(Some(ClientSubnet::new(
+            "198.51.100.0".parse().unwrap(),
+            24,
+            0,
+        )));
+        assert!(builder.message().edns.is_none());
     }
 
     #[test]
