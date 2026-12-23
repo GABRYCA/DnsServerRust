@@ -1036,8 +1036,7 @@ impl SsoConfig {
             return Some(metadata.to_owned());
         }
         let authority = self.authority.trim().trim_end_matches('/');
-        (!authority.is_empty())
-            .then(|| format!("{authority}/.well-known/openid-configuration"))
+        (!authority.is_empty()).then(|| format!("{authority}/.well-known/openid-configuration"))
     }
 }
 

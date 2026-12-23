@@ -769,12 +769,7 @@ impl AuthService {
 
     /// Enforce TOTP at login: a missing code when one is required is
     /// reported as [`Error::TotpRequired`] so the client can prompt.
-    fn check_totp(
-        &self,
-        user: &UserRecord,
-        code: Option<&str>,
-        key: &FailureKey,
-    ) -> Result<()> {
+    fn check_totp(&self, user: &UserRecord, code: Option<&str>, key: &FailureKey) -> Result<()> {
         if !user.totp_enabled {
             return Ok(());
         }
@@ -867,7 +862,11 @@ impl AuthService {
     }
 
     /// Run one LDAP authentication, hiding directory details from the caller.
-    async fn ldap_authenticate(&self, username: &str, password: &str) -> Result<crate::ldap::LdapUser> {
+    async fn ldap_authenticate(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<crate::ldap::LdapUser> {
         let authenticator = crate::ldap::LdapAuthenticator::new(&self.ldap)?;
         match authenticator.authenticate(username, password).await {
             Ok(info) => Ok(info),
@@ -1197,9 +1196,7 @@ impl AuthService {
             .totp_secret
             .as_deref()
             .and_then(totp::decode_secret)
-            .ok_or_else(|| {
-                Error::Auth("two-factor authentication was not initialized".into())
-            })?;
+            .ok_or_else(|| Error::Auth("two-factor authentication was not initialized".into()))?;
         let step = totp::verify_step(&secret, code, totp::unix_now())
             .ok_or_else(|| Error::Auth("invalid two-factor authentication code".into()))?;
         self.mutate(|file| {
@@ -1297,19 +1294,15 @@ impl AuthService {
     /// Identity claims handed over by the SSO callback.
     pub fn sso_provision(&self, identity: &SsoIdentity) -> Result<String> {
         let mapped = mapped_groups(&self.sso.group_map, &identity.groups);
-        let existing = self
-            .file
-            .read()
-            .ok()
-            .and_then(|file| {
-                file.users
-                    .iter()
-                    .find(|user| {
-                        user.user_type == UserType::Sso
-                            && user.sso_identifier.as_deref() == Some(identity.subject.as_str())
-                    })
-                    .cloned()
-            });
+        let existing = self.file.read().ok().and_then(|file| {
+            file.users
+                .iter()
+                .find(|user| {
+                    user.user_type == UserType::Sso
+                        && user.sso_identifier.as_deref() == Some(identity.subject.as_str())
+                })
+                .cloned()
+        });
         if let Some(user) = existing {
             if user.disabled {
                 return Err(Error::Auth("user account is disabled".into()));
@@ -1359,7 +1352,9 @@ impl AuthService {
         record.sso_identifier = Some(identity.subject.clone());
         self.mutate(|file| {
             if file.users.iter().any(|user| user.username == username) {
-                return Err(Error::Auth("no available local username for the SSO user".into()));
+                return Err(Error::Auth(
+                    "no available local username for the SSO user".into(),
+                ));
             }
             file.users.push(record);
             Ok(())
@@ -1482,7 +1477,10 @@ pub struct SsoIdentity {
 
 /// Map provider group names to local group names, preserving order and
 /// dropping duplicates and unknown targets.
-fn mapped_groups(map: &std::collections::BTreeMap<String, String>, remote: &[String]) -> Vec<String> {
+fn mapped_groups(
+    map: &std::collections::BTreeMap<String, String>,
+    remote: &[String],
+) -> Vec<String> {
     let mut groups: Vec<String> = Vec::new();
     for remote_group in remote {
         let Some(local) = map.get(remote_group) else {
@@ -1787,7 +1785,12 @@ mod tests {
         for _ in 0..MAX_FAILURES {
             assert!(service.login(None, "wrong", None, client).await.is_err());
         }
-        assert!(service.login(None, &admin_password, None, client).await.is_err());
+        assert!(
+            service
+                .login(None, &admin_password, None, client)
+                .await
+                .is_err()
+        );
         // Same account from another address is not locked.
         assert!(
             service
@@ -2023,7 +2026,11 @@ mod tests {
         let client: IpAddr = "192.0.2.1".parse().unwrap();
 
         let setup = service.initialize_totp("admin", "dns-server").unwrap();
-        assert!(setup.otpauth_uri.starts_with("otpauth://totp/dns-server:admin?"));
+        assert!(
+            setup
+                .otpauth_uri
+                .starts_with("otpauth://totp/dns-server:admin?")
+        );
         // Not enabled until a code is confirmed.
         assert_eq!(service.totp_status("admin"), Some(false));
         assert!(service.enable_totp("admin", "000000").is_err());
@@ -2038,7 +2045,10 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("two-factor"));
         // A missing code asks for one.
-        let error = service.login(None, &password, None, client).await.unwrap_err();
+        let error = service
+            .login(None, &password, None, client)
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::TotpRequired));
         // The next step's code works.
         let token = service
@@ -2067,10 +2077,7 @@ mod tests {
         let mut record = UserRecord::external("sso-user", UserType::Sso, vec![]);
         record.sso_identifier = Some("subject-1".into());
         reloaded
-            .replace_users(vec![
-                reloaded.export_users()[0].clone(),
-                record,
-            ])
+            .replace_users(vec![reloaded.export_users()[0].clone(), record])
             .unwrap();
         assert!(reloaded.initialize_totp("sso-user", "dns-server").is_err());
     }

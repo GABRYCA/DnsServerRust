@@ -13,7 +13,10 @@ fn prints_version() {
         .arg("version")
         .assert()
         .success()
-        .stdout(predicate::str::contains(concat!("tdns ", env!("CARGO_PKG_VERSION"))))
+        .stdout(predicate::str::contains(concat!(
+            "tdns ",
+            env!("CARGO_PKG_VERSION")
+        )))
         .stdout(predicate::str::contains("GPL-3.0"));
 }
 

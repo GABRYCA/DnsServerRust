@@ -48,7 +48,9 @@ pub fn decode_secret(secret: &str) -> Option<Vec<u8>> {
     if cleaned.is_empty() {
         return None;
     }
-    let bytes = data_encoding::BASE32_NOPAD.decode(cleaned.as_bytes()).ok()?;
+    let bytes = data_encoding::BASE32_NOPAD
+        .decode(cleaned.as_bytes())
+        .ok()?;
     (!bytes.is_empty()).then_some(bytes)
 }
 
@@ -169,13 +171,27 @@ mod tests {
         let bytes = decode_secret(&generate_secret()).unwrap();
         let now = 1_700_000_000;
         let code = format_code(totp_at(&bytes, now, DIGITS), DIGITS);
-        for bad in ["", "12345", "1234567", "abcdef", "12 456", &format!("{code} ")] {
+        for bad in [
+            "",
+            "12345",
+            "1234567",
+            "abcdef",
+            "12 456",
+            &format!("{code} "),
+        ] {
             if bad.trim() == code {
                 continue;
             }
             assert!(verify_step(&bytes, bad, now).is_none(), "{bad:?}");
         }
-        assert!(verify_step(&bytes, &format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000), now).is_none());
+        assert!(
+            verify_step(
+                &bytes,
+                &format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000),
+                now
+            )
+            .is_none()
+        );
     }
 
     #[test]
