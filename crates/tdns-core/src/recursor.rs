@@ -234,12 +234,11 @@ impl Recursor {
                         Box::pin(self.resolve_name(&target, RecordType::A, request, depth + 1))
                             .await
                     {
-                        addresses.extend(
-                            ns_response
-                                .answers
-                                .iter()
-                                .filter_map(|record| address_of(record, self.default_port)),
-                        );
+                        addresses.extend(addresses_for_name(
+                            &target,
+                            &ns_response.answers,
+                            self.default_port,
+                        ));
                     }
                 }
             }
@@ -410,6 +409,32 @@ fn address_of(record: &Record, port: u16) -> Option<SocketAddr> {
         RData::AAAA(address) => Some(SocketAddr::new(IpAddr::V6(address.0), port)),
         _ => None,
     }
+}
+
+/// Addresses for `name`, following any CNAME chain in `answers`.
+fn addresses_for_name(name: &Name, answers: &[Record], port: u16) -> Vec<SocketAddr> {
+    let mut current = name.canonical();
+    let mut seen = HashSet::new();
+    let mut addresses = Vec::new();
+    while seen.insert(current.clone()) {
+        let mut next = None;
+        for record in answers {
+            if record.name.canonical() != current {
+                continue;
+            }
+            if let Some(address) = address_of(record, port) {
+                addresses.push(address);
+            }
+            if let Some(target) = crate::util::cname_target(record) {
+                next = Some(target.canonical());
+            }
+        }
+        match next {
+            Some(target) => current = target,
+            None => break,
+        }
+    }
+    addresses
 }
 
 fn ns_target(record: &Record) -> Option<Name> {

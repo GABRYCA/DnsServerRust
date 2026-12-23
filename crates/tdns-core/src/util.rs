@@ -20,18 +20,29 @@ pub fn cname_target(record: &Record) -> Option<Name> {
 pub fn filter_answer_chain(qname: &Name, answers: impl IntoIterator<Item = Record>) -> Vec<Record> {
     let mut allowed = HashSet::new();
     allowed.insert(qname.canonical());
+    let mut remaining: Vec<Record> = answers.into_iter().collect();
     let mut kept = Vec::new();
-    for record in answers {
-        let owner = record.name.canonical();
-        if !allowed.contains(&owner) {
-            continue;
+
+    // Repeat until no new record becomes reachable: upstreams do not always
+    // order a CNAME before the records it points at.
+    loop {
+        let before = kept.len();
+        let mut index = 0;
+        while index < remaining.len() {
+            if allowed.contains(&remaining[index].name.canonical()) {
+                let record = remaining.remove(index);
+                if let Some(target) = cname_target(&record) {
+                    allowed.insert(target.canonical());
+                }
+                kept.push(record);
+            } else {
+                index += 1;
+            }
         }
-        if let Some(target) = cname_target(&record) {
-            allowed.insert(target.canonical());
+        if kept.len() == before {
+            return kept;
         }
-        kept.push(record);
     }
-    kept
 }
 
 /// Names referenced by the data of a record (for additional-section glue).
@@ -108,6 +119,23 @@ mod tests {
         ];
         let filtered = filter_answer_chain(&qname, answers);
         assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn chain_filter_is_order_independent() {
+        let qname = name("alias.example.com.");
+        // The target record arrives before the CNAME that makes it reachable.
+        let answers = vec![
+            rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            rr::cname(qname.clone(), 60, name("www.example.com.")),
+        ];
+        let filtered = filter_answer_chain(&qname, answers);
+        assert_eq!(filtered.len(), 2);
+        assert!(
+            filtered
+                .iter()
+                .any(|record| record.record_type() == RecordType::A)
+        );
     }
 
     #[test]

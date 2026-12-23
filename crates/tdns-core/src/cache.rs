@@ -188,8 +188,15 @@ impl DnsCache {
     }
 
     fn effective_ttl(&self, message: &Message) -> Option<u32> {
-        let positive =
-            message.metadata.response_code == ResponseCode::NoError && !message.answers.is_empty();
+        let qtype = message
+            .queries
+            .first()
+            .map(|question| question.query_type());
+        let has_final_answer = message.answers.iter().any(|record| {
+            record.record_type() != RecordType::CNAME
+                || matches!(qtype, Some(RecordType::CNAME | RecordType::ANY))
+        });
+        let positive = message.metadata.response_code == ResponseCode::NoError && has_final_answer;
         let raw = if positive {
             message
                 .answers
@@ -224,9 +231,29 @@ fn weigh(key: &CacheKey, entry: &Arc<CacheEntry>) -> u32 {
         .chain(message.authorities.iter())
         .chain(message.additionals.iter())
     {
-        size += 48 + record.name.len();
+        size += 32 + record.name.len() + rdata_weight(&record.data);
     }
     u32::try_from(size).unwrap_or(u32::MAX)
+}
+
+/// Conservative estimate of the encoded RDATA size. Unknown types fall back
+/// to a fixed allowance rather than pretending to be tiny.
+fn rdata_weight(data: &RData) -> usize {
+    if data.record_type().is_dnssec() {
+        return 128;
+    }
+    match data {
+        RData::A(_) => 4,
+        RData::AAAA(_) => 16,
+        RData::NS(ns) => ns.0.len(),
+        RData::CNAME(cname) => cname.0.len(),
+        RData::PTR(ptr) => ptr.0.len(),
+        RData::MX(mx) => 2 + mx.exchange.len(),
+        RData::SRV(srv) => 6 + srv.target.len(),
+        RData::SOA(soa) => soa.mname.len() + soa.rname.len() + 20,
+        RData::TXT(txt) => txt.txt_data.iter().map(|data| data.len() + 1).sum(),
+        _ => 64,
+    }
 }
 
 #[cfg(test)]

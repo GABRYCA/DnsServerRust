@@ -242,7 +242,7 @@ fn is_transient_socket_error(error: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
-    ) || matches!(error.raw_os_error(), Some(24 | 23)) // EMFILE / ENFILE
+    ) || matches!(error.raw_os_error(), Some(10024 | 24 | 23)) // WSAEMFILE / EMFILE / ENFILE
 }
 
 async fn udp_loop(control: Arc<ServerControl>, socket: Arc<UdpSocket>) -> Result<()> {
@@ -253,6 +253,7 @@ async fn udp_loop(control: Arc<ServerControl>, socket: Arc<UdpSocket>) -> Result
             Ok(value) => value,
             Err(error) if is_transient_socket_error(&error) => {
                 debug!(%error, "transient UDP receive error");
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -466,6 +467,13 @@ fn axfr_transfer(
         }
     };
 
+    let failure = || {
+        let mut response = Message::response(id, opcode);
+        response.add_query(question.clone());
+        response.metadata.response_code = ResponseCode::ServFail;
+        wire::encode(&response).ok()
+    };
+
     let mut messages = Vec::new();
     let mut current = Message::response(id, OpCode::Query);
     current.add_query(question.clone());
@@ -473,14 +481,23 @@ fn axfr_transfer(
     for record in &records {
         current.add_answer(record.clone());
         let encoded = wire::encode(&current).ok()?;
-        // Keep frames well below the 64 KiB TCP length limit even for zones
-        // with very large records.
-        if encoded.len() > 60_000 && current.answers.len() > 1 {
-            current.answers.pop();
-            messages.push(wire::encode(&current).ok()?);
-            current = Message::response(id, OpCode::Query);
-            current.metadata.authoritative = true;
-            current.add_answer(record.clone());
+        if encoded.len() > 60_000 {
+            if current.answers.len() == 1 {
+                if encoded.len() > 65_000 {
+                    warn!(%peer, %zone, "record too large for a DNS/TCP message");
+                    return Some(vec![failure()?]);
+                }
+            } else {
+                current.answers.pop();
+                messages.push(wire::encode(&current).ok()?);
+                current = Message::response(id, OpCode::Query);
+                current.metadata.authoritative = true;
+                current.add_answer(record.clone());
+                if wire::encode(&current).ok()?.len() > 65_000 {
+                    warn!(%peer, %zone, "record too large for a DNS/TCP message");
+                    return Some(vec![failure()?]);
+                }
+            }
         }
     }
     if !current.answers.is_empty() {
