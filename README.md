@@ -3,18 +3,20 @@
 [![CI](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml/badge.svg)](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
-[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)](Cargo.toml)
+[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](Cargo.toml)
 
 A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer),
 built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
-authoritative + recursive DNS server with a block-list engine, a response cache, a JSON API, a
-DNS-over-HTTPS endpoint and a small web console.
+authoritative + recursive DNS server with DNSSEC signing and validation, a block-list engine, a
+response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP server, encrypted
+transports (DoT/DoQ/DoH), a JSON API with RBAC, minimal clustering, a plugin-app trait system and a
+small web console.
 
-> **Status: 0.1.0, early but functional.** UDP/TCP DNS, authoritative zones, iterative recursion,
-> forwarding, caching, block lists, ACLs, zone transfers, the HTTP API/DoH/console and Linux/Docker
-> packaging work today and are covered by tests. DNSSEC validation/signing, encrypted DNS transports,
-> DHCP, clustering and the app/plugin system are still on the roadmap.
-> See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> **Status: 0.2.0.** The 0.1.0 roadmap is implemented and covered by 320+ tests: DNSSEC signing and
+> validation, DoT/DoQ, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
+> serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC, EDNS ECS, QNAME
+> minimisation and 0x20. Remaining gaps (DoH3 serving, NSEC3 signing, dynamic app loading,
+> catalog-zone clustering) are listed in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked automatically, see
 [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md)).
@@ -59,7 +61,7 @@ The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
 ### Ubuntu / Debian (including ARM64)
 
 ```sh
-VERSION=v0.1.0 sh scripts/install.sh
+VERSION=v0.2.0 sh scripts/install.sh
 systemctl enable --now tdns
 ```
 
@@ -72,17 +74,22 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | --- | --- |
 | Authoritative primary zones (BIND files, wildcards, CNAME chase, delegation + glue, NXDOMAIN/NODATA with SOA, ANY, DNSSEC passthrough/filtering) | Implemented |
 | UDP + TCP DNS, EDNS(0), truncation, IPv4/IPv6 listeners, AXFR with ACL | Implemented |
-| Iterative recursion from root hints (embedded hints, bailiwick filtering, loop/depth limits) | Implemented, no DNSSEC validation |
+| Iterative recursion from root hints (embedded hints, bailiwick filtering, loop/depth limits, DNSSEC validation, QNAME minimisation, 0x20) | Implemented |
 | Forwarding over UDP/TCP with TCP + EDNS fallback and upstream failover | Implemented |
 | Response cache: positive/negative, TTL ageing, DO/CD-aware keys, TTL clamping | Implemented |
 | Block lists: hosts/plain/wildcard/Adblock subset, allowlist, remote sources, hot reload | Implemented |
 | Recursion policy ACL and zone-transfer ACL | Implemented |
 | HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded web console | Implemented |
 | Argon2id admin auth, sessions, API token, login lockout | Implemented |
-| DNSSEC validation and zone signing | Roadmap (records pass through unchanged) |
-| DoT / DoQ / DoH3 | Roadmap |
-| Secondary/stub/forwarder zones, NOTIFY, IXFR, TSIG | Roadmap |
-| DHCP, clustering, app/plugin system | Roadmap |
+| DNSSEC signing (Ed25519/ECDSAP256, NSEC) and validation (chain + NSEC/NSEC3 proofs, AD bit) | Implemented |
+| DoT and DoQ | Implemented (DoH3 deferred: h3 stack is pre-1.0) |
+| Secondary/stub/forwarder zones, NOTIFY, IXFR, TSIG, dynamic updates (RFC 2136) | Implemented |
+| Serve-stale + prefetch, per-client-subnet QPM rate limiting | Implemented |
+| EDNS ECS, QNAME minimisation, 0x20 randomisation | Implemented |
+| DHCPv4 server (scopes, leases, DNS updates) + API | Implemented |
+| Multi-user RBAC (users/groups/sections, per-zone permissions) | Implemented |
+| Clustering (primary/secondary config sync) | Partial (no catalog zones; auth not synced) |
+| Plugin apps (builtin trait apps; no dynamic loading) | Partial |
 
 Full matrix: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
@@ -110,6 +117,8 @@ forwarders = []                       # e.g. ["9.9.9.9:53"]; empty = iterate fro
 enabled = true
 max_entries = 100000
 max_bytes = 268435456
+serve_stale = true              # RFC 8767, upstream defaults (259200s retention)
+prefetch_enabled = true
 
 [zones]
 dir = "data/zones"
@@ -120,6 +129,20 @@ allow_axfr_from = []                  # empty denies all transfers
 enabled = false
 files = []
 urls = []
+
+[transports]
+dot_enabled = false             # DNS-over-TLS on dot_listen (default 853/tcp, PEM cert/key)
+doq_enabled = false             # DNS-over-QUIC on doq_listen (default 853/udp, ALPN "doq")
+
+[dhcp]
+enabled = false                 # DHCPv4 scopes live under dhcp.scopes
+
+[cluster]
+enabled = false
+role = "primary"                # or "secondary" (requires primary_url)
+
+[apps]
+enabled = []                    # e.g. ["synthesizer", "query-logger"]
 
 [api]
 enabled = true
@@ -156,6 +179,12 @@ cookies or query-string tokens. Full reference with request/response examples:
 | POST | `/api/blocklist/reload` | Reload block lists |
 | POST/DELETE | `/api/auth/token` | Create / revoke the API token |
 | POST | `/api/auth/password` | Change the admin password |
+| GET/POST/DELETE | `/api/users…` | RBAC user management (Administration section) |
+| GET/POST | `/api/zones/{zone}/dnssec…` | DNSSEC signing status / sign / unsigned |
+| GET | `/api/dhcp/scopes`, `/api/dhcp/leases` | DHCP scopes and leases |
+| POST | `/api/dhcp/leases/release` | Release a DHCP lease |
+| GET | `/api/apps` | Loaded DNS apps |
+| GET/POST | `/api/cluster/…` | Cluster state / config transfer / notify (when enabled) |
 | GET | `/api/dnsClient/resolve?name=&type=` | Resolve through the server pipeline |
 | GET | `/metrics` | Prometheus metrics |
 | GET/POST | `/dns-query` | DNS-over-HTTPS (RFC 8484; no auth, recursion ACL applies) |
@@ -165,8 +194,9 @@ cookies or query-string tokens. Full reference with request/response examples:
 ```
 crates/
   tdns-proto   wire helpers over hickory-proto (request/response views, EDNS, truncation, TTL ageing)
-  tdns-core    engine: config, ACL, zones, cache, block list, forwarder, recursor, auth, stats,
-               pipeline, UDP/TCP server
+  tdns-core    engine: config, ACL, zones (+secondary/stub/forwarder, XFR, TSIG), DNSSEC
+               signing/validation, cache (serve-stale/prefetch), block list, forwarder, recursor,
+               DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server
   tdns-api     axum HTTP API, DoH, Prometheus endpoint and embedded dashboard
   tdns         the `tdns` CLI binary
 xtask          upstream synchronization and dev automation

@@ -11,6 +11,16 @@ tcp_idle_timeout_secs = 30
 max_udp_payload = 1232
 max_concurrent_queries = 4096
 query_timeout_ms = 10000
+# Per-client-subnet query-per-minute (QPM) rate limiting (upstream defaults:
+# 0.0.0.0/32:600, 0.0.0.0/24:6000, ::/128:600, ::/64:1200, ::/56:6000).
+# An empty qpm_limits list uses those built-in defaults; 0 per tuple is unlimited.
+qpm_enabled = true
+qpm_limits = []
+# qpm_limits = [
+#     { network = "203.0.113.0/24", udp_per_min = 60, tcp_per_min = 60 },
+# ]
+qpm_bypass = []
+qpm_sample_minutes = 5
 
 [recursion]
 mode = "allowOnlyForPrivateNetworks"
@@ -20,6 +30,21 @@ forwarder_protocol = "udp"
 timeout_ms = 2000
 retries = 2
 prefer_ipv6 = false
+# DNSSEC validation of iterative answers (route-signed zones get AD;
+# bogus answers fail with SERVFAIL). Trust anchors default to the two
+# built-in root DS records (key tags 20326 and 38696).
+dnssec_validation = true
+trust_anchors = []
+# trust_anchors = ["example.com. IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"]
+# EDNS Client Subnet (RFC 7871). Off by default; when enabled, upstream queries
+# carry ECS capped to /24 (IPv4) / /56 (IPv6).
+ecs_enabled = false
+ecs_ipv4_prefix = 24
+ecs_ipv6_prefix = 56
+ecs_ipv4_override = "192.0.2.1"
+ecs_ipv6_override = "2001:db8::1"
+qname_minimisation = true
+randomize_name = false
 
 [cache]
 enabled = true
@@ -28,12 +53,28 @@ max_bytes = 268435456
 min_ttl = 0
 max_ttl = 86400
 negative_ttl = 300
+# Serve-stale (RFC 8767) and prefetch, upstream defaults.
+serve_stale = true
+serve_stale_ttl_secs = 259200
+serve_stale_answer_ttl_secs = 30
+serve_stale_reset_ttl_secs = 30
+serve_stale_max_wait_ms = 1800
+prefetch_enabled = true
+prefetch_eligibility_secs = 2
+prefetch_trigger_secs = 9
 
 [zones]
 dir = "data/zones"
 auto_reload = true
 default_ttl = 300
 allow_axfr_from = []
+# Networks allowed to send RFC 2136 dynamic updates ([] denies all).
+allow_update_from = []
+# TSIG keys for zone transfers/updates. secret_base64 is the base64 HMAC secret.
+tsig_keys = []
+# tsig_keys = [
+#     { name = "xfr-key.", secret_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+# ]
 
 [blocklist]
 enabled = false
@@ -46,6 +87,59 @@ block_a = "0.0.0.0"
 block_aaaa = "::"
 refresh_interval_secs = 86400
 txt_report = false
+
+[dhcp]
+enabled = false
+scopes = []
+leases_file = "data/dhcp-leases.json"
+# scopes = [
+#     {
+#         name = "lan",
+#         enabled = true,
+#         bind = "192.168.1.1:67",
+#         starting_address = "192.168.1.100",
+#         ending_address = "192.168.1.200",
+#         subnet_mask = "255.255.255.0",
+#         lease_time_secs = 86400,
+#         domain_name = "lan.internal",
+#         dns_servers = ["192.168.1.1"],
+#         router = "192.168.1.1",
+#         domain_search_list = ["lan.internal"],
+#         exclusions = ["192.168.1.150"],
+#         reservations = { "aa:bb:cc:dd:ee:ff" = "192.168.1.10" },
+#         allow_only_reserved_leases = false,
+#         dns_updates = true,
+#         dns_ttl = 900,
+#     },
+# ]
+
+[transports]
+dot_enabled = false
+dot_listen = ["0.0.0.0:853", "[::]:853"]
+doq_enabled = false
+doq_listen = ["0.0.0.0:853", "[::]:853"]
+# DoH3 is accepted but not served yet (upstream parity pending HTTP/3 stack).
+doh3_enabled = false
+tls_certificate = "/etc/tdns/tls-cert.pem"
+tls_private_key = "/etc/tdns/tls-key.pem"
+
+[apps]
+enabled = []
+folder = "data/apps"
+configs = {}
+# configs = {
+#     synthesizer = '{"suffix":"synth.example.com","a":"192.0.2.1","ttl":60}',
+#     refuse-list = '{"names":["ads.example"]}',
+#     query-logger = '{"path":"data/query.log"}',
+# }
+
+[cluster]
+enabled = false
+role = "primary"
+primary_url = "https://dns-primary.example:5380"
+poll_interval_secs = 900
+heartbeat_interval_secs = 30
+api_token = "change-me"
 
 [api]
 enabled = true

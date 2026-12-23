@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.1.0** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.2.0** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.1.0` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.2.0` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -158,6 +158,21 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | POST | `/api/auth/password` | Yes | Change the admin password. |
 | GET | `/api/dnsClient/resolve` | Yes | Resolve a name through the server pipeline. |
 | GET | `/metrics` | Yes | Prometheus metrics. |
+| GET | `/api/zones/{zone}/dnssec` | Yes | DNSSEC signing status of a primary zone. |
+| POST | `/api/zones/{zone}/dnssec/sign` | Yes | Sign a primary zone (generates KSK/ZSK). |
+| POST | `/api/zones/{zone}/dnssec/unsigned` | Yes | Remove DNSSEC signing and delete keys. |
+| GET | `/api/users` | Yes | List API users (Administration section). |
+| POST | `/api/users` | Yes | Create a user. |
+| DELETE | `/api/users/{username}` | Yes | Delete a user. |
+| POST | `/api/users/{username}/password` | Yes | Set a user's password. |
+| POST | `/api/users/{username}/groups` | Yes | Set a user's group memberships. |
+| GET | `/api/dhcp/scopes` | Yes | DHCP scopes from configuration. |
+| GET | `/api/dhcp/leases` | Yes | Active DHCP leases. |
+| POST | `/api/dhcp/leases/release` | Yes | Release a lease by client key. |
+| GET | `/api/apps` | Yes | Loaded DNS apps. |
+| GET | `/api/cluster/state` | Cluster only | Cluster role, config hash (ETag), zone count. |
+| GET | `/api/cluster/transferConfig` | Cluster only | Configuration snapshot for secondaries. |
+| POST | `/api/cluster/notify` | Cluster only | Wake a secondary's sync loop. |
 
 `{zone}` is a DNS zone name, for example `example.com` or `example.com.`; a missing trailing dot is
 added automatically. All zone file paths are relative to `zones.dir`.
@@ -174,7 +189,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{ "status": "ok", "version": "0.1.0", "uptime_secs": 1234 }
+{ "status": "ok", "version": "0.2.0", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -316,7 +331,7 @@ A summary of the running server.
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -512,7 +527,8 @@ Lists loaded zones, sorted by name.
 ]
 ```
 
-`kind` is always `primary` (only primary zones exist in 0.1.0).
+`kind` is one of `primary`, `secondary`, `stub` or `forwarder` (see `POST /api/zones`). Primary
+zone summaries also carry `dnssec_status` (`unsigned` or `signed-nsec`).
 
 ### `POST /api/zones`
 
@@ -523,6 +539,31 @@ Request:
 ```json
 { "name": "example.com" }
 ```
+
+Non-primary kinds are selected with extra fields (all optional, defaults preserve primary
+behaviour):
+
+```json
+{
+  "name": "example.com",
+  "kind": "secondary",
+  "primaries": ["192.0.2.53:53"],
+  "tsig_key": "xfr-key",
+  "xfr_tsig_keys": ["secondary-key"]
+}
+```
+
+- `kind: "secondary"` — `primaries` (required, non-empty `ip:port` list) are the transfer
+  sources; `tsig_key` optionally names a `zones.tsig_keys` entry used to sign transfers.
+  `xfr_tsig_keys` lists key names accepted from downstream secondaries (empty = ACL only).
+- `kind: "stub"` — `primaries` are the stub name servers; queries are resolved iteratively
+  starting from them.
+- `kind: "forwarder"` — `forwarder_targets: [{ "socket": "192.0.2.53:53", "protocol": "udp" }]`
+  (non-empty) receive matching queries as conditional forwarders.
+
+Zone kind and options persist in a `<zone-file>.meta.json` sidecar next to the zone file. A zone
+file without a sidecar loads as a primary zone, so dropping `*.zone` files into `zones.dir` keeps
+working. Errors: `400` for an invalid name/kind/options or a zone that already exists.
 
 Success (`200`) returns the zone summary:
 
@@ -714,6 +755,98 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 - The recursion ACL applies to the client IP, exactly as for DoH: a recursive lookup from a
   disallowed client returns `REFUSED` (authoritative answers are unaffected).
 - Errors: `400` for an empty/invalid `name` or an unknown `type`.
+
+## DNSSEC signing
+
+Only primary zones can be signed. Private keys are generated on first sign, stored as PKCS#8 DER
+under `<zones.dir>/dnssec/<zone>/` (never in zone files or API responses), and reused across
+restarts; zones are re-signed automatically after every mutation while signed. Signed records
+(DNSKEY/RRSIG/NSEC) are served when the client sends DO=1 or asks for a DNSSEC type, and are
+included in AXFR transfers. Algorithms: `ed25519` (default) and `ecdsa-p256`.
+
+### `GET /api/zones/{zone}/dnssec`
+
+Returns `{ "status": "unsigned" }` or
+`{ "status": "signed-nsec", "algorithm": "ed25519", "ksk_keytag": 12345, "zsk_keytag": 23456 }`.
+
+### `POST /api/zones/{zone}/dnssec/sign`
+
+Request: `{ "algorithm": "ed25519" }` (`algorithm` optional). Idempotent for the same algorithm;
+signing an already-signed zone with the other algorithm returns `409`. Non-primary zones return
+`400`.
+
+### `POST /api/zones/{zone}/dnssec/unsigned`
+
+Removes the signing overlay **and deletes the private keys** (irreversible).
+
+## Users and RBAC
+
+The single hardcoded admin from 0.1.0 is now a user model: users belong to groups
+(`Administrators`, `DNS Administrators`, `DHCP Administrators`, `Everyone` — seeded, immutable
+names) and permissions are per-section flags (View/Modify/Delete) over the sections Dashboard,
+Zones, Cache, Allowed, Blocked, Apps, DnsClient, Settings, DhcpServer, Administration, Logs.
+Zones additionally support per-zone sub-item permissions. The legacy single API token principal
+keeps full access. Existing auth files (v1) migrate automatically: the old admin password hash
+becomes user `admin` in `Administrators`.
+
+`POST /api/login` accepts `{ "username": "alice", "password": "..." }`; `username` is optional
+and defaults to `admin`, so 0.1.0 clients keep working.
+
+### `GET /api/users` / `POST /api/users`
+
+Administration-gated (View / Modify). Creation body: `{ "username": "alice", "password": "........", "groups": ["Everyone"], "disabled": false }`
+(password ≥ 8 chars; usernames are 1–64 chars of `[a-z0-9._-]`, case-insensitive). Responses
+never contain password hashes.
+
+### `DELETE /api/users/{username}`
+
+Refuses to delete the last administrator or yourself. `POST /api/users/{username}/password`
+(`{ "password": "..." }`) and `POST /api/users/{username}/groups` (`{ "groups": [...] }`) follow
+the same gating. Unknown group names are rejected with `400`.
+
+## DHCP
+
+### `GET /api/dhcp/scopes`
+
+DhcpServer/View. Returns `{ "enabled": bool, "scopes": [...] }` from configuration (scopes are
+listed even while the DHCP server is disabled).
+
+### `GET /api/dhcp/leases`
+
+DhcpServer/View. Returns `{ "leases": [{ "client_key", "mac", "ip", "hostname", "expires_unix" }] }`;
+an empty list when no DHCP server is running.
+
+### `POST /api/dhcp/leases/release`
+
+DhcpServer/Modify. Body `{ "client_key": "..." }`. `200 { "released": true }`, `404` for an
+unknown key, `503` when no DHCP server is running.
+
+## Apps
+
+### `GET /api/apps`
+
+Apps/View. Lists the loaded in-process DNS apps (`[{ "name", "preference" }]`). Apps are enabled
+in configuration (`[apps]`); there is no runtime upload/reload in 0.2.0.
+
+## Clustering
+
+Cluster routes exist only when `[cluster] enabled = true`. They accept the shared cluster
+`api_token` bearer or a sufficiently privileged session/API-token principal.
+
+### `GET /api/cluster/state`
+
+Returns `{ "role", "config_hash", "zone_count", "exported_unix" }` with an `ETag` carrying the
+config hash; a matching `If-None-Match` returns `304`.
+
+### `GET /api/cluster/transferConfig`
+
+Returns the configuration snapshot (zones with text + metadata, global settings, TSIG keys) that
+secondaries apply. Auth files, the cluster section itself and DHCP scopes are not included.
+
+### `POST /api/cluster/notify`
+
+On a secondary: wakes the sync loop for an immediate poll (`200 { "notified": true }`). On a
+primary: `409`.
 
 ## Security notes
 

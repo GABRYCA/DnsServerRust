@@ -296,7 +296,7 @@ sudo VERSION=v0.2.0 sh install.sh
 sudo systemctl restart tdns
 
 # Roll back
-sudo VERSION=v0.1.0 sh install.sh
+sudo VERSION=v0.2.0 sh install.sh
 sudo systemctl restart tdns
 ```
 
@@ -319,7 +319,7 @@ docker compose up -d
 ```
 
 Roll back by pinning an older tag in `docker-compose.yml` (or `docker run`),
-for example `ghcr.io/gabryca/dnsserverrust:0.1.0`, and running
+for example `ghcr.io/gabryca/dnsserverrust:0.2.0`, and running
 `docker compose up -d` again. The `tdns-data` volume is untouched.
 
 ### Manual backup/restore

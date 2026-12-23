@@ -6,6 +6,88 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+Technitium parity release: this closes most of the 0.1.0 roadmap against
+upstream Technitium DNS Server 15.6.2. Remaining known gaps are tracked in
+`docs/COMPATIBILITY.md` (DoH3 serving, NSEC3 signing, dynamic app loading,
+catalog-zone clustering, LDAP/SSO).
+
+### Added
+
+- DNSSEC signing of primary zones: Ed25519/ECDSAP256 KSK+ZSK generated with
+  aws-lc-rs, PKCS#8 keys stored under `zones.dir/dnssec/<zone>/`, RRSIG +
+  NSEC overlay (never written into zone text), re-signing on every mutation
+  and reload, `GET/POST /api/zones/{zone}/dnssec[/sign|/unsigned]`.
+- DNSSEC validation in the iterative recursor: DS→DNSKEY→RRSIG chain per zone
+  cut, NSEC/NSEC3 denial-of-existence proofs, KeyTrap-style caps (key-tag
+  collisions, crypto failures, 100-query budget), built-in root anchors
+  (20326/38696) plus custom `recursion.trust_anchors`, locally signed zones
+  injected as anchors. AD is set only for fully validated answers; bogus
+  answers fail with SERVFAIL; CD bypasses validation.
+- Encrypted transports: DNS-over-TLS on `[transports] dot_listen` (default
+  853/tcp, rustls, PEM certificate/key — upstream uses PKCS#12) and
+  DNS-over-QUIC (853/udp, quinn, ALPN `doq`, RFC 9250 framing) sharing the
+  TCP connection/QPM/AXFR machinery. `doh3_enabled` is accepted in config
+  but not served yet.
+- Secondary, stub and forwarder (conditional forwarding) zones with
+  `<zone>.meta.json` sidecars; secondary refresh (IXFR-first, AXFR fallback,
+  SOA refresh/retry/expire floored at 300s), stub iterative resolution from
+  stub name servers, signed zones transfer DNSKEY/RRSIG/NSEC over AXFR and
+  secondaries keep transferred signatures across restarts.
+- NOTIFY: debounced sending after primary commits and secondary refreshes;
+  receiving gated to secondaries' primaries/AXFR ACL with serial comparison
+  and TSIG verification when present.
+- IXFR serving from an in-memory diff-history ring (RFC 1995 framing);
+  signed zones fall back to AXFR for IXFR.
+- TSIG (RFC 8945, HMAC-SHA256 via hickory) for zone transfers and dynamic
+  updates: `zones.tsig_keys` config, per-zone `xfr_tsig_keys` /
+  `update_tsig_keys`, chained response signing, NOTAUTH on bad MAC.
+- Dynamic updates (RFC 2136) for primary zones: full prerequisite matrix,
+  add/delete RR/RRset/name, apex protections, deny-by-default ACL+TSIG
+  authorization (`zones.allow_update_from`, per-zone meta ACL), single
+  serial bump with NOTIFY and re-signing.
+- Multi-user RBAC: users/groups, 11 permission sections × View/Modify/Delete,
+  per-zone sub-item permissions, optional `username` on login (defaults to
+  `admin`), AuthFile v1→v2 migration, `/api/users` CRUD, per-route API
+  gating with 403s. Seeded groups match upstream names/grants.
+- Cache serve-stale (RFC 8767 defaults: 259200s retention, answer TTL 30,
+  reset TTL 30, 1800ms max wait) and prefetch (trigger 9s / eligibility 2s)
+  with singleflight background refresh.
+- Per-client-subnet QPM rate limiting (upstream table: v4 /32:600, /24:6000;
+  v6 /128:600, /64:1200, /56:6000 per minute): UDP TC-slip/drop, TCP refuse,
+  DoH HTTP 429, now also covering zone transfers; Prometheus counters.
+- DHCPv4 server: scopes, DISCOVER→OFFER / REQUEST→ACK-NAK / RELEASE /
+  DECLINE, reservations, exclusions, allow-only-reserved mode, lease
+  persistence, DNS A/PTR publication (TTL 900), and
+  `GET /api/dhcp/scopes`, `GET /api/dhcp/leases`,
+  `POST /api/dhcp/leases/release`.
+- EDNS Client Subnet (RFC 7871, off by default) with ECS-partitioned cache
+  keys and response echo; QNAME minimisation (RFC 9156, on by default);
+  0x20 name randomisation with strict-case response validation.
+- Minimal clustering: primary/secondary roles, `GET /api/cluster/state`
+  (ETag/304), `GET /api/cluster/transferConfig` snapshot sync of zones and
+  settings to secondaries (auth and DHCP scopes intentionally excluded),
+  poll/heartbeat loop and notify receiver.
+- Plugin apps: `DnsApp` trait mirroring upstream hooks (request controller,
+  authoritative handler, blocking handler, post-processor, query logger)
+  with panic isolation; builtin `synthesizer`, `refuse-list` and
+  `query-logger` apps; `[apps]` config; `GET /api/apps`. Dynamic assembly
+  loading is reserved (no stable Rust ABI) — see COMPATIBILITY.
+
+### Security
+
+- Recursion still defaults to private networks; zone transfers remain
+  ACL-gated and can additionally require TSIG. Dynamic updates deny by
+  default. DNSSEC private keys are never returned by the API or written to
+  zone files; `unsigned` deletes them irreversibly.
+- Query paths are bounded by the new QPM limiter on UDP/TCP/DoT/DoQ/DoH and
+  zone transfers.
+- Cluster `api_token` and TSIG secrets live in the config file: restrict its
+  permissions and prefer environment overrides (`TDNS_CLUSTER_API_TOKEN`).
+
+[0.2.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.2.0
+
 ## [0.1.0] - 2026-12-22
 
 ### Added
@@ -73,5 +155,5 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.2.0...HEAD
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0
