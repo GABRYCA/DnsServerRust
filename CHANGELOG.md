@@ -6,6 +6,31 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+Clustering milestone completed - promotion/step-down, DNSSEC key transfer and push-based
+sync - plus a hot-path performance pass on the UDP query path.
+
+### Added
+
+- Cluster promotion and step-down: `POST /api/cluster/promote` (final sync unless
+  forced, catalog zone and members converted to primary zones, former primary asked
+  to step down), `POST /api/cluster/stepDown`, `POST /api/cluster/updatePrimary`,
+  `GET /api/cluster/status`, and `notify` accepting a new `primary_url`.
+- Durable cluster state (`cluster.state_file`, default `data/cluster-state.json`)
+  that records a promotion or step-down and overrides `[cluster] role` and
+  `primary_url` at startup; the role is applied at runtime (read-only enforcement,
+  sync supervisor) without a restart.
+- Cluster snapshot v3 carries DNSSEC signing key material, so a promoted secondary
+  can sign the zones it now serves.
+- Debounced primary-side push: zone changes notify `cluster.secondary_urls`
+  immediately instead of waiting for the next poll.
+- New cluster settings `state_file`, `self_url` and `secondary_urls`.
+- End-to-end performance comparison against Technitium DNS Server 15.6.2
+  (dnsperf, identical zones and feature settings) recorded in
+  `docs/PERFORMANCE.md`: comparable throughput, 6-10x lower average latency at
+  equal offered load, and a lower idle memory footprint.
+
 ### Changed
 
 - UDP hot path: allocation-free `Name` canonicalization (already-lowercase
@@ -23,13 +48,6 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no longer stalls a receive loop for 10 ms.
 - QPM limiter: the state mutex is taken once per query instead of once per
   matching rule, and the wall clock is not read when the limiter is disabled.
-
-### Added
-
-- End-to-end performance comparison against Technitium DNS Server 15.6.2
-  (dnsperf, identical zones and feature settings) recorded in
-  `docs/PERFORMANCE.md`: comparable throughput, 6-10x lower average latency at
-  equal offered load, and a lower idle memory footprint.
 
 ## [0.4.0] - 2026-12-23
 
@@ -279,7 +297,8 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.5.0
 [0.4.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.4.0
 [0.3.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.3.0
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.4.0** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.5.0** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.4.0` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.5.0` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -184,8 +184,12 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | POST | `/api/dhcp/leases/release` | Yes | Release a lease by client key. |
 | GET | `/api/apps` | Yes | Loaded DNS apps. |
 | GET | `/api/cluster/state` | Cluster only | Cluster role, config hash (ETag), zone count. |
+| GET | `/api/cluster/status` | Cluster only | Runtime role, primary URL, last sync/error, generation. |
 | GET | `/api/cluster/transferConfig` | Cluster only | Configuration snapshot for secondaries. |
-| POST | `/api/cluster/notify` | Cluster only | Wake a secondary's sync loop. |
+| POST | `/api/cluster/promote` | Cluster only | Promote this secondary to primary. |
+| POST | `/api/cluster/notify` | Cluster only | Wake a secondary's sync loop (optionally repoint it). |
+| POST | `/api/cluster/stepDown` | Cluster only | Demote this primary and point it at another primary. |
+| POST | `/api/cluster/updatePrimary` | Cluster only | Point a secondary at another primary URL. |
 
 `{zone}` is a DNS zone name, for example `example.com` or `example.com.`; a missing trailing dot is
 added automatically. All zone file paths are relative to `zones.dir`.
@@ -202,7 +206,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{ "status": "ok", "version": "0.4.0", "uptime_secs": 1234 }
+{ "status": "ok", "version": "0.5.0", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -413,7 +417,7 @@ A summary of the running server.
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -974,25 +978,54 @@ Cluster routes exist only when `[cluster] enabled = true`. They accept the share
 `cluster.zone_sync = "catalog"` zones replicate through an RFC 9432 catalog zone instead of the
 snapshot; the catalog and its members are ordinary zones, managed through the zone routes. On a
 secondary with `cluster.secondary_read_only` (the default), mutating API calls return `409`
-except `/api/logout`, `/api/auth/token` and `/api/auth/password`.
+except node-local auth routes and `/api/cluster/promote`.
+
+The role and primary URL in force come from the runtime cluster state, seeded by
+`cluster.state_file` (default `data/cluster-state.json`) when it exists - it overrides
+`[cluster] role` and `primary_url` from the configuration file, so a promotion or step-down
+survives a restart. `GET /api/cluster/status` shows all of it.
 
 ### `GET /api/cluster/state`
 
 Returns `{ "role", "config_hash", "zone_count", "exported_unix" }` with an `ETag` carrying the
 config hash; a matching `If-None-Match` returns `304`.
 
+### `GET /api/cluster/status`
+
+Returns `{ "role", "primary_url", "cluster_domain", "self_url", "last_sync_unix", "last_error",
+"generation" }` for the role and primary URL currently in force.
+
 ### `GET /api/cluster/transferConfig`
 
-Returns the configuration snapshot (v2: zones with text + metadata, global settings, AXFR/UPDATE
-ACLs, TSIG keys and the API user table) that secondaries apply. Sessions, the API token, the
-cluster section itself and DHCP scopes are not included. The snapshot carries credential material
-(password hashes, TOTP secrets, TSIG secrets): keep the cluster link authenticated and, ideally,
-behind TLS.
+Returns the configuration snapshot (v3: zones with text, metadata and DNSSEC signing key files,
+global settings, AXFR/UPDATE ACLs, TSIG keys and the API user table) that secondaries apply.
+Sessions, the API token, the cluster section itself and DHCP scopes are not included. The
+snapshot carries credential material (password hashes, TOTP secrets, TSIG secrets, DNSSEC
+private keys): keep the cluster link authenticated and, ideally, behind TLS.
+
+### `POST /api/cluster/promote`
+
+Administration modify. On a secondary: pulls a final snapshot (unless `{ "force": true }`),
+persists the primary role, converts catalog-mode catalog and member zones to primary zones and
+best-effort asks the former primary to step down. Returns the new status. `409` when the final
+sync fails (unless forced) or the node is not a secondary.
 
 ### `POST /api/cluster/notify`
 
-On a secondary: wakes the sync loop for an immediate poll (`200 { "notified": true }`). On a
-primary: `409`.
+On a secondary: wakes the sync loop for an immediate poll (`200 { "notified": true }`). An
+optional `{ "primary_url": "http://..." }` body first repoints the node (like `updatePrimary`).
+On a primary: `409`.
+
+### `POST /api/cluster/stepDown`
+
+Body `{ "primary_url": "http://..." }`. Cluster token or Administration modify. On a primary:
+demotes it to a secondary of the given primary, persists the state and tells every
+`cluster.secondary_urls` peer the new primary.
+
+### `POST /api/cluster/updatePrimary`
+
+Body `{ "primary_url": "http://..." }`. Cluster token or Administration modify. On a secondary:
+repoints it at another primary URL, persists the state and wakes the sync loop.
 
 ## Security notes
 

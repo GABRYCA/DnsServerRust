@@ -9,25 +9,71 @@ has been measured so far and how to reproduce it.
 `crates/tdns-core/benches/hot_paths.rs` benchmarks the hot-path building
 blocks with [Criterion](https://bheisler.github.io/criterion.rs/).
 
-Environment for the numbers below (2026-12-22):
+Environment for the numbers below (2026-12-23):
 
-- Windows 11, Intel Core i5-14600K, 32 GiB RAM
+- Windows 11, Intel Core i5-14600K (14 cores / 20 threads), 32 GiB RAM
 - Rust 1.100.1, `bench` profile (release + thin LTO + debug info)
 - `cargo bench -p tdns-core --bench hot_paths -- --quick`
 
 | Benchmark | Time (median) |
 | --- | --- |
-| Authoritative zone lookup, A hit | ~1.31 µs |
-| Authoritative zone lookup, MX (NODATA) | ~1.33 µs |
-| Block-list check, blocked suffix | ~2.06 µs |
-| Block-list check, allowed name | ~1.63 µs |
-| DNS wire decode (query) | ~131 ns |
-| DNS wire encode (query) | ~244 ns |
+| Authoritative zone lookup, A hit | ~284 ns |
+| Authoritative zone lookup, MX (NODATA) | ~307 ns |
+| Authoritative zone lookup, A hit, 1000 zones | ~483 ns |
+| Full UDP packet handling (decode + resolve + encode), authoritative A | ~1.38 µs |
+| QPM limiter check, default limits | ~99 ns |
+| Block-list check, blocked suffix | ~1.21 µs |
+| Block-list check, allowed name | ~958 ns |
+| DNS wire decode (query) | ~137 ns |
+| DNS wire encode (query) | ~235 ns |
 
-`--quick` mode is indicative rather than statistically rigorous; run without
-it for confidence intervals and outlier analysis. Block-list matching currently
-builds suffix strings per lookup and is the first candidate for optimisation
-(reversed-label trie) if a profile shows it matters.
+Before the 0.5.0 hot-path pass the same benchmarks measured ~1.31 µs for an A
+hit and ~1.33 µs for MX NODATA; the 1000-zone lookup took ~140 µs because it
+scanned every zone. `--quick` mode is indicative rather than statistically
+rigorous; run without it for confidence intervals and outlier analysis.
+
+### What 0.5.0 changed on the hot path
+
+- `Name` canonicalization clones already-lowercase names (the usual case)
+  instead of rebuilding the name label by label, and subdomain checks use
+  hickory's allocation-free comparison.
+- The built-in zones (`localhost`, `invalid`, `onion`, `local`) are matched on
+  the last label instead of being parsed per query.
+- A zone lookup canonicalizes once, skips the delegation and APP-record
+  ancestor walks when the zone has neither, and finds the longest-suffix zone
+  by walking ancestors (O(labels)) instead of scanning every zone.
+- Response materialization moves the record sections instead of cloning them.
+- The UDP receive loop drains a batch of datagrams per wakeup and answers a
+  query that never waits inline: only genuinely pending work is spawned, so
+  the common authoritative or cache-hit query avoids a task allocation and a
+  scheduler round trip. Sockets use the upstream 2 MiB datagram buffers.
+
+## In-process UDP benchmark
+
+`crates/tdns-core/examples/udp_bench.rs` starts the real server in-process and
+drives it from pipelined UDP clients:
+
+```sh
+cargo run --release -p tdns-core --example udp_bench -- \
+    --records 10000 --clients 64 --outstanding 32 --seconds 5
+```
+
+It is a loopback measurement on one machine where clients and server share the
+same runtime and CPU, so it is client-bound (a trivial UDP echo server reaches
+the same order of magnitude): use it for relative comparisons, not as an
+absolute ceiling. Measured on the environment above, 10 000-record zone,
+64 clients x 32 outstanding:
+
+| Metric | Before 0.5.0 | After 0.5.0 |
+| --- | --- | --- |
+| Throughput | ~707k QPS (618-712k) | ~736k QPS (730-744k) |
+| p50 latency | 2.56 ms | 2.56 ms |
+| p99 latency | 7.17 ms | 4.10 ms |
+| Max latency | 0.45-2.6 s | 10-13 ms |
+
+The throughput difference is small (the harness is the bottleneck), but tail
+latency is where the UDP changes show: multi-second outliers are gone.
+
 
 ## What the architecture does for performance
 
@@ -44,6 +90,10 @@ builds suffix strings per lookup and is the first candidate for optimisation
   parsing.
 
 ## End-to-end comparison against Technitium DNS Server
+
+> This comparison was measured on 0.4.0, before the 0.5.0 UDP hot-path pass;
+> the in-process numbers above are the post-change measurement. A rerun of the
+> containerized comparison is listed as follow-up work.
 
 Measured on 2026-12-23 against the official upstream image
 (`technitium/dns-server:15.6.2`, the version this project targets) with
