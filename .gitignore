@@ -14,6 +14,9 @@ admin.json
 *.pem
 *.pfx
 
+# Local Docker Hub publisher (machine-specific defaults, see build.ps1)
+/build.ps1
+
 # IDE / OS
 .idea/
 .vs/

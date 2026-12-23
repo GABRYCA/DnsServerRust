@@ -262,6 +262,14 @@ allow_signup_only_for_mapped_users = true
 The image supports `linux/amd64` and `linux/arm64`, runs as uid/gid `10001` and
 exposes 53/udp, 53/tcp and 5380/tcp.
 
+Images are published to GHCR by the release workflow (`ghcr.io/gabryca/dnsserverrust`,
+tagged `latest` and with the git tag, e.g. `v0.4.0`). A Docker Hub mirror is optional:
+set the repository variable `DOCKERHUB_ENABLED=true` and the `DOCKERHUB_TOKEN` secret
+(`DOCKERHUB_USERNAME` defaults to `anonymousgca`) to also push
+`docker.io/<user>/dnsserverrust` on every release. Locally, an uncommitted
+`build.ps1` at the repository root does the same from Windows (`.\build.ps1`,
+`-Check`, `-Load` for a local single-arch test, `-Force` to republish a tag).
+
 ### Compose
 
 ```sh

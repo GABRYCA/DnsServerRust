@@ -195,3 +195,50 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: true
           sbom: true
+
+  dockerhub:
+    name: Docker Hub mirror (optional)
+    needs: [build, release]
+    # Off by default. To publish to Docker Hub as well as GHCR, set the
+    # repository variable DOCKERHUB_ENABLED=true and the DOCKERHUB_TOKEN
+    # secret (DOCKERHUB_USERNAME defaults to "anonymousgca"). The build cache
+    # of the GHCR job is reused, so this is mostly a push.
+    if: ${{ vars.DOCKERHUB_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME || 'anonymousgca' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: docker.io/${{ vars.DOCKERHUB_USERNAME || 'anonymousgca' }}/dnsserverrust
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
