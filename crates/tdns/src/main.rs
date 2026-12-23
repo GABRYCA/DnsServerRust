@@ -60,6 +60,10 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    // The dependency graph compiles two rustls crypto providers (see
+    // `tdns_core::util::install_crypto_provider`); pick ours before any TLS
+    // code (LDAP, DoT/DoQ/DoH3, HTTPS clients) can run.
+    tdns_core::util::install_crypto_provider();
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

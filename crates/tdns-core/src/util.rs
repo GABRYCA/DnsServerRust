@@ -1,11 +1,28 @@
 //! Shared response-sanitisation helpers.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use tdns_proto::{
     dns::{Message, Name, RData, Record, RecordType},
     name::NameExt,
 };
+
+/// Install the aws-lc-rs rustls crypto provider once per process and return
+/// the process provider.
+///
+/// The dependency graph can compile both rustls providers (aws-lc-rs through
+/// this workspace's rustls/quinn/hickory stack, ring through third-party
+/// crates such as the OIDC client), and rustls panics when it has to pick one
+/// implicitly. Installing explicitly makes the choice deterministic; an
+/// install from an earlier call wins and is reused.
+pub fn install_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    match rustls::crypto::CryptoProvider::install_default((*provider).clone()) {
+        Ok(()) => provider,
+        Err(installed) => installed,
+    }
+}
 
 /// Target of a CNAME record.
 pub fn cname_target(record: &Record) -> Option<Name> {

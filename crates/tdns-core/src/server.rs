@@ -422,18 +422,9 @@ pub fn load_tls_server_config(
 }
 
 /// Install the aws-lc-rs rustls crypto provider once per process and return
-/// the process provider.
-///
-/// The dependency graph can compile both rustls providers in (aws-lc-rs via
-/// hickory/reqwest, ring via other crates), and rustls panics when it cannot
-/// pick one. Installing explicitly makes the choice deterministic; an install
-/// from another thread/earlier call wins and is reused.
+/// the process provider (see [`crate::util::install_crypto_provider`]).
 fn install_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    match rustls::crypto::CryptoProvider::install_default((*provider).clone()) {
-        Ok(()) => provider,
-        Err(installed) => installed,
-    }
+    crate::util::install_crypto_provider()
 }
 
 /// Build the QUIC server configuration for DoQ.
