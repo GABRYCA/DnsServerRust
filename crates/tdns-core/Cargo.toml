@@ -19,6 +19,7 @@ hex = "0.4.3"
 hickory-proto = "0.26.4"
 hmac = "0.13.0"
 ipnet = "2.12.3"
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 libloading = "0.8.9"
 moka = { version = "0.12.16", features = ["future"] }
 quinn = { workspace = true }

@@ -19,6 +19,8 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 hex = "0.4.3"
 http = "1"
+openidconnect = "4.1.0"
+qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
 quinn = { workspace = true }
 rustls = { workspace = true }
 serde = { version = "1.0.230", features = ["derive"] }

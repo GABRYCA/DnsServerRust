@@ -134,9 +134,19 @@ pub async fn initialize_two_factor(
         .control()
         .auth()
         .initialize_totp(principal.username(), &issuer)?;
+    // Render the otpauth URI as an SVG QR code the console can display
+    // inline (no external image service, no client-side QR library).
+    let qr_svg = qrcode::QrCode::new(setup.otpauth_uri.as_bytes())
+        .ok()
+        .map(|code| {
+            code.render::<qrcode::render::svg::Color>()
+                .min_dimensions(180, 180)
+                .build()
+        });
     Ok(Json(json!({
         "secret": setup.secret,
         "otpauthUri": setup.otpauth_uri,
+        "qrSvg": qr_svg,
     })))
 }
 
