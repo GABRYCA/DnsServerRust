@@ -196,6 +196,9 @@ pub struct DiffSeq {
     pub deletes: Vec<Record>,
     pub adds: Vec<Record>,
     pub created: Instant,
+    /// Wall-clock creation time, persisted in the IXFR journal across
+    /// restarts (`created` is monotonic and cannot be stored).
+    pub created_unix: u64,
 }
 
 /// Public description of a loaded zone.
@@ -576,7 +579,7 @@ impl Zone {
             last_success,
             last_serial: meta.last_serial.unwrap_or(data.serial),
         };
-        Ok(Self {
+        let zone = Self {
             origin,
             meta,
             file,
@@ -587,7 +590,11 @@ impl Zone {
             stub_servers: Arc::new(RwLock::new(stub_servers)),
             history: Arc::new(Mutex::new(Vec::new())),
             notify_tx: Arc::new(RwLock::new(None)),
-        })
+        };
+        // Primary zones replay their IXFR journal so a restart does not force
+        // every IXFR client back to AXFR.
+        zone.load_history_journal();
+        Ok(zone)
     }
 
     /// A replacement handle with `meta`, sharing every mutable part of this
@@ -1638,6 +1645,7 @@ impl Zone {
         let Ok(mut history) = self.history.lock() else {
             return;
         };
+        let before = history.len();
         history.push(DiffSeq {
             from,
             to,
@@ -1646,11 +1654,16 @@ impl Zone {
             deletes,
             adds,
             created: Instant::now(),
+            created_unix: unix_now_secs(),
         });
         history.retain(|sequence| sequence.created.elapsed() < max_age);
         while history.len() > MAX_HISTORY {
             history.remove(0);
         }
+        // Only the newest sequence can be appended when nothing was pruned;
+        // otherwise the file is rewritten compacted.
+        let append_newest = history.len() == before + 1;
+        self.persist_history(&mut history, append_newest);
     }
 
     /// How long IXFR differences are kept: long enough for a secondary that
@@ -1669,6 +1682,175 @@ impl Zone {
             })
             .unwrap_or((3600, 600));
         Duration::from_secs(u64::from(refresh) + u64::from(retry) + 300)
+    }
+
+    /// Path of this zone's IXFR journal, if it has one.
+    fn journal_path(&self) -> Option<PathBuf> {
+        journal_path(&self.file)
+    }
+
+    /// Load this zone's IXFR journal into `history`.
+    ///
+    /// The journal is an optimization, never a source of truth: unreadable
+    /// files, malformed or truncated lines, aged entries and sequences over
+    /// the cap are all dropped, and only the suffix of the chain that ends at
+    /// the zone's current serial is kept. A stale journal left behind by a
+    /// replaced zone therefore discards itself instead of being replayed.
+    /// The file is rewritten compacted whenever anything was dropped.
+    fn load_history_journal(&self) {
+        if !self.meta.kind.is_primary() {
+            return;
+        }
+        let Some(path) = self.journal_path() else {
+            return;
+        };
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(zone = %self.origin, %error, "cannot read IXFR journal");
+                return;
+            }
+        };
+        let max_age = self.history_max_age().as_secs();
+        let now_unix = unix_now_secs();
+        let mut dirty = false;
+        let mut sequences = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<JournalSeq>(line)
+                .ok()
+                .and_then(|entry| entry.into_diff(&self.origin))
+            {
+                Some(sequence) => sequences.push(sequence),
+                // Garbage or a truncated last line: discard it.
+                None => dirty = true,
+            }
+        }
+        let before = sequences.len();
+        sequences.retain(|sequence| now_unix.saturating_sub(sequence.created_unix) < max_age);
+        if sequences.len() != before {
+            dirty = true;
+        }
+        if sequences.len() > MAX_HISTORY {
+            sequences.drain(..sequences.len() - MAX_HISTORY);
+            dirty = true;
+        }
+        let before = sequences.len();
+        let kept = chain_ending_at(sequences, self.local_serial());
+        if kept.len() != before {
+            dirty = true;
+        }
+        if dirty {
+            self.write_history_journal(&kept);
+        }
+        if let Ok(mut history) = self.history.lock() {
+            *history = kept;
+        }
+    }
+
+    /// Append one sequence to the journal file.
+    fn append_history_journal(&self, sequence: &DiffSeq) {
+        let Some(path) = self.journal_path() else {
+            return;
+        };
+        let Ok(line) = serde_json::to_string(&JournalSeq::from_diff(sequence)) else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            tracing::warn!(zone = %self.origin, %error, "cannot create IXFR journal directory");
+            return;
+        }
+        match fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = writeln!(file, "{line}") {
+                    tracing::warn!(zone = %self.origin, %error, "cannot append to IXFR journal");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(zone = %self.origin, %error, "cannot open IXFR journal");
+            }
+        }
+    }
+
+    /// Persist `history` after a change: append the newest sequence when
+    /// `append_newest` is set and nothing needs pruning, otherwise rewrite the
+    /// whole file compacted. Enforces [`MAX_JOURNAL_BYTES`] by dropping the
+    /// oldest sequences first.
+    fn persist_history(&self, history: &mut Vec<DiffSeq>, append_newest: bool) {
+        let lines = journal_lines(history);
+        let mut total: u64 = lines.iter().map(|line| line.len() as u64 + 1).sum();
+        let mut drop = 0usize;
+        while total > MAX_JOURNAL_BYTES && drop < history.len() {
+            total = total.saturating_sub(lines[drop].len() as u64 + 1);
+            drop += 1;
+        }
+        if drop > 0 {
+            history.drain(..drop);
+            self.write_history_journal(history);
+        } else if append_newest {
+            if let Some(sequence) = history.last() {
+                self.append_history_journal(sequence);
+            }
+        } else {
+            self.write_history_journal(history);
+        }
+    }
+
+    /// Rewrite the journal file with exactly `history`. An empty history
+    /// removes the file.
+    fn write_history_journal(&self, history: &[DiffSeq]) {
+        let Some(path) = self.journal_path() else {
+            return;
+        };
+        if history.is_empty() {
+            self.remove_journal_file();
+            return;
+        }
+        let mut text = journal_lines(history).join("\n");
+        text.push('\n');
+        if let Some(parent) = path.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            tracing::warn!(zone = %self.origin, %error, "cannot create IXFR journal directory");
+            return;
+        }
+        let temp = path.with_extension("journal.tmp");
+        if let Err(error) = fs::write(&temp, text).and_then(|()| fs::rename(&temp, &path)) {
+            let _ = fs::remove_file(&temp);
+            tracing::warn!(zone = %self.origin, %error, "cannot write IXFR journal");
+        }
+    }
+
+    /// Drop all IXFR history and remove its journal file.
+    ///
+    /// Deltas only describe one exact zone lineage. Whenever zone data is
+    /// replaced outside a history-tracked commit (a transfer, an import, a
+    /// zone delete), replaying them would answer IXFR clients with records
+    /// the zone no longer has. IXFR is an optimization: clearing it only
+    /// costs a fallback to AXFR.
+    fn clear_history(&self) {
+        if let Ok(mut history) = self.history.lock() {
+            history.clear();
+        }
+        self.remove_journal_file();
+    }
+
+    fn remove_journal_file(&self) {
+        let Some(path) = self.journal_path() else {
+            return;
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(zone = %self.origin, %error, "cannot remove IXFR journal");
+            }
+        }
     }
 
     /// Full IXFR answer record list for a client at `from_serial`, or `None`
@@ -1734,6 +1916,10 @@ impl Zone {
             .ok_or_else(|| Error::zone("transferred zone has no SOA record"))?;
         data.serial = serial;
         self.save(&data)?;
+        // The transfer replaces the whole zone: old deltas describe records
+        // that no longer exist, so they must never be replayed (see
+        // clear_history).
+        self.clear_history();
         self.data.store(Arc::new(data));
         self.send_notify(serial);
         Ok(serial)
@@ -2166,6 +2352,9 @@ impl ZoneStore {
             return Err(Error::zone(format!("zone {name} already exists")));
         }
         zone.save(&zone.data.load_full())?;
+        // A fresh zone always starts with an empty history: any journal on
+        // disk belongs to a previous zone with the same origin.
+        zone.clear_history();
         write_zone_meta(&file, zone.meta())?;
         self.attach_notify(&zone);
         let info = zone.info();
@@ -2215,6 +2404,9 @@ impl ZoneStore {
                 if zone.file.parent() == Some(self.dir.as_path()) && zone.file.exists() {
                     fs::remove_file(&zone.file)?;
                 }
+                // The IXFR journal must not outlive its zone: a later zone
+                // with the same origin would otherwise load a foreign chain.
+                zone.clear_history();
                 let meta_file = zone_meta_path(&zone.file);
                 if meta_file.parent() == Some(self.dir.as_path()) && meta_file.exists() {
                     fs::remove_file(&meta_file)?;
@@ -2395,6 +2587,9 @@ impl ZoneStore {
             return Err(Error::zone(format!("zone {origin} already exists")));
         }
         zone.save(&zone.data.load_full())?;
+        // An import overwrites the zone file: a journal from an older zone
+        // with the same origin must not be replayed.
+        zone.clear_history();
         self.attach_notify(&zone);
         let info = zone.info();
         zones.insert(origin, Arc::new(zone));
@@ -2437,6 +2632,8 @@ impl ZoneStore {
             return Err(Error::zone(format!("zone {origin} already exists")));
         }
         zone.save(&zone.data.load_full())?;
+        // Same as import: the zone file is replaced, so is the history.
+        zone.clear_history();
         write_zone_meta(zone.file(), zone.meta())?;
         self.attach_notify(&zone);
         let info = zone.info();
@@ -2649,6 +2846,115 @@ fn zone_file_name(origin: &Name) -> String {
         readable.push_str("root");
     }
     format!("z-{readable}-{}.zone", &digest[..16])
+}
+
+/// Hard size cap of one zone's IXFR journal. Oldest sequences are dropped
+/// (and the file rewritten) once it is exceeded.
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One line of a zone's IXFR journal: a history sequence with every record
+/// stored as its BIND presentation text.
+#[derive(Debug, Serialize, Deserialize)]
+struct JournalSeq {
+    from: u32,
+    to: u32,
+    created_unix: u64,
+    old_soa: String,
+    new_soa: String,
+    #[serde(default)]
+    deletes: Vec<String>,
+    #[serde(default)]
+    adds: Vec<String>,
+}
+
+impl JournalSeq {
+    fn from_diff(sequence: &DiffSeq) -> Self {
+        Self {
+            from: sequence.from,
+            to: sequence.to,
+            created_unix: sequence.created_unix,
+            old_soa: record_text(&sequence.old_soa),
+            new_soa: record_text(&sequence.new_soa),
+            deletes: sequence.deletes.iter().map(record_text).collect(),
+            adds: sequence.adds.iter().map(record_text).collect(),
+        }
+    }
+
+    /// Parse the line back into a [`DiffSeq`]. `None` for a malformed entry
+    /// (bad JSON is handled by the caller; this covers unparseable records).
+    fn into_diff(self, origin: &Name) -> Option<DiffSeq> {
+        Some(DiffSeq {
+            from: self.from,
+            to: self.to,
+            old_soa: parse_journal_record(origin, &self.old_soa)?,
+            new_soa: parse_journal_record(origin, &self.new_soa)?,
+            deletes: parse_journal_records(origin, &self.deletes)?,
+            adds: parse_journal_records(origin, &self.adds)?,
+            created: instant_from_unix(self.created_unix),
+            created_unix: self.created_unix,
+        })
+    }
+}
+
+/// Journal file of a zone: `<zones.dir>/ixfr/<zone-file-stem>.journal`.
+///
+/// The `ixfr/` subdirectory matters: [`ZoneStore::reload_dir`] only reads
+/// top-level `*.zone` files, so a journal can never be loaded as a zone.
+/// `None` for zone files without a directory (bare filenames in unit tests).
+fn journal_path(zone_file: &Path) -> Option<PathBuf> {
+    let parent = zone_file.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    let stem = zone_file.file_stem()?.to_str()?;
+    Some(parent.join("ixfr").join(format!("{stem}.journal")))
+}
+
+fn parse_journal_record(origin: &Name, text: &str) -> Option<Record> {
+    parse_records(origin, text).ok()?.into_iter().next()
+}
+
+fn parse_journal_records(origin: &Name, texts: &[String]) -> Option<Vec<Record>> {
+    let mut records = Vec::with_capacity(texts.len());
+    for text in texts {
+        records.push(parse_journal_record(origin, text)?);
+    }
+    Some(records)
+}
+
+/// Monotonic instant corresponding to a persisted wall-clock time.
+fn instant_from_unix(unix: u64) -> Instant {
+    let age = unix_now_secs().saturating_sub(unix);
+    Instant::now()
+        .checked_sub(Duration::from_secs(age))
+        .unwrap_or_else(Instant::now)
+}
+
+/// Keep only the suffix of `sequences` whose chain ends at `current`: the
+/// newest entry must reach the zone's serial and each kept entry must start
+/// where the one after it ends. Anything else is a stale journal.
+fn chain_ending_at(mut sequences: Vec<DiffSeq>, current: u32) -> Vec<DiffSeq> {
+    let Some(last) = sequences.last() else {
+        return Vec::new();
+    };
+    if last.to != current {
+        return Vec::new();
+    }
+    let mut start = sequences.len() - 1;
+    while start > 0 && sequences[start - 1].to == sequences[start].from {
+        start -= 1;
+    }
+    sequences.drain(..start);
+    sequences
+}
+
+/// One JSON line per sequence; sequences whose records cannot be rendered are
+/// skipped (they would not parse back).
+fn journal_lines(history: &[DiffSeq]) -> Vec<String> {
+    history
+        .iter()
+        .filter_map(|sequence| serde_json::to_string(&JournalSeq::from_diff(sequence)).ok())
+        .collect()
 }
 
 /// Marker prefix for DNSSEC records embedded in a zone file.
@@ -3036,8 +3342,11 @@ ns1.sub IN A 192.0.2.40
                 .query(&name("www.example.com."), RecordType::A, false)
                 .is_some()
         );
+        let journal = journal_path(&file).unwrap();
+        assert!(journal.exists());
         assert!(store.delete(&origin).unwrap());
         assert!(!file.exists());
+        assert!(!journal.exists());
     }
 
     #[test]
@@ -3743,6 +4052,226 @@ b IN CNAME a
         assert!(zone.ixfr_records(after_two.wrapping_add(99)).is_none());
         // The full chain from the beginning is also replayable.
         assert!(zone.ixfr_records(start).is_some());
+    }
+
+    // ---- IXFR journal persistence ----
+
+    fn journal_diff(from: u32, to: u32, created_unix: u64) -> DiffSeq {
+        let soa = |serial| {
+            rr::soa(
+                name("example.com."),
+                300,
+                name("ns1.example.com."),
+                name("hostmaster.example.com."),
+                serial,
+                3600,
+                600,
+                604_800,
+                300,
+            )
+        };
+        DiffSeq {
+            from,
+            to,
+            old_soa: soa(from),
+            new_soa: soa(to),
+            deletes: Vec::new(),
+            adds: Vec::new(),
+            created: Instant::now(),
+            created_unix,
+        }
+    }
+
+    #[test]
+    fn ixfr_journal_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("one.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let after_one = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("two.example.com."), 60, "192.0.2.2".parse().unwrap()),
+            )
+            .unwrap();
+
+        // The journal lives next to the zone files, in the ixfr subdirectory,
+        // so the zone loader (which only reads top-level *.zone) never sees it.
+        let journal = journal_path(zone.file()).expect("journal path");
+        assert!(journal.exists());
+        assert_eq!(journal.parent().unwrap().file_name().unwrap(), "ixfr");
+        drop(store);
+
+        // A fresh store replays the persisted chain instead of forcing AXFR.
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let report = reloaded.load_dir().unwrap();
+        assert_eq!(report.loaded, 1);
+        let zone = reloaded.find_zone(&origin).unwrap();
+        let delta = zone
+            .ixfr_records(after_one)
+            .expect("journal chain replayed");
+        assert!(
+            delta
+                .iter()
+                .any(|record| record.name == name("two.example.com."))
+        );
+    }
+
+    #[test]
+    fn journal_with_a_foreign_serial_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        let start = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let serial = zone.local_serial();
+        let journal = journal_path(zone.file()).unwrap();
+
+        // A journal from a replaced zone: its last sequence ends elsewhere.
+        let text = fs::read_to_string(&journal).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let mut last: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        last["to"] = serde_json::json!(serial.wrapping_add(1));
+        *lines.last_mut().unwrap() = last.to_string();
+        fs::write(&journal, lines.join("\n") + "\n").unwrap();
+
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        reloaded.load_dir().unwrap();
+        let zone = reloaded.find_zone(&origin).unwrap();
+        assert!(zone.ixfr_records(start).is_none());
+        // Nothing could be salvaged, so the journal file was removed.
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn corrupt_journal_lines_do_not_break_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("one.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let after_one = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("two.example.com."), 60, "192.0.2.2".parse().unwrap()),
+            )
+            .unwrap();
+        let journal = journal_path(zone.file()).unwrap();
+
+        // A garbage line and a truncated last line are both tolerated.
+        let mut text = fs::read_to_string(&journal).unwrap();
+        text.push_str("not json at all\n");
+        text.push_str("{\"from\":1,\"to\":2,\"created_unix\":0,\"old_soa\":\"trunc");
+        fs::write(&journal, text).unwrap();
+
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        reloaded.load_dir().unwrap();
+        let zone = reloaded.find_zone(&origin).unwrap();
+        assert!(zone.ixfr_records(after_one).is_some());
+        // The journal was rewritten without the malformed lines.
+        let text = fs::read_to_string(&journal).unwrap();
+        assert!(
+            text.lines()
+                .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+        );
+    }
+
+    #[test]
+    fn aged_journal_entries_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        let serial = zone.local_serial();
+
+        // Older than the SOA-derived max age (refresh + retry + 300).
+        let stale = journal_diff(serial.wrapping_sub(1), serial, 0);
+        zone.write_history_journal(&[stale]);
+
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        reloaded.load_dir().unwrap();
+        let zone = reloaded.find_zone(&origin).unwrap();
+        assert!(zone.ixfr_records(serial.wrapping_sub(1)).is_none());
+        assert!(!journal_path(zone.file()).unwrap().exists());
+    }
+
+    #[test]
+    fn journal_is_capped_at_the_history_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        let serial = zone.local_serial();
+
+        let now = unix_now_secs();
+        let sequences: Vec<DiffSeq> = (0..=MAX_HISTORY)
+            .map(|index| {
+                let from = serial.wrapping_sub((MAX_HISTORY + 1 - index) as u32);
+                journal_diff(from, from.wrapping_add(1), now)
+            })
+            .collect();
+        zone.write_history_journal(&sequences);
+
+        let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        reloaded.load_dir().unwrap();
+        let zone = reloaded.find_zone(&origin).unwrap();
+        // The oldest sequence was dropped, the rest of the chain is intact.
+        assert!(
+            zone.ixfr_records(serial.wrapping_sub(MAX_HISTORY as u32))
+                .is_some()
+        );
+        assert!(
+            zone.ixfr_records(serial.wrapping_sub(MAX_HISTORY as u32 + 1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn transfer_clears_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let before = zone.local_serial();
+        let journal = journal_path(zone.file()).unwrap();
+        assert!(journal.exists());
+
+        zone.replace_transferred(transfer_records(&origin, 7))
+            .unwrap();
+        assert!(!journal.exists());
+        assert!(zone.ixfr_records(before).is_none());
+        assert_eq!(zone.local_serial(), 7);
     }
 
     #[test]
