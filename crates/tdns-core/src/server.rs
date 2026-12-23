@@ -1,13 +1,20 @@
-//! UDP and TCP DNS transports.
+//! DNS transports: UDP, TCP, DNS-over-TLS (RFC 7858) and DNS-over-QUIC
+//! (RFC 9250).
 
 use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use quinn::{
+    Connection, Endpoint, RecvStream, SendStream, ServerConfig as QuinnServerConfig,
+    TransportConfig, VarInt, crypto::rustls::QuicServerConfig,
+};
+use rustls::pki_types::pem::PemObject;
 use socket2::{Domain, Protocol, Socket, Type};
 use tdns_proto::{
     dns::{Message, MessageType, OpCode, RecordType, ResponseCode},
@@ -16,13 +23,25 @@ use tdns_proto::{
     wire,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::Semaphore,
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, trace, warn};
+
+/// RFC 9250 section 4.3 DoQ error codes.
+const DOQ_NO_ERROR: u32 = 0x0;
+const DOQ_PROTOCOL_ERROR: u32 = 0x2;
+const DOQ_EXCESSIVE_LOAD: u32 = 0x4;
+
+/// Concurrent bidirectional streams processed per DoQ connection. The QUIC
+/// transport enforces the same number; the semaphore bounds the tasks we
+/// spawn for them.
+const DOQ_MAX_CONCURRENT_STREAMS: u32 = 100;
+const DOQ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 use crate::{
     auth::AuthService,
@@ -30,6 +49,7 @@ use crate::{
     control::ServerControl,
     error::{Error, Result},
     ratelimit::{QpmDecision, QueryClass},
+    tsig,
 };
 
 /// A bound DNS server, ready to run.
@@ -37,6 +57,9 @@ pub struct DnsServer {
     control: Arc<ServerControl>,
     udp: Vec<Arc<UdpSocket>>,
     tcp: Vec<TcpListener>,
+    dot: Vec<TcpListener>,
+    dot_acceptor: Option<TlsAcceptor>,
+    doq: Vec<Endpoint>,
     tcp_limit: Arc<Semaphore>,
     per_ip: Arc<ConnectionTracker>,
 }
@@ -120,12 +143,75 @@ impl DnsServer {
             tcp.push(tcp_listener);
         }
 
+        let transports = &control.config().transports;
+        let mut dot = Vec::new();
+        let mut doq = Vec::new();
+        let mut dot_acceptor = None;
+        if transports.dot_enabled || transports.doq_enabled {
+            match (
+                transports.tls_certificate.as_deref(),
+                transports.tls_private_key.as_deref(),
+            ) {
+                (Some(certificate), Some(private_key)) => {
+                    // A bad certificate disables the encrypted listeners but
+                    // must not take the plain DNS service down with it.
+                    match load_tls_server_config(certificate, private_key) {
+                        Ok(tls) => {
+                            if transports.dot_enabled {
+                                dot_acceptor = Some(TlsAcceptor::from(Arc::clone(&tls)));
+                                for address in &transports.dot_listen {
+                                    let listener =
+                                        bind_tcp(*address).map_err(|source| Error::Bind {
+                                            address: *address,
+                                            source,
+                                        })?;
+                                    let local = listener.local_addr().unwrap_or(*address);
+                                    info!(address = %local, "DoT listener bound");
+                                    dot.push(listener);
+                                }
+                            }
+                            if transports.doq_enabled {
+                                let quic = quic_server_config(Arc::clone(&tls))?;
+                                for address in &transports.doq_listen {
+                                    let endpoint = Endpoint::server(quic.clone(), *address)
+                                        .map_err(|source| Error::Bind {
+                                            address: *address,
+                                            source,
+                                        })?;
+                                    let local = endpoint.local_addr().unwrap_or(*address);
+                                    info!(address = %local, "DoQ listener bound");
+                                    doq.push(endpoint);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            error!(
+                                %error,
+                                "cannot load the TLS certificate/key; DoT and DoQ listeners disabled"
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    // `TransportsConfig::validate` already rejects this, so it
+                    // only happens for hand-built configurations.
+                    error!(
+                        "transports.tls_certificate and transports.tls_private_key are required \
+                         for DoT/DoQ; listeners disabled"
+                    );
+                }
+            }
+        }
+
         Ok(Self {
             tcp_limit: Arc::new(Semaphore::new(limits.tcp_max_connections.max(1))),
             per_ip: ConnectionTracker::new(limits.tcp_max_connections_per_ip),
             control,
             udp,
             tcp,
+            dot,
+            dot_acceptor,
+            doq,
         })
     }
 
@@ -144,6 +230,20 @@ impl DnsServer {
         self.tcp
             .iter()
             .filter_map(|listener| listener.local_addr().ok())
+            .collect()
+    }
+
+    pub fn dot_addresses(&self) -> Vec<SocketAddr> {
+        self.dot
+            .iter()
+            .filter_map(|listener| listener.local_addr().ok())
+            .collect()
+    }
+
+    pub fn doq_addresses(&self) -> Vec<SocketAddr> {
+        self.doq
+            .iter()
+            .filter_map(|endpoint| endpoint.local_addr().ok())
             .collect()
     }
 
@@ -176,10 +276,32 @@ impl DnsServer {
             let per_ip = Arc::clone(&self.per_ip);
             tasks.spawn(async move { tcp_loop(control, listener, tcp_limit, per_ip).await });
         }
+        if let Some(acceptor) = self.dot_acceptor.clone() {
+            for listener in self.dot {
+                let control = Arc::clone(&self.control);
+                let tcp_limit = Arc::clone(&self.tcp_limit);
+                let per_ip = Arc::clone(&self.per_ip);
+                let acceptor = acceptor.clone();
+                tasks.spawn(async move {
+                    dot_loop(control, listener, acceptor, tcp_limit, per_ip).await
+                });
+            }
+        }
+        for endpoint in &self.doq {
+            let control = Arc::clone(&self.control);
+            let endpoint = endpoint.clone();
+            tasks.spawn(async move { doq_loop(control, endpoint).await });
+        }
 
         let result = loop {
             tokio::select! {
-                _ = shutdown.cancelled() => break Ok(()),
+                _ = shutdown.cancelled() => {
+                    // Close QUIC endpoints so peers see a clean shutdown.
+                    for endpoint in &self.doq {
+                        endpoint.close(VarInt::from_u32(DOQ_NO_ERROR), b"server shutdown");
+                    }
+                    break Ok(());
+                }
                 joined = tasks.join_next() => match joined {
                     Some(Ok(Ok(()))) => continue,
                     Some(Ok(Err(error))) => break Err(error),
@@ -234,6 +356,86 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     socket.set_nonblocking(true)?;
     let listener: std::net::TcpListener = socket.into();
     TcpListener::from_std(listener)
+}
+
+/// Build the rustls server configuration shared by DoT and DoQ.
+fn load_tls_server_config(
+    certificate: &Path,
+    private_key: &Path,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let provider = install_crypto_provider();
+    let certificates: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls::pki_types::CertificateDer::pem_file_iter(certificate)
+            .map_err(|error| {
+                Error::Config(format!(
+                    "cannot read TLS certificate {}: {error}",
+                    certificate.display()
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|error| {
+                Error::Config(format!(
+                    "invalid TLS certificate {}: {error}",
+                    certificate.display()
+                ))
+            })?;
+    if certificates.is_empty() {
+        return Err(Error::Config(format!(
+            "TLS certificate {} contains no certificates",
+            certificate.display()
+        )));
+    }
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(private_key).map_err(|error| {
+        Error::Config(format!(
+            "cannot read TLS private key {}: {error}",
+            private_key.display()
+        ))
+    })?;
+
+    // Upstream parity: Technitium's TLS listener negotiates no ALPN for DoT
+    // (IANA assigns "dot", but it is optional). DoQ sets "doq" on a clone.
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::Config(format!("unsupported TLS protocol versions: {error}")))?
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|error| Error::Config(format!("invalid TLS certificate/key: {error}")))?;
+    Ok(Arc::new(config))
+}
+
+/// Install the aws-lc-rs rustls crypto provider once per process and return
+/// the process provider.
+///
+/// The dependency graph can compile both rustls providers in (aws-lc-rs via
+/// hickory/reqwest, ring via other crates), and rustls panics when it cannot
+/// pick one. Installing explicitly makes the choice deterministic; an install
+/// from another thread/earlier call wins and is reused.
+fn install_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    match rustls::crypto::CryptoProvider::install_default((*provider).clone()) {
+        Ok(()) => provider,
+        Err(installed) => installed,
+    }
+}
+
+/// Build the QUIC server configuration for DoQ.
+fn quic_server_config(tls: Arc<rustls::ServerConfig>) -> Result<QuinnServerConfig> {
+    let mut tls = (*tls).clone();
+    // RFC 9250 section 4.1 mandates the "doq" ALPN.
+    tls.alpn_protocols = vec![b"doq".to_vec()];
+    let crypto = QuicServerConfig::try_from(tls)
+        .map_err(|error| Error::Config(format!("invalid QUIC TLS configuration: {error}")))?;
+    let mut config = QuinnServerConfig::with_crypto(Arc::new(crypto));
+
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(DOQ_MAX_CONCURRENT_STREAMS));
+    // Clients have no reason to open unidirectional streams toward us.
+    transport.max_concurrent_uni_streams(VarInt::from_u32(0));
+    let idle_timeout = quinn::IdleTimeout::try_from(DOQ_IDLE_TIMEOUT)
+        .map_err(|error| Error::Config(format!("invalid DoQ idle timeout: {error}")))?;
+    transport.max_idle_timeout(Some(idle_timeout));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn is_transient_socket_error(error: &io::Error) -> bool {
@@ -321,13 +523,194 @@ async fn tcp_loop(
     }
 }
 
+/// Accept DNS-over-TLS connections (RFC 7858).
+async fn dot_loop(
+    control: Arc<ServerControl>,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    connection_limit: Arc<Semaphore>,
+    per_ip: Arc<ConnectionTracker>,
+) -> Result<()> {
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(value) => value,
+            Err(error) if is_transient_socket_error(&error) => {
+                debug!(%error, "transient DoT accept error");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(permit) = Arc::clone(&connection_limit).try_acquire_owned() else {
+            debug!(%peer, "dropping DoT connection: limit reached");
+            drop(stream);
+            continue;
+        };
+        let Some(per_ip_guard) = per_ip.try_acquire(peer.ip()) else {
+            debug!(%peer, "dropping DoT connection: per-client limit reached");
+            drop(stream);
+            continue;
+        };
+        let control = Arc::clone(&control);
+        let acceptor = acceptor.clone();
+        // Bound the TLS handshake like the post-handshake idle reads, so a
+        // stalled client cannot pin a connection permit forever.
+        let handshake_timeout =
+            Duration::from_secs(control.config().server.tcp_idle_timeout_secs.max(1));
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _per_ip_guard = per_ip_guard;
+            match timeout(handshake_timeout, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => {
+                    if let Err(error) = handle_dns_stream(control, tls, peer, Transport::Dot).await
+                    {
+                        debug!(%peer, %error, "DoT connection closed with error");
+                    }
+                }
+                Ok(Err(error)) => debug!(%peer, %error, "DoT handshake failed"),
+                Err(_) => debug!(%peer, "DoT handshake timed out"),
+            }
+        });
+    }
+}
+
+/// Accept DNS-over-QUIC connections (RFC 9250).
+async fn doq_loop(control: Arc<ServerControl>, endpoint: Endpoint) -> Result<()> {
+    loop {
+        let Some(incoming) = endpoint.accept().await else {
+            // The endpoint was closed.
+            return Ok(());
+        };
+        let control = Arc::clone(&control);
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(connection) => {
+                    if let Err(error) = handle_doq_connection(control, connection).await {
+                        debug!(%error, "DoQ connection closed with error");
+                    }
+                }
+                Err(error) => debug!(%error, "DoQ handshake failed"),
+            }
+        });
+    }
+}
+
+async fn handle_doq_connection(control: Arc<ServerControl>, connection: Connection) -> Result<()> {
+    let peer = connection.remote_address();
+    let streams = Arc::new(Semaphore::new(DOQ_MAX_CONCURRENT_STREAMS as usize));
+    loop {
+        match connection.accept_bi().await {
+            Ok((send, recv)) => {
+                let Ok(permit) = Arc::clone(&streams).acquire_owned().await else {
+                    return Ok(());
+                };
+                let control = Arc::clone(&control);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = handle_doq_stream(control, send, recv, peer).await {
+                        debug!(%peer, %error, "DoQ stream closed with error");
+                    }
+                });
+            }
+            Err(error) => {
+                // Idle timeout, application close or a reset all end the
+                // connection; individual stream failures were handled above.
+                debug!(%peer, %error, "DoQ connection closed");
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Serve one DNS-over-QUIC stream: one length-prefixed query, one response.
+async fn handle_doq_stream(
+    control: Arc<ServerControl>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    peer: SocketAddr,
+) -> Result<()> {
+    // RFC 9250 section 4.2: every message is preceded by a 2-byte length.
+    let mut length = [0u8; 2];
+    if let Err(error) = recv.read_exact(&mut length).await {
+        debug!(%peer, %error, "DoQ stream ended before the length prefix");
+        return Ok(());
+    }
+    let size = usize::from(u16::from_be_bytes(length));
+    if size < 2 {
+        // Too short to carry the mandatory zero message ID.
+        let _ = send.reset(VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+        return Ok(());
+    }
+    let mut payload = vec![0u8; size];
+    if let Err(error) = recv.read_exact(&mut payload).await {
+        debug!(%peer, %error, "DoQ stream ended mid-message");
+        return Ok(());
+    }
+    // RFC 9250 section 4.2.1: the DNS message ID must be zero on the wire.
+    if payload[0] != 0 || payload[1] != 0 {
+        let _ = send.reset(VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+        return Ok(());
+    }
+
+    let _permit = control
+        .query_limit()
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::internal("query semaphore closed"))?;
+
+    match handle_packet(&control, &payload, peer.ip(), Transport::Doq).await {
+        Some(PacketOutcome::Response(mut response)) => {
+            // Responses echo the zero ID required by RFC 9250 section 4.2.1.
+            if response.len() >= 2 {
+                response[0] = 0;
+                response[1] = 0;
+            }
+            send.write_all(&wire::tcp_frame(&response)?)
+                .await
+                .map_err(|error| Error::internal(format!("DoQ write failed: {error}")))?;
+            send.finish()
+                .map_err(|error| Error::internal(format!("DoQ finish failed: {error}")))?;
+            // Wait until the peer acknowledged the data (or reset the stream).
+            let _ = send.stopped().await;
+        }
+        Some(PacketOutcome::RateLimited) => {
+            // No DNS answer; signal overload with the RFC 9250 error code.
+            let _ = send.reset(VarInt::from_u32(DOQ_EXCESSIVE_LOAD));
+        }
+        None => {
+            // Malformed or silently dropped query: close without an answer.
+            let _ = send.finish();
+        }
+    }
+    Ok(())
+}
+
 async fn handle_tcp_stream(
     control: Arc<ServerControl>,
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
+    handle_dns_stream(control, stream, peer, Transport::Tcp).await
+}
+
+/// Serve length-prefixed DNS messages on one stream connection.
+///
+/// Shared by plain TCP and DoT; `transport` only affects the query class,
+/// AXFR eligibility and response size semantics.
+async fn handle_dns_stream<S>(
+    control: Arc<ServerControl>,
+    mut stream: S,
+    peer: SocketAddr,
+    transport: Transport,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let idle = Duration::from_secs(control.config().server.tcp_idle_timeout_secs.max(1));
+    // Zone transfers are served on the stream transports, as in upstream
+    // Technitium: plain TCP and DoT.
+    let axfr_eligible = matches!(transport, Transport::Tcp | Transport::Dot);
 
     loop {
         let mut length = [0u8; 2];
@@ -354,7 +737,7 @@ async fn handle_tcp_stream(
             .await
             .map_err(|_| Error::internal("query semaphore closed"))?;
 
-        if let Some(messages) = axfr_transfer(&control, &payload, peer) {
+        if axfr_eligible && let Some(messages) = axfr_transfer(&control, &payload, peer) {
             for message in messages {
                 timeout(idle, stream.write_all(&wire::tcp_frame(&message)?))
                     .await
@@ -367,7 +750,7 @@ async fn handle_tcp_stream(
         }
 
         if let Some(PacketOutcome::Response(response)) =
-            handle_packet(&control, &payload, peer.ip(), Transport::Tcp).await
+            handle_packet(&control, &payload, peer.ip(), transport).await
         {
             timeout(idle, stream.write_all(&wire::tcp_frame(&response)?))
                 .await
@@ -411,8 +794,9 @@ pub async fn handle_packet(
     // Rate limit before any real work is done. Zone transfers take a
     // separate path and are not covered in v1.
     let class = match transport {
-        Transport::Udp => QueryClass::Udp,
-        Transport::Tcp => QueryClass::Tcp,
+        // DoQ runs over UDP and shares the datagram limits.
+        Transport::Udp | Transport::Doq => QueryClass::Udp,
+        Transport::Tcp | Transport::Dot => QueryClass::Tcp,
         Transport::Doh => QueryClass::Doh,
     };
     let response = match control.qpm().check(peer, class) {
@@ -493,7 +877,39 @@ fn axfr_transfer(
     let id = request.id();
     let opcode = request.op_code();
     let question = request.question().clone();
-    let zone = request.question().name().canonical();
+    let zone_name = request.question().name().canonical();
+
+    // ---- TSIG authentication (RFC 8945), checked before the ACL ----
+    let mut signing_key = None;
+    let mut previous_mac = None;
+    if let Some(key_name) = message.signature().map(|signature| signature.name.clone()) {
+        match control.tsig_key(&key_name) {
+            Some(key) => match tsig::verify_request(payload, &key) {
+                Ok(mac) => {
+                    previous_mac = Some(mac);
+                    signing_key = Some(key);
+                }
+                Err(error) => {
+                    warn!(%peer, %zone_name, key = %key_name, %error, "zone transfer TSIG failed");
+                    let mut response = Message::response(id, opcode);
+                    response.add_query(question.clone());
+                    response.metadata.response_code = ResponseCode::NotAuth;
+                    // A BADSIG answer carries an unsigned TSIG error stub.
+                    let bytes = tsig::sign_error_response(&mut response, &key)
+                        .or_else(|_| wire::encode(&response))
+                        .ok()?;
+                    return Some(vec![bytes]);
+                }
+            },
+            None => {
+                warn!(%peer, %zone_name, key = %key_name, "zone transfer with unknown TSIG key");
+                let mut response = Message::response(id, opcode);
+                response.add_query(question.clone());
+                response.metadata.response_code = ResponseCode::NotAuth;
+                return Some(vec![wire::encode(&response).ok()?]);
+            }
+        }
+    }
 
     let refused = || {
         let mut response = Message::response(id, opcode);
@@ -502,18 +918,31 @@ fn axfr_transfer(
         wire::encode(&response).ok()
     };
 
-    if !control.axfr_allowed(peer.ip()) {
-        warn!(%peer, %zone, "zone transfer refused");
-        return Some(vec![refused()?]);
-    }
-
-    let records = match control.zones().axfr(&zone) {
-        Ok(records) => records,
-        Err(error) => {
-            debug!(%error, %zone, "zone transfer for unknown zone");
+    let zone = match control.zones().find_zone(&zone_name) {
+        Some(zone) => zone,
+        None => {
+            debug!(%zone_name, "zone transfer for unknown zone");
             return Some(vec![refused()?]);
         }
     };
+
+    // A zone listing transfer keys requires a valid TSIG signed with one of
+    // them; otherwise the ACL decides (a valid TSIG does not bypass an empty
+    // ACL unless the zone lists the key).
+    let tsig_authorized = signing_key.as_ref().is_some_and(|key| {
+        zone.meta()
+            .xfr_tsig_keys
+            .iter()
+            .any(|name| key.matches_name(name))
+    });
+    if !zone.meta().xfr_tsig_keys.is_empty() && !tsig_authorized {
+        warn!(%peer, %zone_name, "zone transfer refused: a TSIG key is required");
+        return Some(vec![refused()?]);
+    }
+    if !tsig_authorized && !control.axfr_allowed(peer.ip()) {
+        warn!(%peer, %zone_name, "zone transfer refused");
+        return Some(vec![refused()?]);
+    }
 
     let failure = || {
         let mut response = Message::response(id, opcode);
@@ -522,35 +951,100 @@ fn axfr_transfer(
         wire::encode(&response).ok()
     };
 
-    let mut messages = Vec::new();
+    // ---- Records to send: IXFR deltas when possible, AXFR otherwise ----
+    let records = if qtype == RecordType::IXFR {
+        let client_soa = message
+            .authorities
+            .iter()
+            .find(|record| record.record_type() == RecordType::SOA)
+            .cloned();
+        match client_soa {
+            Some(client_soa) => {
+                let client_serial = crate::xfr::soa_serial(&client_soa).unwrap_or(0);
+                if client_serial == zone.local_serial() {
+                    // RFC 1995: a single SOA means "already up to date".
+                    zone.local_soa().map(|soa| vec![soa]).unwrap_or_default()
+                } else {
+                    match zone.ixfr_records(client_serial) {
+                        Some(records) => records,
+                        None => match control.zones().axfr(&zone_name) {
+                            Ok(records) => records,
+                            Err(error) => {
+                                debug!(%error, %zone_name, "zone transfer for unknown zone");
+                                return Some(vec![refused()?]);
+                            }
+                        },
+                    }
+                }
+            }
+            None => match control.zones().axfr(&zone_name) {
+                Ok(records) => records,
+                Err(error) => {
+                    debug!(%error, %zone_name, "zone transfer for unknown zone");
+                    return Some(vec![refused()?]);
+                }
+            },
+        }
+    } else {
+        match control.zones().axfr(&zone_name) {
+            Ok(records) => records,
+            Err(error) => {
+                debug!(%error, %zone_name, "zone transfer for unknown zone");
+                return Some(vec![refused()?]);
+            }
+        }
+    };
+
+    // ---- Chunk into messages, TSIG-signing each when the request was signed ----
+    let mut messages: Vec<Vec<u8>> = Vec::new();
     let mut current = Message::response(id, OpCode::Query);
     current.add_query(question.clone());
     current.metadata.authoritative = true;
+    let mut first = true;
+
+    let push = |messages: &mut Vec<Vec<u8>>,
+                mut message: Message,
+                previous_mac: &mut Option<Vec<u8>>,
+                first: &mut bool|
+     -> Option<()> {
+        match &signing_key {
+            Some(key) => {
+                let previous = previous_mac.clone().unwrap_or_default();
+                let bytes = tsig::sign_response(&mut message, key, &previous, *first).ok()?;
+                *previous_mac = tsig::message_mac(&message);
+                *first = false;
+                messages.push(bytes);
+            }
+            None => messages.push(wire::encode(&message).ok()?),
+        }
+        Some(())
+    };
+
     for record in &records {
         current.add_answer(record.clone());
         let encoded = wire::encode(&current).ok()?;
         if encoded.len() > 60_000 {
             if current.answers.len() == 1 {
                 if encoded.len() > 65_000 {
-                    warn!(%peer, %zone, "record too large for a DNS/TCP message");
+                    warn!(%peer, %zone_name, "record too large for a DNS/TCP message");
                     return Some(vec![failure()?]);
                 }
             } else {
                 current.answers.pop();
-                messages.push(wire::encode(&current).ok()?);
+                push(&mut messages, current, &mut previous_mac, &mut first)?;
                 current = Message::response(id, OpCode::Query);
                 current.metadata.authoritative = true;
                 current.add_answer(record.clone());
                 if wire::encode(&current).ok()?.len() > 65_000 {
-                    warn!(%peer, %zone, "record too large for a DNS/TCP message");
+                    warn!(%peer, %zone_name, "record too large for a DNS/TCP message");
                     return Some(vec![failure()?]);
                 }
             }
         }
     }
     if !current.answers.is_empty() {
-        messages.push(wire::encode(&current).ok()?);
+        push(&mut messages, current, &mut previous_mac, &mut first)?;
     }
-    info!(%peer, %zone, records = records.len(), "zone transfer served");
+    info!(%peer, %zone_name, records = records.len(), "zone transfer served");
     Some(messages)
 }

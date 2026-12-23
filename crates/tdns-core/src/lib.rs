@@ -16,7 +16,9 @@ pub mod ratelimit;
 pub mod recursor;
 pub mod server;
 pub mod stats;
+pub mod tsig;
 pub mod util;
+pub mod xfr;
 pub mod zone;
 
 pub use error::{Error, Result};

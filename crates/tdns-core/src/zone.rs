@@ -4,8 +4,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Write,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -15,26 +17,146 @@ use hickory_proto::{
     rr::{DNSClass, Name, RData, Record, RecordType},
     serialize::txt::Parser,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tdns_proto::name::NameExt;
+use tokio::sync::mpsc::Sender;
 
 use crate::{
     dnssec::{DnssecAlgorithm, DnssecStatus, SigningOverlay},
     error::{Error, Result},
 };
 
-/// Zone role. Forwarder/stub/secondary zones are on the roadmap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Zone role. Everything but the runtime state lives in the zone's metadata
+/// sidecar, so the role survives restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum ZoneKind {
+    /// Authoritative zone edited locally.
+    #[default]
     Primary,
+    /// Authoritative copy maintained by AXFR/IXFR from its primaries.
+    Secondary {
+        primaries: Vec<SocketAddr>,
+        /// Name of the configured TSIG key used for outgoing transfers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tsig_key: Option<String>,
+    },
+    /// Only serves as a resolution hint: queries below it are resolved
+    /// iteratively starting at `primaries`.
+    Stub { primaries: Vec<SocketAddr> },
+    /// Queries below it are forwarded to `targets` instead of the global
+    /// forwarders/recursor.
+    Forwarder { targets: Vec<FwdTarget> },
 }
 
 impl ZoneKind {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Primary => "primary",
+            Self::Secondary { .. } => "secondary",
+            Self::Stub { .. } => "stub",
+            Self::Forwarder { .. } => "forwarder",
         }
     }
+
+    pub fn is_primary(&self) -> bool {
+        matches!(self, Self::Primary)
+    }
+
+    pub fn is_secondary(&self) -> bool {
+        matches!(self, Self::Secondary { .. })
+    }
+
+    pub fn is_stub(&self) -> bool {
+        matches!(self, Self::Stub { .. })
+    }
+
+    pub fn is_forwarder(&self) -> bool {
+        matches!(self, Self::Forwarder { .. })
+    }
+
+    /// The primary server addresses of a secondary or stub zone.
+    pub fn primaries(&self) -> &[SocketAddr] {
+        match self {
+            Self::Secondary { primaries, .. } | Self::Stub { primaries } => primaries,
+            _ => &[],
+        }
+    }
+}
+
+/// Transport used to reach one forwarder target of a forwarder zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FwdProtocol {
+    #[default]
+    Udp,
+    Tcp,
+}
+
+/// One upstream of a forwarder zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FwdTarget {
+    pub socket: SocketAddr,
+    #[serde(default)]
+    pub protocol: FwdProtocol,
+}
+
+/// Persistent per-zone settings, stored as `<zonefile-stem>.meta.json` beside
+/// the zone file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ZoneMeta {
+    pub kind: ZoneKind,
+    /// TSIG key names accepted (and required) for zone transfers of this zone.
+    pub xfr_tsig_keys: Vec<String>,
+    /// Excluded from loading.
+    pub disabled: bool,
+    /// Send NOTIFY to the zone's nameservers after changes.
+    pub notify: bool,
+}
+
+impl Default for ZoneMeta {
+    fn default() -> Self {
+        Self {
+            kind: ZoneKind::Primary,
+            xfr_tsig_keys: Vec::new(),
+            disabled: false,
+            notify: true,
+        }
+    }
+}
+
+/// Options accepted when creating a zone through the API.
+#[derive(Debug, Clone, Default)]
+pub struct ZoneCreateOptions {
+    pub kind: ZoneKind,
+    pub xfr_tsig_keys: Vec<String>,
+}
+
+/// Runtime state of a secondary zone (in-memory only; a restart reloads the
+/// last transferred zone file).
+#[derive(Debug, Clone, Default)]
+pub struct SecondaryRuntime {
+    /// Whether queries are answered authoritatively. Cleared when the SOA
+    /// expire timer runs out without a successful refresh.
+    pub active: bool,
+    pub last_success: Option<Instant>,
+    pub last_serial: u32,
+}
+
+/// One serial-to-serial difference kept for IXFR answers.
+#[derive(Debug, Clone)]
+pub struct DiffSeq {
+    pub from: u32,
+    pub to: u32,
+    /// SOA of the old and new versions, used to frame the IXFR answer
+    /// (RFC 1995: `old SOA, deletes, new SOA, adds`).
+    pub old_soa: Record,
+    pub new_soa: Record,
+    pub deletes: Vec<Record>,
+    pub adds: Vec<Record>,
+    pub created: Instant,
 }
 
 /// Public description of a loaded zone.
@@ -61,6 +183,10 @@ pub struct ZoneLoadReport {
 pub struct ZoneAnswer {
     pub rcode: ResponseCode,
     pub authoritative: bool,
+    /// Set when the zone exists but cannot answer (a secondary zone that
+    /// expired or has not transferred yet). The pipeline replies REFUSED
+    /// instead of falling through to recursion.
+    pub inactive: bool,
     pub answers: Vec<Record>,
     pub authorities: Vec<Record>,
     pub additionals: Vec<Record>,
@@ -231,7 +357,7 @@ impl ZoneData {
 #[derive(Debug)]
 pub struct Zone {
     origin: Name,
-    kind: ZoneKind,
+    meta: ZoneMeta,
     file: PathBuf,
     data: ArcSwap<ZoneData>,
     /// DNSSEC records (DNSKEY, RRSIG, NSEC) generated from `data` and the keys
@@ -239,12 +365,25 @@ pub struct Zone {
     /// truth; `None` when the zone is unsigned.
     signing: ArcSwap<Option<Arc<SigningOverlay>>>,
     write_lock: Mutex<()>,
+    /// Secondary-zone state. This is a `std` mutex (not `tokio`'s) because
+    /// `Zone::query` is synchronous: the lock is only ever held for a few
+    /// field reads and never across an await point.
+    secondary_state: Mutex<SecondaryRuntime>,
+    /// Nameservers currently used by a stub zone, refreshed from its NS set.
+    stub_servers: RwLock<Vec<SocketAddr>>,
+    /// Serial-to-serial differences for IXFR answers (in-memory only).
+    history: Mutex<Vec<DiffSeq>>,
+    /// NOTIFY sink of the owning [`ZoneStore`], if one is installed.
+    notify_tx: RwLock<Option<Sender<(Name, u32)>>>,
 }
+
+/// Number of IXFR differences kept per zone.
+const MAX_HISTORY: usize = 64;
 
 impl Zone {
     fn from_records(
         origin: Name,
-        kind: ZoneKind,
+        meta: ZoneMeta,
         file: PathBuf,
         records: impl IntoIterator<Item = Record>,
     ) -> Result<Self> {
@@ -254,7 +393,11 @@ impl Zone {
             data.insert(record);
         }
         data.rebuild_existing(&origin);
-        data.validate(&origin)?;
+        // A secondary/stub/forwarder zone starts empty and is filled by a
+        // transfer; only zones with data must be structurally valid.
+        if meta.kind.is_primary() || data.soa.is_some() {
+            data.validate(&origin)?;
+        }
         data.serial = data
             .soa()
             .and_then(|record| match &record.data {
@@ -262,13 +405,27 @@ impl Zone {
                 _ => None,
             })
             .unwrap_or(0);
+
+        let stub_servers = meta.kind.primaries().to_vec();
+        // A transferred secondary serves its on-disk copy until a refresh says
+        // otherwise; without data it stays inactive until the first transfer.
+        let has_data = data.soa.is_some();
+        let secondary_state = SecondaryRuntime {
+            active: has_data,
+            last_success: has_data.then(Instant::now),
+            last_serial: data.serial,
+        };
         Ok(Self {
             origin,
-            kind,
+            meta,
             file,
             data: ArcSwap::from_pointee(data),
             signing: ArcSwap::from_pointee(None),
             write_lock: Mutex::new(()),
+            secondary_state: Mutex::new(secondary_state),
+            stub_servers: RwLock::new(stub_servers),
+            history: Mutex::new(Vec::new()),
+            notify_tx: RwLock::new(None),
         })
     }
 
@@ -277,7 +434,7 @@ impl Zone {
         text: &str,
         path: Option<PathBuf>,
         file: PathBuf,
-        kind: ZoneKind,
+        meta: ZoneMeta,
     ) -> Result<Self> {
         reject_includes(text)?;
         let origin = expected_origin.map(Name::canonical);
@@ -297,18 +454,33 @@ impl Zone {
                 records.push(record.clone());
             }
         }
-        Self::from_records(parsed_origin, kind, file, records)
+        Self::from_records(parsed_origin, meta, file, records)
     }
 
     pub fn name(&self) -> &Name {
         &self.origin
     }
 
+    /// Persistent settings of this zone.
+    pub fn meta(&self) -> &ZoneMeta {
+        &self.meta
+    }
+
+    /// Current kind (a snapshot of the metadata).
+    pub fn kind(&self) -> &ZoneKind {
+        &self.meta.kind
+    }
+
+    /// Path of the zone file.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
     pub fn info(&self) -> ZoneInfo {
         let data = self.data.load();
         ZoneInfo {
             name: self.origin.clone(),
-            kind: self.kind,
+            kind: self.meta.kind.clone(),
             record_count: data
                 .records
                 .values()
@@ -337,8 +509,35 @@ impl Zone {
         self.data.load().flatten()
     }
 
-    /// RFC 1034/4592 lookup within this zone.
-    pub fn query(&self, qname: &Name, qtype: RecordType, dnssec_ok: bool) -> ZoneAnswer {
+    /// Lookup within this zone.
+    ///
+    /// Returns `None` for stub/forwarder zones (the pipeline resolves them
+    /// through their servers), an `inactive` answer for an expired or not yet
+    /// transferred secondary zone, and the authoritative answer otherwise.
+    pub fn query(&self, qname: &Name, qtype: RecordType, dnssec_ok: bool) -> Option<ZoneAnswer> {
+        match &self.meta.kind {
+            ZoneKind::Stub { .. } | ZoneKind::Forwarder { .. } => return None,
+            ZoneKind::Secondary { .. } => {
+                let active = self
+                    .secondary_state
+                    .lock()
+                    .map(|state| state.active)
+                    .unwrap_or(false);
+                if !active {
+                    return Some(ZoneAnswer {
+                        rcode: ResponseCode::Refused,
+                        inactive: true,
+                        ..ZoneAnswer::default()
+                    });
+                }
+            }
+            ZoneKind::Primary => {}
+        }
+        Some(self.query_authoritative(qname, qtype, dnssec_ok))
+    }
+
+    /// RFC 1034/4592 lookup within this zone's data.
+    fn query_authoritative(&self, qname: &Name, qtype: RecordType, dnssec_ok: bool) -> ZoneAnswer {
         let data = self.data.load();
         let qname = qname.canonical();
 
@@ -856,11 +1055,246 @@ impl Zone {
         }
         next.rebuild_existing(&self.origin);
         next.validate(&self.origin)?;
-        next.bump_serial(&self.origin)?;
+        let from_serial = current.serial;
+        let to_serial = next.bump_serial(&self.origin)?;
         self.save(&next)?;
+        // Only recorded once the new data is safely on disk.
+        if self.meta.kind.is_primary() {
+            self.push_history(&current, &next, from_serial, to_serial);
+        }
         self.resign(&next);
         self.data.store(Arc::new(next));
+        self.send_notify(to_serial);
         Ok(())
+    }
+
+    /// Record the RRset-level difference between two committed snapshots so
+    /// IXFR can replay it later. The SOA is excluded: IXFR frames each step
+    /// with its own SOA records.
+    fn push_history(&self, old: &ZoneData, new: &ZoneData, from: u32, to: u32) {
+        if from == to {
+            return;
+        }
+        let mut deletes = Vec::new();
+        let mut adds = Vec::new();
+        for (name, types) in &old.records {
+            for (record_type, records) in types {
+                if *record_type == RecordType::SOA {
+                    continue;
+                }
+                match new.records.get(name).and_then(|set| set.get(record_type)) {
+                    Some(new_set) if new_set == records => {}
+                    Some(new_set) => {
+                        deletes.extend(records.iter().cloned());
+                        adds.extend(new_set.iter().cloned());
+                    }
+                    None => deletes.extend(records.iter().cloned()),
+                }
+            }
+        }
+        for (name, types) in &new.records {
+            for (record_type, records) in types {
+                if *record_type == RecordType::SOA {
+                    continue;
+                }
+                if old
+                    .records
+                    .get(name)
+                    .and_then(|set| set.get(record_type))
+                    .is_none()
+                {
+                    adds.extend(records.iter().cloned());
+                }
+            }
+        }
+        if deletes.is_empty() && adds.is_empty() {
+            return;
+        }
+        let (Some(old_soa), Some(new_soa)) = (old.soa(), new.soa()) else {
+            return;
+        };
+
+        let max_age = self.history_max_age();
+        let Ok(mut history) = self.history.lock() else {
+            return;
+        };
+        history.push(DiffSeq {
+            from,
+            to,
+            old_soa: old_soa.clone(),
+            new_soa: new_soa.clone(),
+            deletes,
+            adds,
+            created: Instant::now(),
+        });
+        history.retain(|sequence| sequence.created.elapsed() < max_age);
+        while history.len() > MAX_HISTORY {
+            history.remove(0);
+        }
+    }
+
+    /// How long IXFR differences are kept: long enough for a secondary that
+    /// retries within the SOA retry timer to still find a delta chain.
+    fn history_max_age(&self) -> Duration {
+        let (refresh, retry) = self
+            .data
+            .load()
+            .soa()
+            .and_then(|record| match &record.data {
+                RData::SOA(soa) => Some((
+                    u32::try_from(soa.refresh).unwrap_or(3600),
+                    u32::try_from(soa.retry).unwrap_or(600),
+                )),
+                _ => None,
+            })
+            .unwrap_or((3600, 600));
+        Duration::from_secs(u64::from(refresh) + u64::from(retry) + 300)
+    }
+
+    /// Full IXFR answer record list for a client at `from_serial`, or `None`
+    /// when the history does not contain a complete chain to the current
+    /// serial (the caller then falls back to AXFR).
+    pub fn ixfr_records(&self, from_serial: u32) -> Option<Vec<Record>> {
+        let data = self.data.load();
+        let current = data.soa()?.clone();
+        let current_serial = data.serial;
+        if from_serial == current_serial {
+            return Some(vec![current]);
+        }
+        let history = self.history.lock().ok()?;
+        let mut steps: Vec<&DiffSeq> = Vec::new();
+        let mut cursor = from_serial;
+        'chain: while cursor != current_serial {
+            // Newest first: a serial pair may repeat after a manual set_serial.
+            for sequence in history.iter().rev() {
+                if sequence.from == cursor {
+                    cursor = sequence.to;
+                    steps.push(sequence);
+                    continue 'chain;
+                }
+            }
+            return None;
+        }
+        steps.reverse();
+        // RFC 1995 framing: the server SOA, then per step
+        // `old SOA, deletes, new SOA, adds`, then the server SOA again.
+        let mut records = Vec::new();
+        records.push(current.clone());
+        for sequence in steps {
+            records.push(sequence.old_soa.clone());
+            records.extend(sequence.deletes.iter().cloned());
+            records.push(sequence.new_soa.clone());
+            records.extend(sequence.adds.iter().cloned());
+        }
+        records.push(current);
+        Some(records)
+    }
+
+    /// Replace the zone contents with transferred records. The transferred
+    /// SOA serial is authoritative: it is never bumped, and secondary zones
+    /// are never signed. No IXFR history is recorded for transferred data
+    /// (a secondary re-serves downstream transfers as AXFR, v1).
+    pub fn replace_transferred(&self, records: Vec<Record>) -> Result<u32> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| Error::zone("zone write lock poisoned"))?;
+        let mut data = ZoneData::default();
+        for record in records {
+            data.insert(record);
+        }
+        data.rebuild_existing(&self.origin);
+        data.validate(&self.origin)?;
+        let serial = data
+            .soa()
+            .and_then(|record| match &record.data {
+                RData::SOA(soa) => Some(soa.serial),
+                _ => None,
+            })
+            .ok_or_else(|| Error::zone("transferred zone has no SOA record"))?;
+        data.serial = serial;
+        self.save(&data)?;
+        self.data.store(Arc::new(data));
+        self.send_notify(serial);
+        Ok(serial)
+    }
+
+    /// Mark the last secondary refresh as successful.
+    pub fn mark_secondary_success(&self, serial: u32) {
+        if let Ok(mut state) = self.secondary_state.lock() {
+            state.active = true;
+            state.last_success = Some(Instant::now());
+            state.last_serial = serial;
+        }
+    }
+
+    /// Whether a secondary zone currently answers authoritatively.
+    pub fn secondary_active(&self) -> bool {
+        self.secondary_state
+            .lock()
+            .map(|state| state.active)
+            .unwrap_or(false)
+    }
+
+    /// Deactivate a secondary zone when the SOA expire timer has run out.
+    pub fn expire_if_needed(&self, expire: u32) {
+        let Ok(mut state) = self.secondary_state.lock() else {
+            return;
+        };
+        let expired = match state.last_success {
+            Some(last) => last.elapsed() > Duration::from_secs(u64::from(expire)),
+            None => true,
+        };
+        if expired {
+            state.active = false;
+        }
+    }
+
+    /// Nameservers currently used by a stub zone.
+    pub fn stub_servers(&self) -> Vec<SocketAddr> {
+        self.stub_servers
+            .read()
+            .map(|servers| servers.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_stub_servers(&self, servers: Vec<SocketAddr>) {
+        if let Ok(mut guard) = self.stub_servers.write() {
+            *guard = servers;
+        }
+    }
+
+    /// Install (or clear) the NOTIFY sink used after successful changes.
+    pub fn set_notify_sender(&self, sender: Option<Sender<(Name, u32)>>) {
+        if let Ok(mut guard) = self.notify_tx.write() {
+            *guard = sender;
+        }
+    }
+
+    fn send_notify(&self, serial: u32) {
+        if !self.meta.notify
+            || !matches!(
+                self.meta.kind,
+                ZoneKind::Primary | ZoneKind::Secondary { .. }
+            )
+        {
+            return;
+        }
+        let sender = self.notify_tx.read().ok().and_then(|guard| guard.clone());
+        if let Some(sender) = sender {
+            // Dropped when the consumer is not running (e.g. in tests).
+            let _ = sender.try_send((self.origin.clone(), serial));
+        }
+    }
+
+    /// Apex SOA record of the current data, if any.
+    pub fn local_soa(&self) -> Option<Record> {
+        self.data.load().soa().cloned()
+    }
+
+    /// Current SOA serial (`0` when the zone has no data yet).
+    pub fn local_serial(&self) -> u32 {
+        self.data.load().serial
     }
 
     /// Regenerate the signing overlay from freshly committed zone data.
@@ -919,6 +1353,8 @@ pub struct ZoneStore {
     zones: RwLock<HashMap<Name, Arc<Zone>>>,
     /// Serializes administrative mutations with directory reloads.
     admin_lock: Mutex<()>,
+    /// NOTIFY sink handed to every zone (consumed by the server control).
+    notify_tx: RwLock<Option<Sender<(Name, u32)>>>,
 }
 
 impl ZoneStore {
@@ -929,7 +1365,35 @@ impl ZoneStore {
             default_ns: default_ns.canonical(),
             zones: RwLock::new(HashMap::new()),
             admin_lock: Mutex::new(()),
+            notify_tx: RwLock::new(None),
         }
+    }
+
+    /// Install the NOTIFY sink for every current and future zone.
+    pub fn set_notify_sender(&self, sender: Sender<(Name, u32)>) {
+        if let Ok(mut guard) = self.notify_tx.write() {
+            *guard = Some(sender.clone());
+        }
+        if let Ok(zones) = self.zones.read() {
+            for zone in zones.values() {
+                zone.set_notify_sender(Some(sender.clone()));
+            }
+        }
+    }
+
+    fn attach_notify(&self, zone: &Zone) {
+        let sender = self.notify_tx.read().ok().and_then(|guard| guard.clone());
+        zone.set_notify_sender(sender);
+    }
+
+    /// Snapshot of all zones (for refreshers and tests).
+    pub fn zones_snapshot(&self) -> Vec<Arc<Zone>> {
+        let Ok(zones) = self.zones.read() else {
+            return Vec::new();
+        };
+        let mut snapshot: Vec<Arc<Zone>> = zones.values().cloned().collect();
+        snapshot.sort_by(|a, b| a.origin.cmp(&b.origin));
+        snapshot
     }
 
     pub fn dir(&self) -> &Path {
@@ -968,17 +1432,25 @@ impl ZoneStore {
                     continue;
                 }
             };
-            match Zone::from_text(
-                None,
-                &text,
-                Some(path.clone()),
-                path.clone(),
-                ZoneKind::Primary,
-            ) {
+            let meta = match read_zone_meta(&path) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => ZoneMeta::default(),
+                Err(error) => {
+                    report
+                        .failed
+                        .push((path, format!("invalid zone metadata: {error}")));
+                    continue;
+                }
+            };
+            if meta.disabled {
+                continue;
+            }
+            match Zone::from_text(None, &text, Some(path.clone()), path.clone(), meta) {
                 Ok(zone) => {
                     let name = zone.origin.clone();
                     match parsed.entry(name) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
+                            self.attach_notify(&zone);
                             entry.insert(Arc::new(zone));
                             report.loaded += 1;
                         }
@@ -1007,6 +1479,10 @@ impl ZoneStore {
 
     /// Re-sign a freshly loaded zone from its on-disk keys, if any.
     fn resign_loaded(&self, zone: &Zone) {
+        // Secondary/stub/forwarder zones are never signed by this server.
+        if !zone.meta.kind.is_primary() {
+            return;
+        }
         let key_dir = crate::dnssec::key_dir(&self.dir, &zone.origin);
         if !key_dir.exists() {
             return;
@@ -1047,7 +1523,9 @@ impl ZoneStore {
         self.zones.read().ok()?.get(&name).cloned()
     }
 
-    /// Longest-suffix zone lookup. Returns `None` when no zone covers `name`.
+    /// Longest-suffix zone lookup. Returns `None` when no zone covers `name`
+    /// or when the covering zone is a stub/forwarder zone (the pipeline
+    /// resolves those through their servers).
     pub fn query(&self, qname: &Name, qtype: RecordType, dnssec_ok: bool) -> Option<ZoneAnswer> {
         let qname = qname.canonical();
         let zones = self.zones.read().ok()?;
@@ -1055,10 +1533,29 @@ impl ZoneStore {
             .values()
             .filter(|zone| qname.is_subdomain_of(&zone.origin))
             .max_by_key(|zone| zone.origin.num_labels())?;
-        Some(zone.query(&qname, qtype, dnssec_ok))
+        zone.query(&qname, qtype, dnssec_ok)
     }
 
+    /// Longest-suffix zone lookup that also returns stub and forwarder zones,
+    /// with their kind. The pipeline uses it after the authoritative check.
+    pub fn find_kind_zone(&self, name: &Name) -> Option<(Arc<Zone>, ZoneKind)> {
+        let name = name.canonical();
+        let zones = self.zones.read().ok()?;
+        let zone = zones
+            .values()
+            .filter(|zone| name.is_subdomain_of(&zone.origin))
+            .max_by_key(|zone| zone.origin.num_labels())?;
+        Some((Arc::clone(zone), zone.meta.kind.clone()))
+    }
+
+    /// Create a primary zone with default settings.
     pub fn create(&self, name: &Name) -> Result<ZoneInfo> {
+        self.create_with_options(name, ZoneCreateOptions::default())
+    }
+
+    /// Create a zone of any kind. The metadata sidecar is written next to the
+    /// zone file so the role survives restarts.
+    pub fn create_with_options(&self, name: &Name, options: ZoneCreateOptions) -> Result<ZoneInfo> {
         let name = name.canonical();
         let _admin = self
             .admin_lock
@@ -1067,20 +1564,41 @@ impl ZoneStore {
         if self.find_zone(&name).is_some() {
             return Err(Error::zone(format!("zone {name} already exists")));
         }
+        let meta = ZoneMeta {
+            kind: options.kind,
+            xfr_tsig_keys: options.xfr_tsig_keys,
+            disabled: false,
+            notify: true,
+        };
+        if let ZoneKind::Secondary { primaries, .. } | ZoneKind::Stub { primaries } = &meta.kind
+            && primaries.is_empty()
+        {
+            return Err(Error::zone(format!(
+                "zone {name}: at least one primary server is required"
+            )));
+        }
+        if let ZoneKind::Forwarder { targets } = &meta.kind
+            && targets.is_empty()
+        {
+            return Err(Error::zone(format!(
+                "zone {name}: at least one forwarder target is required"
+            )));
+        }
+
         let file = self.zone_path(&name);
-        let serial = unix_serial();
-        let text = format!(
-            "$ORIGIN {name}\n$TTL {ttl}\n@ IN SOA {ns} hostmaster.{name} {serial} 3600 600 604800 300\n@ IN NS {ns}\n",
-            ttl = self.default_ttl,
-            ns = self.default_ns,
-        );
-        let zone = Zone::from_text(
-            Some(&name),
-            &text,
-            Some(file.clone()),
-            file,
-            ZoneKind::Primary,
-        )?;
+        let zone = if meta.kind.is_primary() {
+            let serial = unix_serial();
+            let text = format!(
+                "$ORIGIN {name}\n$TTL {ttl}\n@ IN SOA {ns} hostmaster.{name} {serial} 3600 600 604800 300\n@ IN NS {ns}\n",
+                ttl = self.default_ttl,
+                ns = self.default_ns,
+            );
+            Zone::from_text(Some(&name), &text, Some(file.clone()), file.clone(), meta)?
+        } else {
+            // Secondary/stub/forwarder zones start empty; the secondary is
+            // filled by its first transfer.
+            Zone::from_records(name.clone(), meta, file.clone(), std::iter::empty())?
+        };
 
         let mut zones = self
             .zones
@@ -1090,6 +1608,8 @@ impl ZoneStore {
             return Err(Error::zone(format!("zone {name} already exists")));
         }
         zone.save(&zone.data.load_full())?;
+        write_zone_meta(&file, zone.meta())?;
+        self.attach_notify(&zone);
         let info = zone.info();
         zones.insert(name, Arc::new(zone));
         Ok(info)
@@ -1110,6 +1630,10 @@ impl ZoneStore {
             Some(zone) => {
                 if zone.file.parent() == Some(self.dir.as_path()) && zone.file.exists() {
                     fs::remove_file(&zone.file)?;
+                }
+                let meta_file = zone_meta_path(&zone.file);
+                if meta_file.parent() == Some(self.dir.as_path()) && meta_file.exists() {
+                    fs::remove_file(&meta_file)?;
                 }
                 // Drop the keys too: otherwise recreating a zone with the same
                 // origin would silently be signed with the old keys.
@@ -1218,7 +1742,7 @@ impl ZoneStore {
             text,
             Some(file.clone()),
             file,
-            ZoneKind::Primary,
+            ZoneMeta::default(),
         )?;
 
         let mut zones = self
@@ -1229,6 +1753,7 @@ impl ZoneStore {
             return Err(Error::zone(format!("zone {origin} already exists")));
         }
         zone.save(&zone.data.load_full())?;
+        self.attach_notify(&zone);
         let info = zone.info();
         zones.insert(origin, Arc::new(zone));
         Ok(info)
@@ -1289,6 +1814,13 @@ impl ZoneStore {
         let zone = self
             .find_zone(origin)
             .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        // Secondary/stub/forwarder zones are never signed by this server.
+        if !zone.meta.kind.is_primary() {
+            return Err(Error::zone(format!(
+                "zone {origin} is a {} zone; only primary zones can be signed",
+                zone.meta.kind.as_str()
+            )));
+        }
         let key_dir = crate::dnssec::key_dir(&self.dir, &zone.origin);
         let keys = match crate::dnssec::load_keys(&key_dir, &zone.origin)? {
             Some(keys) => {
@@ -1341,6 +1873,34 @@ impl ZoneStore {
     fn zone_path(&self, origin: &Name) -> PathBuf {
         self.dir.join(zone_file_name(origin))
     }
+}
+
+/// Metadata sidecar of a zone file: `<zonefile-stem>.meta.json`.
+fn zone_meta_path(zone_file: &Path) -> PathBuf {
+    zone_file.with_extension("meta.json")
+}
+
+fn read_zone_meta(zone_file: &Path) -> Result<Option<ZoneMeta>> {
+    let path = zone_meta_path(zone_file);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| Error::zone(format!("cannot parse {}: {error}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_zone_meta(zone_file: &Path, meta: &ZoneMeta) -> Result<()> {
+    let path = zone_meta_path(zone_file);
+    let text = serde_json::to_string_pretty(meta)
+        .map_err(|error| Error::zone(format!("cannot encode zone metadata: {error}")))?;
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&temp, text)?;
+    fs::rename(&temp, &path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        Error::zone(format!("cannot write {}: {error}", path.display()))
+    })
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<()> {
@@ -1497,13 +2057,14 @@ ns1.sub IN A 192.0.2.40
             SAMPLE,
             None,
             PathBuf::from("example.com.zone"),
-            ZoneKind::Primary,
+            ZoneMeta::default(),
         )
         .unwrap()
     }
 
     fn lookup(zone: &Zone, qname: &str, qtype: RecordType) -> ZoneAnswer {
         zone.query(&name(qname), qtype, false)
+            .expect("authoritative zone answers")
     }
 
     fn types(records: &[Record]) -> Vec<RecordType> {
@@ -1552,7 +2113,7 @@ ns1.sub IN A 192.0.2.40
     fn wildcard_synthesizes_owner_name() {
         let zone = sample_zone();
         let qname = name("a.wild.example.com.");
-        let answer = zone.query(&qname, RecordType::A, false);
+        let answer = zone.query(&qname, RecordType::A, false).unwrap();
         assert_eq!(answer.answers.len(), 1);
         assert_eq!(answer.answers[0].name, qname);
     }
@@ -1769,7 +2330,7 @@ ns1.sub IN A 192.0.2.40
             "$ORIGIN example.com.\n$TTL 300\nwww IN A 192.0.2.1\n",
             None,
             PathBuf::from("bad.zone"),
-            ZoneKind::Primary,
+            ZoneMeta::default(),
         );
         assert!(error.is_err());
     }
@@ -1865,7 +2426,7 @@ b IN CNAME a
             text,
             None,
             PathBuf::from("loop.zone"),
-            ZoneKind::Primary,
+            ZoneMeta::default(),
         )
         .unwrap();
         let answer = lookup(&zone, "a.loop.example.", RecordType::A);
@@ -1878,6 +2439,7 @@ b IN CNAME a
 
         let keys: Vec<DNSKEY> = zone
             .query(zone.name(), RecordType::DNSKEY, true)
+            .expect("signed zone answers")
             .answers
             .iter()
             .filter_map(|record| match &record.data {
@@ -1936,7 +2498,7 @@ b IN CNAME a
         assert_eq!(status.algorithm, Some(DnssecAlgorithm::Ed25519));
 
         let zone = store.find_zone(&origin).unwrap();
-        let answer = zone.query(&origin, RecordType::DNSKEY, true);
+        let answer = zone.query(&origin, RecordType::DNSKEY, true).unwrap();
         assert_eq!(
             answer
                 .answers
@@ -1972,7 +2534,9 @@ b IN CNAME a
             )
             .unwrap();
         let zone = store.find_zone(&origin).unwrap();
-        let answer = zone.query(&name("api.example.com."), RecordType::A, true);
+        let answer = zone
+            .query(&name("api.example.com."), RecordType::A, true)
+            .unwrap();
         assert!(
             answer
                 .answers
@@ -1980,7 +2544,9 @@ b IN CNAME a
                 .any(|record| record.record_type() == RecordType::RRSIG)
         );
         assert_rrsigs_verify(&zone, &answer);
-        let nsec = zone.query(&name("api.example.com."), RecordType::NSEC, true);
+        let nsec = zone
+            .query(&name("api.example.com."), RecordType::NSEC, true)
+            .unwrap();
         assert!(
             nsec.answers
                 .iter()
@@ -1988,7 +2554,9 @@ b IN CNAME a
         );
 
         // NXDOMAIN carries the covering NSEC.
-        let missing = zone.query(&name("nope.example.com."), RecordType::A, true);
+        let missing = zone
+            .query(&name("nope.example.com."), RecordType::A, true)
+            .unwrap();
         assert_eq!(missing.rcode, ResponseCode::NXDomain);
         assert!(
             missing
@@ -2091,5 +2659,260 @@ b IN CNAME a
                 .iter()
                 .all(|record| !record.record_type().is_dnssec())
         );
+    }
+
+    // ---- Secondary/stub/forwarder zones ----
+
+    fn transfer_records(origin: &Name, serial: u32) -> Vec<Record> {
+        vec![
+            rr::soa(
+                origin.clone(),
+                300,
+                name("ns1.example.com."),
+                name("hostmaster.example.com."),
+                serial,
+                3600,
+                600,
+                604_800,
+                300,
+            ),
+            rr::ns(origin.clone(), 300, name("ns1.example.com.")),
+            rr::a(name("ns1.example.com."), 300, "192.0.2.53".parse().unwrap()),
+            rr::a(name("www.example.com."), 60, "192.0.2.10".parse().unwrap()),
+        ]
+    }
+
+    #[test]
+    fn zone_meta_persists_kind_across_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let primary: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        store
+            .create_with_options(
+                &origin,
+                ZoneCreateOptions {
+                    kind: ZoneKind::Secondary {
+                        primaries: vec![primary],
+                        tsig_key: Some("k1.".into()),
+                    },
+                    xfr_tsig_keys: vec!["k1.".into()],
+                },
+            )
+            .unwrap();
+        // The zone file and the metadata sidecar are both on disk.
+        let file = store.find_zone(&origin).unwrap().file.clone();
+        assert!(file.exists());
+        assert!(file.with_extension("meta.json").exists());
+        drop(store);
+
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let report = store.load_dir().unwrap();
+        assert_eq!(report.loaded, 1);
+        let zone = store.find_zone(&origin).unwrap();
+        assert_eq!(
+            zone.kind(),
+            &ZoneKind::Secondary {
+                primaries: vec![primary],
+                tsig_key: Some("k1.".into()),
+            }
+        );
+        assert_eq!(zone.meta().xfr_tsig_keys, vec!["k1.".to_string()]);
+
+        // Deleting the zone removes the metadata sidecar too.
+        assert!(store.delete(&origin).unwrap());
+        assert!(!file.with_extension("meta.json").exists());
+    }
+
+    #[test]
+    fn disabled_zone_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let file = store.find_zone(&origin).unwrap().file.clone();
+        let meta_path = file.with_extension("meta.json");
+        let mut meta: ZoneMeta =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta.disabled = true;
+        fs::write(&meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
+        drop(store);
+
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let report = store.load_dir().unwrap();
+        assert_eq!(report.loaded, 0);
+        assert!(store.find_zone(&origin).is_none());
+    }
+
+    #[test]
+    fn stub_and_forwarder_zones_match_but_do_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store
+            .create_with_options(
+                &name("stub.example."),
+                ZoneCreateOptions {
+                    kind: ZoneKind::Stub {
+                        primaries: vec!["192.0.2.9:53".parse().unwrap()],
+                    },
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        store
+            .create_with_options(
+                &name("forward.example."),
+                ZoneCreateOptions {
+                    kind: ZoneKind::Forwarder {
+                        targets: vec![FwdTarget {
+                            socket: "192.0.2.10:53".parse().unwrap(),
+                            protocol: FwdProtocol::Tcp,
+                        }],
+                    },
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let qname = name("www.stub.example.");
+        assert!(store.query(&qname, RecordType::A, false).is_none());
+        let (_, kind) = store.find_kind_zone(&qname).unwrap();
+        assert!(kind.is_stub());
+
+        let qname = name("www.forward.example.");
+        assert!(store.query(&qname, RecordType::A, false).is_none());
+        let (_, kind) = store.find_kind_zone(&qname).unwrap();
+        assert_eq!(
+            kind,
+            ZoneKind::Forwarder {
+                targets: vec![FwdTarget {
+                    socket: "192.0.2.10:53".parse().unwrap(),
+                    protocol: FwdProtocol::Tcp,
+                }],
+            }
+        );
+
+        // The stub server list starts from the configured primaries.
+        let stub = store.find_zone(&name("stub.example.")).unwrap();
+        assert_eq!(
+            stub.stub_servers(),
+            vec!["192.0.2.9:53".parse::<SocketAddr>().unwrap()]
+        );
+        stub.set_stub_servers(vec!["192.0.2.11:53".parse().unwrap()]);
+        assert_eq!(
+            stub.stub_servers(),
+            vec!["192.0.2.11:53".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn inactive_secondary_refuses_until_transferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store
+            .create_with_options(
+                &origin,
+                ZoneCreateOptions {
+                    kind: ZoneKind::Secondary {
+                        primaries: vec!["192.0.2.1:53".parse().unwrap()],
+                        tsig_key: None,
+                    },
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        assert!(!zone.secondary_active());
+        let answer = zone
+            .query(&name("www.example.com."), RecordType::A, false)
+            .unwrap();
+        assert!(answer.inactive);
+        assert_eq!(answer.rcode, ResponseCode::Refused);
+
+        let serial = zone
+            .replace_transferred(transfer_records(&origin, 7))
+            .unwrap();
+        assert_eq!(serial, 7);
+        zone.mark_secondary_success(serial);
+        assert!(zone.secondary_active());
+        let answer = zone
+            .query(&name("www.example.com."), RecordType::A, false)
+            .unwrap();
+        assert!(!answer.inactive);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(zone.local_serial(), 7);
+    }
+
+    #[test]
+    fn ixfr_history_replays_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        let start = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("one.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        let after_one = zone.local_serial();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("two.example.com."), 60, "192.0.2.2".parse().unwrap()),
+            )
+            .unwrap();
+        let after_two = zone.local_serial();
+
+        let delta = zone.ixfr_records(after_one).unwrap();
+        assert_eq!(
+            delta.first().and_then(|record| match &record.data {
+                RData::SOA(soa) => Some(soa.serial),
+                _ => None,
+            }),
+            Some(after_two)
+        );
+        assert_eq!(delta.last().unwrap().record_type(), RecordType::SOA);
+        assert!(
+            delta
+                .iter()
+                .any(|record| record.name == name("two.example.com."))
+        );
+        assert!(
+            !delta
+                .iter()
+                .any(|record| record.name == name("one.example.com."))
+        );
+
+        // Up to date: a single SOA.
+        assert_eq!(zone.ixfr_records(after_two).unwrap().len(), 1);
+        // Unknown serial: no chain, caller falls back to AXFR.
+        assert!(zone.ixfr_records(after_two.wrapping_add(99)).is_none());
+        // The full chain from the beginning is also replayable.
+        assert!(zone.ixfr_records(start).is_some());
+    }
+
+    #[test]
+    fn non_primary_zones_cannot_be_signed() {
+        use crate::dnssec::DnssecAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store
+            .create_with_options(
+                &origin,
+                ZoneCreateOptions {
+                    kind: ZoneKind::Stub {
+                        primaries: vec!["192.0.2.1:53".parse().unwrap()],
+                    },
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(store.sign_zone(&origin, DnssecAlgorithm::Ed25519).is_err());
     }
 }

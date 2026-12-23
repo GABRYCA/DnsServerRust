@@ -2,6 +2,7 @@
 
 use std::{
     net::SocketAddr,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -31,6 +32,8 @@ struct Running {
     task: JoinHandle<tdns_core::Result<()>>,
     udp: SocketAddr,
     tcp: SocketAddr,
+    dot: Vec<SocketAddr>,
+    doq: Vec<SocketAddr>,
     _dir: tempfile::TempDir,
 }
 
@@ -52,6 +55,8 @@ async fn start(mut config: Config) -> Running {
     let server = DnsServer::bind(config, auth).await.unwrap();
     let udp = server.udp_addresses()[0];
     let tcp = server.tcp_addresses()[0];
+    let dot = server.dot_addresses();
+    let doq = server.doq_addresses();
     let control = Arc::clone(server.control());
     let task = tokio::spawn(server.run());
     Running {
@@ -59,6 +64,8 @@ async fn start(mut config: Config) -> Running {
         task,
         udp,
         tcp,
+        dot,
+        doq,
         _dir: dir,
     }
 }
@@ -93,12 +100,22 @@ async fn udp_query(address: SocketAddr, message: &Message) -> Message {
 }
 
 async fn tcp_query(address: SocketAddr, message: &Message) -> Vec<Message> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream
         .write_all(&wire::tcp_frame(&wire::encode(message).unwrap()).unwrap())
         .await
         .unwrap();
+    read_framed_responses(&mut stream).await
+}
+
+/// Read length-prefixed DNS responses until EOF, an error rcode or the end of
+/// an AXFR (a second SOA matching the first).
+async fn read_framed_responses<S>(stream: &mut S) -> Vec<Message>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
     let mut responses = Vec::new();
     loop {
         let mut length = [0u8; 2];
@@ -499,5 +516,639 @@ async fn ignores_response_packets() {
             .await
             .is_err()
     );
+    running.stop().await;
+}
+
+/// Self-signed certificate for `localhost`, written as PEM files.
+fn test_certificate(dir: &Path) -> (PathBuf, PathBuf, String) {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let certificate_pem = certified.cert.pem();
+    let key_pem = certified.signing_key.serialize_pem();
+    let certificate = dir.join("cert.pem");
+    let private_key = dir.join("key.pem");
+    std::fs::write(&certificate, &certificate_pem).unwrap();
+    std::fs::write(&private_key, key_pem).unwrap();
+    (certificate, private_key, certificate_pem)
+}
+
+/// rustls client configuration trusting exactly the test certificate.
+fn client_tls_config(certificate_pem: &str, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let certificate =
+        rustls::pki_types::CertificateDer::from_pem_slice(certificate_pem.as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Arc::new(config)
+}
+
+async fn dot_connect(
+    address: SocketAddr,
+    certificate_pem: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let connector = tokio_rustls::TlsConnector::from(client_tls_config(certificate_pem, &[]));
+    let stream = TcpStream::connect(address).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
+    timeout(
+        Duration::from_secs(5),
+        connector.connect(server_name, stream),
+    )
+    .await
+    .expect("TLS handshake timeout")
+    .unwrap()
+}
+
+async fn dot_query(address: SocketAddr, certificate_pem: &str, message: &Message) -> Message {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = dot_connect(address, certificate_pem).await;
+    stream
+        .write_all(&wire::tcp_frame(&wire::encode(message).unwrap()).unwrap())
+        .await
+        .unwrap();
+    let mut length = [0u8; 2];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut length))
+        .await
+        .expect("response timeout")
+        .unwrap();
+    let mut payload = vec![0u8; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut payload).await.unwrap();
+    wire::decode(&payload).unwrap()
+}
+
+async fn dot_transfer(
+    address: SocketAddr,
+    certificate_pem: &str,
+    message: &Message,
+) -> Vec<Message> {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = dot_connect(address, certificate_pem).await;
+    stream
+        .write_all(&wire::tcp_frame(&wire::encode(message).unwrap()).unwrap())
+        .await
+        .unwrap();
+    read_framed_responses(&mut stream).await
+}
+
+async fn doq_query(address: SocketAddr, certificate_pem: &str, message: &Message) -> Message {
+    let client = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls_config(
+            certificate_pem,
+            &[b"doq"],
+        ))
+        .unwrap(),
+    ));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client);
+    let connection = timeout(
+        Duration::from_secs(5),
+        endpoint.connect(address, "localhost").unwrap(),
+    )
+    .await
+    .expect("DoQ connect timeout")
+    .unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(&wire::tcp_frame(&wire::encode(message).unwrap()).unwrap())
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let mut length = [0u8; 2];
+    timeout(Duration::from_secs(5), recv.read_exact(&mut length))
+        .await
+        .expect("DoQ response timeout")
+        .unwrap();
+    let mut payload = vec![0u8; usize::from(u16::from_be_bytes(length))];
+    recv.read_exact(&mut payload).await.unwrap();
+    let response = wire::decode(&payload).unwrap();
+    connection.close(0u32.into(), b"done");
+    response
+}
+
+#[tokio::test]
+async fn answers_zone_queries_and_axfr_over_dot() {
+    let certificate_dir = tempfile::tempdir().unwrap();
+    let (certificate, private_key, certificate_pem) = test_certificate(certificate_dir.path());
+    let mut config = Config::default();
+    config.transports.dot_enabled = true;
+    config.transports.dot_listen = vec!["127.0.0.1:0".parse().unwrap()];
+    config.transports.tls_certificate = Some(certificate);
+    config.transports.tls_private_key = Some(private_key);
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let running = start(config).await;
+    assert_eq!(running.dot.len(), 1);
+
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    let record = rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap());
+    running
+        .control
+        .zones()
+        .add_record(&origin, record.clone())
+        .unwrap();
+
+    let response = dot_query(
+        running.dot[0],
+        &certificate_pem,
+        &query("www.example.com.", RecordType::A),
+    )
+    .await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].data, record.data);
+
+    // AXFR is served over DoT just like over plain TCP.
+    let responses = dot_transfer(
+        running.dot[0],
+        &certificate_pem,
+        &query("example.com.", RecordType::AXFR),
+    )
+    .await;
+    assert!(!responses.is_empty());
+    assert_eq!(
+        responses.first().unwrap().answers[0].record_type(),
+        RecordType::SOA
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn answers_zone_queries_over_doq() {
+    let certificate_dir = tempfile::tempdir().unwrap();
+    let (certificate, private_key, certificate_pem) = test_certificate(certificate_dir.path());
+    let mut config = Config::default();
+    config.transports.doq_enabled = true;
+    config.transports.doq_listen = vec!["127.0.0.1:0".parse().unwrap()];
+    config.transports.tls_certificate = Some(certificate);
+    config.transports.tls_private_key = Some(private_key);
+    let running = start(config).await;
+    assert_eq!(running.doq.len(), 1);
+
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    let record = rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap());
+    running
+        .control
+        .zones()
+        .add_record(&origin, record.clone())
+        .unwrap();
+
+    // RFC 9250 requires the DNS message ID to be zero on the wire.
+    let mut message = query("www.example.com.", RecordType::A);
+    message.metadata.id = 0;
+    let response = doq_query(running.doq[0], &certificate_pem, &message).await;
+    assert_eq!(response.metadata.id, 0);
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].data, record.data);
+    running.stop().await;
+}
+
+// ---- Secondary/stub/forwarder zones, IXFR, NOTIFY and TSIG ----
+
+/// Poll `condition` every 25 ms for at most 5 seconds.
+async fn wait_for(mut condition: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Send a raw (possibly TSIG-signed) payload over TCP and collect every
+/// response frame until the server closes the connection.
+async fn raw_tcp_exchange(address: SocketAddr, payload: &[u8]) -> Vec<(Vec<u8>, Message)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(&wire::tcp_frame(payload).unwrap())
+        .await
+        .unwrap();
+    let mut responses = Vec::new();
+    loop {
+        let mut length = [0u8; 2];
+        match timeout(Duration::from_secs(5), stream.read_exact(&mut length)).await {
+            Err(_) => break,
+            Ok(Err(_)) => break,
+            Ok(Ok(_)) => {}
+        }
+        let length = usize::from(u16::from_be_bytes(length));
+        let mut frame = vec![0u8; length];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        let message = wire::decode(&frame).unwrap();
+        responses.push((frame, message));
+    }
+    responses
+}
+
+fn soa_serial(record: &tdns_proto::dns::Record) -> Option<u32> {
+    match &record.data {
+        tdns_proto::dns::RData::SOA(soa) => Some(soa.serial),
+        _ => None,
+    }
+}
+
+fn apex_soa(control: &ServerControl, origin: &Name) -> tdns_proto::dns::Record {
+    use tdns_proto::name::NameExt;
+    control
+        .zones()
+        .records(origin)
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            record.record_type() == RecordType::SOA && record.name.canonical() == origin.canonical()
+        })
+        .expect("zone has an apex SOA")
+}
+
+#[tokio::test]
+async fn forwarder_zone_answers_through_its_targets() {
+    use tdns_core::zone::{FwdProtocol, FwdTarget, ZoneCreateOptions, ZoneKind};
+
+    // Upstream authoritative server for example.com.
+    let upstream = start(Config::default()).await;
+    let origin = name("example.com.");
+    upstream.control.zones().create(&origin).unwrap();
+    upstream
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.77".parse().unwrap()),
+        )
+        .unwrap();
+
+    let running = start(Config::default()).await;
+    running
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Forwarder {
+                    targets: vec![FwdTarget {
+                        socket: upstream.udp,
+                        protocol: FwdProtocol::Udp,
+                    }],
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let response = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(
+        response.answers[0].data,
+        rr::a(name("www.example.com."), 60, "192.0.2.77".parse().unwrap()).data
+    );
+    running.stop().await;
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn stub_zone_resolves_through_its_primaries() {
+    use tdns_core::zone::{ZoneCreateOptions, ZoneKind};
+
+    let upstream = start(Config::default()).await;
+    let origin = name("example.com.");
+    upstream.control.zones().create(&origin).unwrap();
+    upstream
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.88".parse().unwrap()),
+        )
+        .unwrap();
+
+    let running = start(Config::default()).await;
+    running
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Stub {
+                    primaries: vec![upstream.udp],
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let response = udp_query(running.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].record_type(), RecordType::A);
+    running.stop().await;
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn secondary_zone_transfers_and_accepts_notify() {
+    use tdns_core::zone::{ZoneCreateOptions, ZoneKind};
+    use tdns_proto::dns::OpCode;
+
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let primary = start(config).await;
+    let origin = name("example.com.");
+    primary.control.zones().create(&origin).unwrap();
+    primary
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.5".parse().unwrap()),
+        )
+        .unwrap();
+    let first_serial = primary
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+
+    let secondary = start(Config::default()).await;
+    secondary
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Secondary {
+                    primaries: vec![primary.tcp],
+                    tsig_key: None,
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+    let refresher = tokio::spawn({
+        let control = Arc::clone(&secondary.control);
+        async move { control.run_zone_refreshers().await }
+    });
+    secondary.control.trigger_zone_refresh(&origin);
+
+    // The zone is inactive until the first transfer and then answers.
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.secondary_active() && zone.local_serial() == first_serial)
+                .unwrap_or(false)
+        },
+        "secondary AXFR",
+    )
+    .await;
+    let response = udp_query(secondary.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.metadata.authoritative);
+    assert_eq!(response.answers.len(), 1);
+
+    // A change on the primary plus a NOTIFY makes the secondary pull it.
+    primary
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("api.example.com."), 60, "192.0.2.6".parse().unwrap()),
+        )
+        .unwrap();
+    let second_serial = primary
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+    let mut notify = Message::query();
+    notify.metadata.op_code = OpCode::Notify;
+    notify.metadata.authoritative = true;
+    notify.add_query(Query::query(origin.clone(), RecordType::SOA));
+    notify.add_answer(apex_soa(&primary.control, &origin));
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&wire::encode(&notify).unwrap(), secondary.udp)
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 4096];
+    let (received, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))
+        .await
+        .expect("NOTIFY response timeout")
+        .unwrap();
+    let response = wire::decode(&buffer[..received]).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.local_serial() == second_serial)
+                .unwrap_or(false)
+        },
+        "secondary IXFR after NOTIFY",
+    )
+    .await;
+    let response = udp_query(secondary.udp, &query("api.example.com.", RecordType::A)).await;
+    assert_eq!(response.answers.len(), 1);
+
+    // A NOTIFY for a primary zone is refused (only secondaries/stubs accept).
+    let mut notify = Message::query();
+    notify.metadata.op_code = OpCode::Notify;
+    notify.add_query(Query::query(origin.clone(), RecordType::SOA));
+    notify.add_answer(apex_soa(&primary.control, &origin));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&wire::encode(&notify).unwrap(), primary.udp)
+        .await
+        .unwrap();
+    let (received, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))
+        .await
+        .expect("NOTIFY response timeout")
+        .unwrap();
+    let response = wire::decode(&buffer[..received]).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+
+    refresher.abort();
+    secondary.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test]
+async fn ixfr_serves_deltas_over_tcp() {
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("one.example.com."), 60, "192.0.2.1".parse().unwrap()),
+        )
+        .unwrap();
+    let after_one = running
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("two.example.com."), 60, "192.0.2.2".parse().unwrap()),
+        )
+        .unwrap();
+    let after_two = running
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+    assert!(after_two.wrapping_sub(after_one) > 0);
+
+    // IXFR query carrying the client's SOA (the after_one version).
+    let mut client_soa = apex_soa(&running.control, &origin);
+    if let tdns_proto::dns::RData::SOA(mut data) = client_soa.data.clone() {
+        data.serial = after_one;
+        client_soa = tdns_proto::dns::Record::from_rdata(
+            client_soa.name.clone(),
+            client_soa.ttl,
+            tdns_proto::dns::RData::SOA(data),
+        );
+    }
+    let mut ixfr = query("example.com.", RecordType::IXFR);
+    ixfr.add_authority(client_soa);
+
+    let responses = tcp_query(running.tcp, &ixfr).await;
+    let answers: Vec<_> = responses
+        .iter()
+        .flat_map(|message| message.answers.clone())
+        .collect();
+    assert_eq!(answers.first().and_then(soa_serial), Some(after_two));
+    assert_eq!(answers.last().and_then(soa_serial), Some(after_two));
+    assert!(
+        answers
+            .iter()
+            .any(|record| record.name == name("two.example.com.")),
+        "the delta must add the new record"
+    );
+    assert!(
+        !answers
+            .iter()
+            .any(|record| record.name == name("one.example.com.")),
+        "IXFR must not resend the whole zone"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tsig_protects_zone_transfers() {
+    use base64::Engine;
+    use tdns_core::{
+        config::TsigKeyConfig,
+        tsig::{TsigKey, sign_request, verify_response},
+        zone::{ZoneCreateOptions, ZoneKind},
+    };
+
+    let secret = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef0123");
+    let other_secret =
+        base64::engine::general_purpose::STANDARD.encode(b"another-secret-value-1234");
+    let mut config = Config::default();
+    // Empty transfer ACL: only TSIG authorizes.
+    config.zones.tsig_keys = vec![
+        TsigKeyConfig {
+            name: "k1.".into(),
+            secret_base64: secret.clone(),
+        },
+        TsigKeyConfig {
+            name: "k2.".into(),
+            secret_base64: other_secret.clone(),
+        },
+    ];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Primary,
+                xfr_tsig_keys: vec!["k1.".into()],
+            },
+        )
+        .unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.9".parse().unwrap()),
+        )
+        .unwrap();
+
+    // Unsigned AXFR is refused even though the peer is local.
+    let responses = tcp_query(running.tcp, &query("example.com.", RecordType::AXFR)).await;
+    assert_eq!(responses[0].metadata.response_code, ResponseCode::Refused);
+
+    // Signed AXFR with the listed key is accepted and the response verifies.
+    let key = TsigKey::from_config("k1.", &secret).unwrap();
+    let mut message = query("example.com.", RecordType::AXFR);
+    let signed = sign_request(&mut message, &key).unwrap();
+    let request_mac = message.signature().unwrap().data.mac.clone();
+    let responses = raw_tcp_exchange(running.tcp, &signed).await;
+    assert!(!responses.is_empty());
+    let (raw, first) = &responses[0];
+    assert_eq!(first.metadata.response_code, ResponseCode::NoError);
+    verify_response(raw, &key, Some(&request_mac), true).unwrap();
+    let answers: Vec<_> = responses
+        .iter()
+        .flat_map(|(_, message)| message.answers.clone())
+        .collect();
+    assert_eq!(answers.first().unwrap().record_type(), RecordType::SOA);
+    assert_eq!(answers.last().unwrap().record_type(), RecordType::SOA);
+
+    // A signed request with a key the zone does not list is refused.
+    let other_key = TsigKey::from_config("k2.", &other_secret).unwrap();
+    let mut message = query("example.com.", RecordType::AXFR);
+    let signed = sign_request(&mut message, &other_key).unwrap();
+    let responses = raw_tcp_exchange(running.tcp, &signed).await;
+    assert_eq!(responses[0].1.metadata.response_code, ResponseCode::Refused);
+
+    // A bad MAC gets NOTAUTH: flip one byte of the TSIG MAC itself.
+    let mac = message.signature().unwrap().data.mac.clone();
+    let position = signed
+        .windows(mac.len())
+        .position(|window| window == mac.as_slice())
+        .expect("MAC present in the signed payload");
+    let mut tampered = signed.clone();
+    tampered[position] ^= 0xff;
+    let responses = raw_tcp_exchange(running.tcp, &tampered).await;
+    assert_eq!(responses[0].1.metadata.response_code, ResponseCode::NotAuth);
+
     running.stop().await;
 }

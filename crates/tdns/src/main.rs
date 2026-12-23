@@ -19,7 +19,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -120,6 +120,11 @@ async fn run(cli: Cli) -> Result<()> {
 async fn serve(config_path: Option<&Path>) -> Result<()> {
     let config = Config::load(config_path)?;
     let _logging_guard = init_logging(&config.logging)?;
+    if config.transports.doh3_enabled {
+        warn!(
+            "DoH3 deferred: DNS-over-HTTP/3 is not implemented; transports.doh3_enabled is ignored"
+        );
+    }
 
     let api_enabled = config.api.enabled;
     let api_listen = config.api.listen;
@@ -142,6 +147,15 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
 
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
     tasks.spawn(async move { server.run().await.map_err(anyhow::Error::from) });
+
+    // Secondary/stub zone refreshers and the NOTIFY sender.
+    {
+        let control = Arc::clone(&control);
+        tasks.spawn(async move {
+            control.run_zone_refreshers().await;
+            Ok(())
+        });
+    }
 
     if api_enabled {
         let listener = match TcpListener::bind(api_listen).await {
@@ -223,6 +237,7 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
 
     if control.config().dhcp.enabled {
         let dhcp = DhcpServer::new(control.config().dhcp.clone(), Some(Arc::clone(&control)))?;
+        control.set_dhcp_server(Arc::clone(&dhcp));
         let shutdown = control.shutdown().clone();
         tasks.spawn(async move { dhcp.run(shutdown).await.map_err(anyhow::Error::from) });
     }

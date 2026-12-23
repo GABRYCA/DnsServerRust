@@ -688,3 +688,339 @@ async fn malformed_json_is_a_json_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body_json(&body)["error"].is_string());
 }
+
+// -- DHCP API ---------------------------------------------------------------
+
+use std::{collections::HashMap, net::Ipv4Addr, time::Duration};
+
+use tdns_core::{
+    config::{DhcpConfig, DhcpScopeConfig},
+    dhcp::{DhcpMessage, DhcpServer},
+};
+use tokio::{net::UdpSocket, time::timeout};
+
+/// Like [`TestServer`], but with a DHCP section and access to the control
+/// handle so tests can register a running DHCP server.
+struct DhcpTestServer {
+    app: Router,
+    control: Arc<ServerControl>,
+    _dir: tempfile::TempDir,
+}
+
+impl DhcpTestServer {
+    fn new(dhcp: DhcpConfig) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.recursion.mode = RecursionMode::Deny;
+        config.dhcp = dhcp;
+
+        let init = AuthService::load(&config.api).expect("auth service");
+        init.service.set_password(PASSWORD).expect("password");
+        let control = ServerControl::new(config, Arc::new(init.service)).expect("control");
+        Self {
+            app: router(ApiState::new(Arc::clone(&control))),
+            control,
+            _dir: dir,
+        }
+    }
+
+    async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
+        let response = self.app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, headers, body)
+    }
+
+    async fn login_as(&self, username: Option<&str>, password: &str) -> String {
+        let mut body = json!({ "password": password });
+        if let Some(username) = username {
+            body["username"] = json!(username);
+        }
+        let request = with_connect_info(json_request(Method::POST, "/api/login", body));
+        let (status, _, body) = self.send(request).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        body_json(&body)["token"]
+            .as_str()
+            .expect("token")
+            .to_owned()
+    }
+
+    async fn create_user(&self, token: &str, username: &str, password: &str, groups: Value) {
+        let request = with_token(
+            json_request(
+                Method::POST,
+                "/api/users",
+                json!({ "username": username, "password": password, "groups": groups }),
+            ),
+            token,
+        );
+        let (status, _, body) = self.send(request).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+}
+
+fn dhcp_test_scope() -> DhcpScopeConfig {
+    DhcpScopeConfig {
+        name: "lan".into(),
+        bind: "127.0.0.1:0".parse().expect("bind"),
+        starting_address: "192.168.50.100".parse().expect("start"),
+        ending_address: "192.168.50.102".parse().expect("end"),
+        subnet_mask: "255.255.255.0".parse().expect("mask"),
+        lease_time_secs: 600,
+        domain_name: Some("lan.test".into()),
+        dns_servers: vec!["192.168.50.1".parse().expect("dns")],
+        router: Some("192.168.50.1".parse().expect("router")),
+        exclusions: vec!["192.168.50.101".parse().expect("exclusion")],
+        reservations: HashMap::from([(
+            "02:00:00:00:00:09".into(),
+            "192.168.50.100".parse().expect("reservation"),
+        )]),
+        ..DhcpScopeConfig::default()
+    }
+}
+
+fn dhcp_test_config() -> DhcpConfig {
+    DhcpConfig {
+        enabled: true,
+        scopes: vec![dhcp_test_scope()],
+        leases_file: None,
+    }
+}
+
+const DHCP_CLIENT_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x42];
+
+fn client_key(mac: [u8; 6]) -> String {
+    mac.iter().map(|octet| format!("{octet:02x}")).collect()
+}
+
+/// Hand-built DISCOVER/REQUEST packet: option 53 message type and, when
+/// requested, option 50 requested address.
+fn dhcp_packet(message_type: u8, xid: u32, requested: Option<Ipv4Addr>) -> DhcpMessage {
+    let mut chaddr = [0u8; 16];
+    chaddr[..6].copy_from_slice(&DHCP_CLIENT_MAC);
+    let mut options = vec![(53u8, vec![message_type])];
+    if let Some(address) = requested {
+        options.push((50u8, address.octets().to_vec()));
+    }
+    DhcpMessage {
+        op: 1,
+        htype: 1,
+        hlen: 6,
+        hops: 0,
+        xid,
+        secs: 0,
+        flags: 0x8000,
+        ciaddr: Ipv4Addr::UNSPECIFIED,
+        yiaddr: Ipv4Addr::UNSPECIFIED,
+        siaddr: Ipv4Addr::UNSPECIFIED,
+        giaddr: Ipv4Addr::UNSPECIFIED,
+        chaddr,
+        sname: [0; 64],
+        file: [0; 128],
+        options,
+    }
+}
+
+/// Register a DHCP server on an ephemeral loopback port in `control`, obtain
+/// a real lease for [`DHCP_CLIENT_MAC`] over UDP, then stop the server.
+async fn seed_dhcp_lease(server: &DhcpTestServer) -> String {
+    let running = DhcpServer::new(dhcp_test_config(), None).expect("dhcp server");
+    let sockets = running.bind().await.expect("bind dhcp");
+    let address = sockets[0].local_addr().expect("dhcp local addr");
+    server.control.set_dhcp_server(Arc::clone(&running));
+    let shutdown = server.control.shutdown().clone();
+    let task = tokio::spawn(Arc::clone(&running).serve(sockets, shutdown.clone()));
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+    let mut buffer = [0u8; 2048];
+
+    client
+        .send_to(&dhcp_packet(1, 0x4242, None).encode(), address)
+        .await
+        .expect("discover");
+    let (len, _) = timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+        .await
+        .expect("offer timeout")
+        .expect("offer");
+    let offer = DhcpMessage::parse(&buffer[..len]).expect("offer parse");
+    assert_eq!(offer.message_type(), Some(2), "expected DHCPOFFER");
+
+    client
+        .send_to(
+            &dhcp_packet(3, 0x4242, Some(offer.yiaddr)).encode(),
+            address,
+        )
+        .await
+        .expect("request");
+    let (len, _) = timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+        .await
+        .expect("ack timeout")
+        .expect("ack");
+    let ack = DhcpMessage::parse(&buffer[..len]).expect("ack parse");
+    assert_eq!(ack.message_type(), Some(5), "expected DHCPACK");
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .expect("dhcp task stops")
+        .expect("dhcp task joins")
+        .expect("dhcp task result");
+    client_key(DHCP_CLIENT_MAC)
+}
+
+#[tokio::test]
+async fn dhcp_scopes_are_listed() {
+    let server = DhcpTestServer::new(dhcp_test_config());
+    let admin = server.login_as(None, PASSWORD).await;
+    server
+        .create_user(&admin, "viewer", "viewer password", json!(["Everyone"]))
+        .await;
+    let viewer = server.login_as(Some("viewer"), "viewer password").await;
+
+    // Everyone holds DhcpServer view, so a plain viewer may list scopes.
+    let (status, _, body) = server
+        .send(with_token(
+            request(Method::GET, "/api/dhcp/scopes"),
+            &viewer,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let value = body_json(&body);
+    assert_eq!(value["enabled"], true);
+    let scopes = value["scopes"].as_array().expect("scopes");
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0]["name"], "lan");
+    assert_eq!(scopes[0]["bind"], "127.0.0.1:0");
+    assert_eq!(scopes[0]["starting_address"], "192.168.50.100");
+    assert_eq!(scopes[0]["ending_address"], "192.168.50.102");
+    assert_eq!(scopes[0]["lease_time_secs"], 600);
+    assert_eq!(scopes[0]["domain_name"], "lan.test");
+    assert_eq!(
+        scopes[0]["reservations"]["02:00:00:00:00:09"],
+        "192.168.50.100"
+    );
+    assert_eq!(scopes[0]["exclusions"][0], "192.168.50.101");
+    assert_eq!(scopes[0]["dns_updates"], true);
+}
+
+#[tokio::test]
+async fn dhcp_leases_empty_without_server() {
+    let server = DhcpTestServer::new(DhcpConfig::default());
+    let admin = server.login_as(None, PASSWORD).await;
+
+    let (status, _, body) = server
+        .send(with_token(request(Method::GET, "/api/dhcp/leases"), &admin))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["leases"], json!([]));
+
+    // Scopes still come from the configuration while DHCP is disabled.
+    let (status, _, body) = server
+        .send(with_token(request(Method::GET, "/api/dhcp/scopes"), &admin))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["enabled"], false);
+    assert_eq!(body_json(&body)["scopes"], json!([]));
+}
+
+#[tokio::test]
+async fn dhcp_release_without_server_is_503() {
+    let server = DhcpTestServer::new(DhcpConfig::default());
+    let admin = server.login_as(None, PASSWORD).await;
+
+    let release = with_token(
+        json_request(
+            Method::POST,
+            "/api/dhcp/leases/release",
+            json!({ "client_key": "020000000042" }),
+        ),
+        &admin,
+    );
+    let (status, _, body) = server.send(release).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
+    assert!(body_json(&body)["error"].is_string());
+}
+
+#[tokio::test]
+async fn dhcp_lease_release_lifecycle_and_rbac() {
+    let server = DhcpTestServer::new(dhcp_test_config());
+    let admin = server.login_as(None, PASSWORD).await;
+    server
+        .create_user(&admin, "viewer", "viewer password", json!(["Everyone"]))
+        .await;
+    let viewer = server.login_as(Some("viewer"), "viewer password").await;
+
+    let key = seed_dhcp_lease(&server).await;
+
+    let (status, _, body) = server
+        .send(with_token(
+            request(Method::GET, "/api/dhcp/leases"),
+            &viewer,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let leases = body_json(&body)["leases"]
+        .as_array()
+        .cloned()
+        .expect("leases");
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["client_key"], key);
+    assert_eq!(leases[0]["mac"], "02:00:00:00:00:42");
+    assert!(
+        leases[0]["ip"]
+            .as_str()
+            .expect("ip")
+            .starts_with("192.168.50.")
+    );
+    assert!(leases[0]["expires_unix"].as_u64().expect("expiry") > 0);
+
+    // Everyone holds DhcpServer view but not modify.
+    let release = with_token(
+        json_request(
+            Method::POST,
+            "/api/dhcp/leases/release",
+            json!({ "client_key": key }),
+        ),
+        &viewer,
+    );
+    let (status, _, body) = server.send(release).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+
+    let release = with_token(
+        json_request(
+            Method::POST,
+            "/api/dhcp/leases/release",
+            json!({ "client_key": key }),
+        ),
+        &admin,
+    );
+    let (status, _, body) = server.send(release).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["released"], true);
+
+    let (status, _, body) = server
+        .send(with_token(request(Method::GET, "/api/dhcp/leases"), &admin))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["leases"], json!([]));
+
+    // Unknown client keys are 404.
+    let release = with_token(
+        json_request(
+            Method::POST,
+            "/api/dhcp/leases/release",
+            json!({ "client_key": "deadbeef" }),
+        ),
+        &admin,
+    );
+    let (status, _, _) = server.send(release).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

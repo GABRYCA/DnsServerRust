@@ -94,13 +94,27 @@ impl Recursor {
         &self.root_servers
     }
 
-    /// Resolve a client request iteratively.
+    /// Resolve a client request iteratively, starting at the root hints.
     pub async fn resolve(&self, request: &Message) -> Result<Message> {
+        let servers = self.root_servers.clone();
+        self.resolve_from(request, &servers, &Name::root()).await
+    }
+
+    /// Resolve a client request iteratively, starting at `servers` as the
+    /// nameservers of `zone` (used by stub zones).
+    pub async fn resolve_from(
+        &self,
+        request: &Message,
+        servers: &[SocketAddr],
+        zone: &Name,
+    ) -> Result<Message> {
         if request.queries.len() != 1 {
             return Err(Error::Upstream(
                 "recursive resolution requires exactly one question".into(),
             ));
         }
+        let initial_servers = servers.to_vec();
+        let initial_zone = zone.canonical();
         let question = &request.queries[0];
         let qtype = question.query_type();
         let mut current = question.name().canonical();
@@ -114,7 +128,9 @@ impl Recursor {
             if !visited.insert(current.clone()) {
                 break;
             }
-            let response = self.resolve_name(&current, qtype, request, 0).await?;
+            let response = self
+                .resolve_name(&current, qtype, request, 0, &initial_servers, &initial_zone)
+                .await?;
             rcode = response.metadata.response_code;
             for record in &response.answers {
                 if !answers.contains(record) {
@@ -158,9 +174,11 @@ impl Recursor {
         qtype: RecordType,
         request: &Message,
         depth: u8,
+        initial_servers: &[SocketAddr],
+        initial_zone: &Name,
     ) -> Result<Message> {
-        let mut servers = self.root_servers.clone();
-        let mut zone = Name::root();
+        let mut servers = initial_servers.to_vec();
+        let mut zone = initial_zone.clone();
         let mut visited_zones = HashSet::new();
 
         for _ in 0..MAX_DEPTH {
@@ -230,9 +248,17 @@ impl Recursor {
             if addresses.is_empty() && depth < MAX_NS_RESOLUTION_DEPTH {
                 for target in ns_records.iter().filter_map(ns_target).take(2) {
                     debug!(%target, "resolving nameserver address");
-                    if let Ok(ns_response) =
-                        Box::pin(self.resolve_name(&target, RecordType::A, request, depth + 1))
-                            .await
+                    // Nameserver addresses are resolved from the root hints,
+                    // even when the caller started at a stub zone.
+                    if let Ok(ns_response) = Box::pin(self.resolve_name(
+                        &target,
+                        RecordType::A,
+                        request,
+                        depth + 1,
+                        &self.root_servers,
+                        &Name::root(),
+                    ))
+                    .await
                     {
                         addresses.extend(addresses_for_name(
                             &target,

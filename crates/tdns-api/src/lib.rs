@@ -12,6 +12,7 @@
 //! [`Arc`].
 
 mod admin;
+mod dhcp;
 mod doh;
 mod error;
 mod listener;
@@ -98,6 +99,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/cache/flush", post(admin::flush_cache))
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))
+        .route("/api/dhcp/scopes", get(dhcp::list_scopes))
+        .route("/api/dhcp/leases", get(dhcp::list_leases))
+        .route("/api/dhcp/leases/release", post(dhcp::release_lease))
         .route(
             "/api/auth/token",
             post(admin::create_token).delete(admin::revoke_token),

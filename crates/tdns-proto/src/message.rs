@@ -10,6 +10,10 @@ pub enum Transport {
     Udp,
     Tcp,
     Doh,
+    /// DNS over TLS (RFC 7858).
+    Dot,
+    /// DNS over QUIC (RFC 9250).
+    Doq,
 }
 
 impl Transport {
@@ -17,12 +21,14 @@ impl Transport {
     pub fn max_message_size(self, udp_payload: u16) -> usize {
         match self {
             Self::Udp => usize::from(udp_payload.max(512)),
-            Self::Tcp | Self::Doh => usize::from(u16::MAX),
+            // Stream transports use the 16-bit length prefix (RFC 1035 4.2.2,
+            // RFC 9250 section 4.2), so the message itself may be 65535 bytes.
+            Self::Tcp | Self::Doh | Self::Dot | Self::Doq => usize::from(u16::MAX),
         }
     }
 
     pub fn is_stream(self) -> bool {
-        matches!(self, Self::Tcp | Self::Doh)
+        matches!(self, Self::Tcp | Self::Doh | Self::Dot | Self::Doq)
     }
 }
 

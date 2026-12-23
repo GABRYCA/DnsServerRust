@@ -739,6 +739,25 @@ impl DhcpServer {
             .unwrap_or_default()
     }
 
+    /// Release the lease held by `client_key` on behalf of the API.
+    ///
+    /// Removes the lease and the DNS records published for it, exactly like a
+    /// DHCP RELEASE or an expired lease. Returns whether a lease existed.
+    pub async fn release_by_client_key(&self, key: &str) -> bool {
+        let removed = match self.leases.lock() {
+            Ok(mut leases) => leases.remove(key),
+            Err(_) => None,
+        };
+        let Some(lease) = removed else {
+            return false;
+        };
+        if let Some(scope) = self.scope_for_ip(lease.ip) {
+            self.remove_dns(scope, &lease);
+        }
+        self.persist();
+        true
+    }
+
     /// Bind one UDP socket per enabled scope.
     pub async fn bind(&self) -> Result<Vec<BoundScope>> {
         let mut sockets = Vec::with_capacity(self.scopes.len());

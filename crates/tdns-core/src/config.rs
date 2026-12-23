@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tdns_proto::name::NameExt;
 
 use crate::{
     acl::NetworkAcl,
@@ -27,6 +28,7 @@ pub struct Config {
     pub api: ApiConfig,
     pub logging: LoggingConfig,
     pub dhcp: DhcpConfig,
+    pub transports: TransportsConfig,
 }
 
 impl Config {
@@ -119,6 +121,24 @@ impl Config {
         if let Some(value) = env_str("TDNS_LOG_LEVEL") {
             self.logging.level = value;
         }
+        if let Some(value) = env_str("TDNS_DOT_ENABLED") {
+            self.transports.dot_enabled = parse_value(&value, "TDNS_DOT_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_DOT_LISTEN") {
+            self.transports.dot_listen = parse_csv(&value)?;
+        }
+        if let Some(value) = env_str("TDNS_DOQ_ENABLED") {
+            self.transports.doq_enabled = parse_value(&value, "TDNS_DOQ_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_DOQ_LISTEN") {
+            self.transports.doq_listen = parse_csv(&value)?;
+        }
+        if let Some(value) = env_str("TDNS_TLS_CERTIFICATE") {
+            self.transports.tls_certificate = Some(PathBuf::from(value));
+        }
+        if let Some(value) = env_str("TDNS_TLS_PRIVATE_KEY") {
+            self.transports.tls_private_key = Some(PathBuf::from(value));
+        }
         Ok(())
     }
 
@@ -196,6 +216,8 @@ impl Config {
             return Err(Error::Config("server.domain must not be empty".into()));
         }
         self.dhcp.validate()?;
+        self.transports.validate()?;
+        self.zones.validate()?;
         Ok(())
     }
 
@@ -420,6 +442,8 @@ pub struct ZonesConfig {
     pub default_ttl: u32,
     /// ACL for AXFR/IXFR requests. Empty denies transfers.
     pub allow_axfr_from: Vec<String>,
+    /// TSIG keys used to authenticate zone transfers and NOTIFY messages.
+    pub tsig_keys: Vec<TsigKeyConfig>,
 }
 
 impl Default for ZonesConfig {
@@ -429,8 +453,40 @@ impl Default for ZonesConfig {
             auto_reload: true,
             default_ttl: 300,
             allow_axfr_from: Vec::new(),
+            tsig_keys: Vec::new(),
         }
     }
+}
+
+impl ZonesConfig {
+    /// Check invariants that serde cannot express: TSIG key names must be
+    /// valid and unique, and their secrets must decode to at least 16 bytes.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for key in &self.tsig_keys {
+            let name = crate::tsig::parse_key_name(&key.name)?;
+            if !seen.insert(name.canonical()) {
+                return Err(Error::Config(format!("duplicate TSIG key {name}")));
+            }
+            let secret = crate::tsig::decode_secret(&key.secret_base64)?;
+            if secret.len() < 16 {
+                return Err(Error::Config(format!(
+                    "TSIG key {name}: secret must decode to at least 16 bytes"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One TSIG key in the configuration file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TsigKeyConfig {
+    /// Key name, e.g. `"xfr-key."`.
+    pub name: String,
+    /// Shared secret, base64 encoded.
+    pub secret_base64: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -665,6 +721,83 @@ impl DhcpScopeConfig {
     }
 }
 
+/// Encrypted DNS listener settings (`[transports]` in the configuration
+/// file): DNS-over-TLS (RFC 7858) and DNS-over-QUIC (RFC 9250).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransportsConfig {
+    pub dot_enabled: bool,
+    /// Addresses bound for DNS-over-TLS.
+    pub dot_listen: Vec<SocketAddr>,
+    pub doq_enabled: bool,
+    /// Addresses bound for DNS-over-QUIC.
+    pub doq_listen: Vec<SocketAddr>,
+    /// Accepted for forward compatibility; DNS-over-HTTP/3 is not served yet.
+    pub doh3_enabled: bool,
+    /// PEM certificate chain. Compatibility note: upstream Technitium uses a
+    /// single PKCS#12 file (`certificate.pfx`) plus a password; we accept a
+    /// PEM certificate and key instead because RustCrypto's PKCS#12 support
+    /// would add another dependency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_certificate: Option<PathBuf>,
+    /// PEM private key (PKCS#8, SEC1 or PKCS#1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_private_key: Option<PathBuf>,
+}
+
+impl TransportsConfig {
+    /// Check invariants that serde cannot express.
+    pub fn validate(&self) -> Result<()> {
+        if self.dot_enabled {
+            for address in &self.dot_listen {
+                if address.port() == 53 {
+                    return Err(Error::Config(format!(
+                        "transports.dot_listen {address} must not use port 53 (plain DNS)"
+                    )));
+                }
+            }
+        }
+        if self.doq_enabled {
+            for address in &self.doq_listen {
+                if address.port() == 53 {
+                    return Err(Error::Config(format!(
+                        "transports.doq_listen {address} must not use port 53 (plain DNS)"
+                    )));
+                }
+            }
+        }
+        if (self.dot_enabled || self.doq_enabled)
+            && (self.tls_certificate.is_none() || self.tls_private_key.is_none())
+        {
+            return Err(Error::Config(
+                "transports.tls_certificate and transports.tls_private_key are required when DoT or DoQ is enabled"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for TransportsConfig {
+    fn default() -> Self {
+        Self {
+            dot_enabled: false,
+            dot_listen: vec![
+                "0.0.0.0:853".parse().expect("valid default"),
+                "[::]:853".parse().expect("valid default"),
+            ],
+            doq_enabled: false,
+            doq_listen: vec![
+                "0.0.0.0:853".parse().expect("valid default"),
+                "[::]:853".parse().expect("valid default"),
+            ],
+            doh3_enabled: false,
+            tls_certificate: None,
+            tls_private_key: None,
+        }
+    }
+}
+
 fn env_str(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.trim().is_empty())
 }
@@ -831,6 +964,89 @@ mod tests {
     }
 
     #[test]
+    fn transports_default_to_disabled() {
+        let config = Config::default();
+        assert!(!config.transports.dot_enabled);
+        assert!(!config.transports.doq_enabled);
+        assert!(!config.transports.doh3_enabled);
+        assert_eq!(
+            config.transports.dot_listen[0],
+            "0.0.0.0:853".parse().unwrap()
+        );
+        assert_eq!(
+            config.transports.doq_listen[0],
+            "0.0.0.0:853".parse().unwrap()
+        );
+        assert!(config.transports.tls_certificate.is_none());
+        assert!(config.transports.tls_private_key.is_none());
+    }
+
+    #[test]
+    fn transports_reject_port_53() {
+        let mut config = Config::default();
+        config.transports.dot_enabled = true;
+        config.transports.dot_listen = vec!["127.0.0.1:53".parse().unwrap()];
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.transports.doq_enabled = true;
+        config.transports.doq_listen = vec!["127.0.0.1:53".parse().unwrap()];
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn transports_require_certificate_when_enabled() {
+        let mut config = Config::default();
+        config.transports.dot_enabled = true;
+        assert!(config.validate().is_err());
+
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        assert!(config.validate().is_err());
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        config.validate().unwrap();
+
+        let mut config = Config::default();
+        config.transports.doq_enabled = true;
+        assert!(config.validate().is_err());
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_transports_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [transports]
+            dot_enabled = true
+            dot_listen = ["127.0.0.1:8853"]
+            doq_enabled = true
+            doq_listen = ["127.0.0.1:8854"]
+            doh3_enabled = true
+            tls_certificate = "cert.pem"
+            tls_private_key = "key.pem"
+            "#,
+        )
+        .unwrap();
+        assert!(config.transports.dot_enabled);
+        assert_eq!(config.transports.dot_listen.len(), 1);
+        assert!(config.transports.doq_enabled);
+        assert!(config.transports.doh3_enabled);
+        assert_eq!(
+            config.transports.tls_certificate.as_deref(),
+            Some(Path::new("cert.pem"))
+        );
+        config.validate().unwrap();
+
+        let result: std::result::Result<Config, _> = toml::from_str("[transports]\nbogus = true\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn parses_recursion_modes() {
         assert_eq!(
             "allow".parse::<RecursionMode>().unwrap(),
@@ -841,5 +1057,36 @@ mod tests {
             RecursionMode::AllowOnlyForPrivateNetworks
         );
         assert!("bogus".parse::<RecursionMode>().is_err());
+    }
+
+    #[test]
+    fn tsig_keys_are_validated() {
+        let mut config = Config::default();
+        config.zones.tsig_keys = vec![TsigKeyConfig {
+            name: "k1.".into(),
+            secret_base64: "c29tZS1zdXBlci1zZWNyZXQtc2VjcmV0".into(),
+        }];
+        config.validate().unwrap();
+
+        // Duplicate names are rejected.
+        let mut duplicate = config.clone();
+        duplicate.zones.tsig_keys.push(TsigKeyConfig {
+            name: "K1".into(),
+            secret_base64: "c29tZS1zdXBlci1zZWNyZXQtc2VjcmV0".into(),
+        });
+        assert!(duplicate.validate().is_err());
+
+        // Secrets must be base64 and at least 16 bytes.
+        let mut short = config.clone();
+        short.zones.tsig_keys[0].secret_base64 = "c2hvcnQ=".into();
+        assert!(short.validate().is_err());
+        let mut not_base64 = config.clone();
+        not_base64.zones.tsig_keys[0].secret_base64 = "not base64!".into();
+        assert!(not_base64.validate().is_err());
+
+        // Names must be valid DNS names.
+        let mut bad_name = config.clone();
+        bad_name.zones.tsig_keys[0].name = "bad name".into();
+        assert!(bad_name.validate().is_err());
     }
 }

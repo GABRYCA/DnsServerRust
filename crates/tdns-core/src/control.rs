@@ -2,19 +2,20 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
-    sync::{Arc, Mutex, PoisonError},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use hickory_proto::rr::Name;
+use hickory_proto::rr::{Name, RData, RecordType};
 use tdns_proto::{
-    dns::Message,
+    dns::{Message, Query},
     message::{RequestView, Transport},
+    name::NameExt,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     acl::{NetworkAcl, is_private_address},
@@ -27,7 +28,9 @@ use crate::{
     ratelimit::RateLimiter,
     recursor::Recursor,
     stats::Stats,
-    zone::ZoneStore,
+    tsig::TsigKey,
+    xfr::{self, IxfrOutcome},
+    zone::{Zone, ZoneKind, ZoneStore},
 };
 
 /// Why a background cache refresh was started.
@@ -148,6 +151,17 @@ pub struct ServerControl {
     query_limit: Arc<Semaphore>,
     started_at: SystemTime,
     shutdown: CancellationToken,
+    /// The running DHCPv4 server, when one was started. Set once at startup so
+    /// the HTTP API can inspect leases and release them.
+    dhcp_server: RwLock<Option<Arc<crate::dhcp::DhcpServer>>>,
+    /// Wake handles of the per-zone refreshers, keyed by zone origin.
+    zone_wakes: Mutex<HashMap<Name, Arc<Notify>>>,
+    /// NOTIFY messages produced by zones after changes. The matching sender
+    /// lives in the zone store; this is the receiving half, taken by
+    /// [`ServerControl::run_zone_refreshers`].
+    notify_rx: Mutex<Option<mpsc::Receiver<(Name, u32)>>>,
+    /// TSIG keys from `zones.tsig_keys`.
+    tsig_keys: Vec<Arc<TsigKey>>,
 }
 
 impl ServerControl {
@@ -187,6 +201,18 @@ impl ServerControl {
         let cache = DnsCache::new(config.cache.clone());
         let qpm = RateLimiter::new(&config.server)?;
 
+        // TSIG keys are validated by `Config::validate`; an invalid entry is
+        // still rejected here so a hand-built `Config` cannot slip through.
+        let mut tsig_keys = Vec::new();
+        for key in &config.zones.tsig_keys {
+            tsig_keys.push(Arc::new(TsigKey::from_config(
+                &key.name,
+                &key.secret_base64,
+            )?));
+        }
+        let (notify_tx, notify_rx) = mpsc::channel(64);
+        zones.set_notify_sender(notify_tx.clone());
+
         let query_limit = Arc::new(Semaphore::new(config.server.max_concurrent_queries.max(1)));
         Ok(Arc::new(Self {
             config: Arc::new(config),
@@ -204,6 +230,10 @@ impl ServerControl {
             query_limit,
             started_at: SystemTime::now(),
             shutdown: CancellationToken::new(),
+            dhcp_server: RwLock::new(None),
+            zone_wakes: Mutex::new(HashMap::new()),
+            notify_rx: Mutex::new(Some(notify_rx)),
+            tsig_keys,
         }))
     }
 
@@ -285,6 +315,22 @@ impl ServerControl {
         self.shutdown.is_cancelled()
     }
 
+    /// Register the running DHCP server so the HTTP API can reach it.
+    pub fn set_dhcp_server(&self, server: Arc<crate::dhcp::DhcpServer>) {
+        *self
+            .dhcp_server
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(server);
+    }
+
+    /// The running DHCP server, when one has been registered.
+    pub fn dhcp_server(&self) -> Option<Arc<crate::dhcp::DhcpServer>> {
+        self.dhcp_server
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether recursive resolution is permitted for `peer`.
     pub fn recursion_allowed(&self, peer: IpAddr) -> bool {
         match self.config.recursion.mode {
@@ -306,6 +352,93 @@ impl ServerControl {
     /// Whether `peer` may request a zone transfer.
     pub fn axfr_allowed(&self, peer: IpAddr) -> bool {
         self.axfr_acl.is_allowed(peer)
+    }
+
+    /// Configured TSIG keys.
+    pub fn tsig_keys(&self) -> &[Arc<TsigKey>] {
+        &self.tsig_keys
+    }
+
+    /// Find a TSIG key by DNS name.
+    pub fn tsig_key(&self, name: &Name) -> Option<Arc<TsigKey>> {
+        self.tsig_keys
+            .iter()
+            .find(|key| key.name().canonical() == name.canonical())
+            .cloned()
+    }
+
+    /// Find a TSIG key by its configured (string) name.
+    pub fn tsig_key_by_str(&self, name: &str) -> Option<Arc<TsigKey>> {
+        self.tsig_keys
+            .iter()
+            .find(|key| key.matches_name(name))
+            .cloned()
+    }
+
+    /// Shared wake handle of a zone refresher, created on demand.
+    pub fn zone_wake(&self, origin: &Name) -> Arc<Notify> {
+        let mut wakes = self
+            .zone_wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(wakes.entry(origin.canonical()).or_default())
+    }
+
+    /// Ask a zone's refresher to check now (NOTIFY received, API action).
+    pub fn trigger_zone_refresh(&self, origin: &Name) {
+        // `notify_one` stores a permit when no waiter is registered, so a
+        // wake sent while the refresher is busy is not lost.
+        self.zone_wake(origin).notify_one();
+    }
+
+    /// Start the per-zone refreshers (secondary/stub) and the NOTIFY sender.
+    /// Runs until shutdown; spawn it once at startup.
+    pub async fn run_zone_refreshers(self: &Arc<Self>) {
+        if let Some(mut receiver) = self
+            .notify_rx
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            let control = Arc::clone(self);
+            tokio::spawn(async move { consume_notifies(control, &mut receiver).await });
+        }
+
+        let shutdown = self.shutdown.clone();
+        // Origins with a running refresher. A refresher removes itself on
+        // exit so a deleted-and-recreated zone gets a new one.
+        let spawned: Arc<Mutex<HashSet<Name>>> = Arc::new(Mutex::new(HashSet::new()));
+        loop {
+            for info in self.zones.list() {
+                if !matches!(
+                    info.kind,
+                    ZoneKind::Secondary { .. } | ZoneKind::Stub { .. }
+                ) {
+                    continue;
+                }
+                let origin = info.name.canonical();
+                {
+                    let mut guard = spawned.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !guard.insert(origin.clone()) {
+                        continue;
+                    }
+                }
+                let control = Arc::clone(self);
+                let spawned = Arc::clone(&spawned);
+                tokio::spawn(async move {
+                    run_zone_refresher(control, origin.clone()).await;
+                    spawned
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&origin);
+                });
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                // Periodic rescan: picks up zones created or reloaded later.
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+        }
     }
 
     /// Full query pipeline, shared by the DNS transports and DoH.
@@ -360,6 +493,298 @@ impl ServerControl {
             .unwrap_or_default()
             .as_secs()
     }
+}
+
+/// One zone's refresh loop: sleep until the next SOA timer, a wake, or
+/// shutdown, then check the zone and recompute the timer.
+async fn run_zone_refresher(control: Arc<ServerControl>, origin: Name) {
+    let wake = control.zone_wake(&origin);
+    let mut next = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = control.shutdown().cancelled() => return,
+            _ = tokio::time::sleep_until(next) => {}
+            _ = wake.notified() => {}
+        }
+        // The store may have replaced the zone (auto-reload): always look it
+        // up again instead of pinning an old instance.
+        let Some(zone) = control.zones().find_zone(&origin) else {
+            return;
+        };
+        let delay = match zone.kind() {
+            ZoneKind::Secondary { .. } => check_secondary(&control, &zone).await,
+            ZoneKind::Stub { .. } => check_stub(&control, &zone).await,
+            _ => return,
+        };
+        next = tokio::time::Instant::now() + delay;
+    }
+}
+
+/// Refresh one secondary zone: SOA probe, then IXFR (falling back to AXFR).
+/// Returns the delay until the next check.
+async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
+    let origin = zone.name().clone();
+    let (primaries, tsig_key_name) = match zone.kind() {
+        ZoneKind::Secondary {
+            primaries,
+            tsig_key,
+        } => (primaries.clone(), tsig_key.clone()),
+        _ => return Duration::from_secs(300),
+    };
+    let tsig_key = tsig_key_name
+        .as_deref()
+        .and_then(|name| control.tsig_key_by_str(name));
+    let local_soa = zone.local_soa();
+    // Without any SOA yet, the v1 fallback timers are retry 60 / expire 7 days
+    // (the retry is floored at 300 seconds below).
+    let (retry, expire) = local_soa
+        .as_ref()
+        .and_then(xfr::soa_info)
+        .map(|soa| (soa.retry, soa.expire))
+        .unwrap_or((60, 604_800));
+
+    for server in primaries.iter().take(3) {
+        let Some(remote) =
+            xfr::soa_info_at(*server, &origin, crate::config::ForwarderProtocol::Tcp).await
+        else {
+            continue;
+        };
+        let local_serial = zone.local_serial();
+        if zone.secondary_active() && !xfr::serial_is_newer(remote.serial, local_serial) {
+            zone.mark_secondary_success(local_serial);
+            return Duration::from_secs(u64::from(remote.refresh.max(300)));
+        }
+
+        let applied: std::result::Result<u32, String> = if zone.secondary_active()
+            && let Some(client_soa) = local_soa.clone()
+        {
+            match xfr::fetch_ixfr(*server, &origin, client_soa, tsig_key.as_deref()).await {
+                Ok(IxfrOutcome::UpToDate) => Ok(local_serial),
+                Ok(IxfrOutcome::Delta(steps)) => xfr::apply_delta(zone.records(), &steps)
+                    .map_err(|error| error.to_string())
+                    .and_then(|records| {
+                        zone.replace_transferred(records)
+                            .map_err(|error| error.to_string())
+                    }),
+                Ok(IxfrOutcome::Full(records)) => zone
+                    .replace_transferred(records)
+                    .map_err(|error| error.to_string()),
+                Err(error) => {
+                    debug!(zone = %origin, %error, "IXFR failed; falling back to AXFR");
+                    match xfr::fetch_axfr(*server, &origin, tsig_key.as_deref()).await {
+                        Ok(records) => zone
+                            .replace_transferred(records)
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+            }
+        } else {
+            match xfr::fetch_axfr(*server, &origin, tsig_key.as_deref()).await {
+                Ok(records) => zone
+                    .replace_transferred(records)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+
+        match applied {
+            Ok(serial) => {
+                zone.mark_secondary_success(serial);
+                info!(zone = %origin, serial, server = %server, "secondary zone transferred");
+                return Duration::from_secs(u64::from(remote.refresh.max(300)));
+            }
+            Err(error) => {
+                // Try the next primary before giving up.
+                warn!(zone = %origin, server = %server, %error, "secondary zone transfer failed");
+                continue;
+            }
+        }
+    }
+
+    zone.expire_if_needed(expire);
+    warn!(zone = %origin, "no primary answered the secondary zone refresh");
+    Duration::from_secs(u64::from(retry.max(300)))
+}
+
+/// Refresh one stub zone's nameserver list from its primaries' NS records.
+async fn check_stub(_control: &ServerControl, zone: &Zone) -> Duration {
+    let origin = zone.name().clone();
+    let primaries = match zone.kind() {
+        ZoneKind::Stub { primaries } => primaries.clone(),
+        _ => return Duration::from_secs(300),
+    };
+    for server in primaries.iter().take(3) {
+        let Some(soa) =
+            xfr::soa_info_at(*server, &origin, crate::config::ForwarderProtocol::Udp).await
+        else {
+            continue;
+        };
+        let mut servers: Vec<SocketAddr> = Vec::new();
+        if let Some(response) = xfr::query_records(*server, &origin, RecordType::NS).await {
+            let ns_names: Vec<Name> = response
+                .answers
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::NS(ns) => Some(ns.0.clone()),
+                    _ => None,
+                })
+                .collect();
+            for record in &response.additionals {
+                if !ns_names
+                    .iter()
+                    .any(|name| name.canonical() == record.name.canonical())
+                {
+                    continue;
+                }
+                if let Some(address) = record_address(record) {
+                    servers.push(SocketAddr::new(address, server.port()));
+                }
+            }
+            for target in &ns_names {
+                let has_glue = response.additionals.iter().any(|record| {
+                    record.name.canonical() == target.canonical()
+                        && matches!(record.record_type(), RecordType::A | RecordType::AAAA)
+                });
+                if has_glue {
+                    continue;
+                }
+                // A records only (v1); IPv6-only nameservers keep the
+                // previously known addresses.
+                if let Some(response) = xfr::query_records(*server, target, RecordType::A).await {
+                    for record in response
+                        .answers
+                        .iter()
+                        .filter(|record| record.name.canonical() == target.canonical())
+                    {
+                        if let Some(address) = record_address(record) {
+                            servers.push(SocketAddr::new(address, server.port()));
+                        }
+                    }
+                }
+            }
+        }
+        servers.sort_unstable();
+        servers.dedup();
+        if servers.is_empty() {
+            servers = primaries.clone();
+        }
+        zone.set_stub_servers(servers);
+        return Duration::from_secs(u64::from(soa.refresh.max(300)));
+    }
+    Duration::from_secs(300)
+}
+
+fn record_address(record: &hickory_proto::rr::Record) -> Option<IpAddr> {
+    match &record.data {
+        RData::A(address) => Some(address.0.into()),
+        RData::AAAA(address) => Some(address.0.into()),
+        _ => None,
+    }
+}
+
+/// Debounce zone changes into one NOTIFY round per zone.
+async fn consume_notifies(control: Arc<ServerControl>, receiver: &mut mpsc::Receiver<(Name, u32)>) {
+    let pending: Arc<Mutex<HashSet<Name>>> = Arc::new(Mutex::new(HashSet::new()));
+    loop {
+        let message = tokio::select! {
+            _ = control.shutdown().cancelled() => return,
+            message = receiver.recv() => message,
+        };
+        let Some((origin, serial)) = message else {
+            return;
+        };
+        let origin = origin.canonical();
+        {
+            let mut pending_guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if !pending_guard.insert(origin.clone()) {
+                continue;
+            }
+        }
+        let control = Arc::clone(&control);
+        let pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            // Bursts of changes (an API import, a DHCP batch) collapse into
+            // one NOTIFY, sent with the serial current at that time.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            send_notifies_for(&control, &origin, serial).await;
+            pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&origin);
+        });
+    }
+}
+
+/// Send NOTIFY for `origin` to the addresses of its NS records (port 53).
+async fn send_notifies_for(control: &ServerControl, origin: &Name, queued_serial: u32) {
+    let Some(zone) = control.zones().find_zone(origin) else {
+        return;
+    };
+    if !zone.meta().notify {
+        return;
+    }
+    let Some(soa) = zone.local_soa() else {
+        return;
+    };
+    let serial = zone.local_serial();
+    if serial != queued_serial {
+        debug!(zone = %origin, queued_serial, serial, "NOTIFY carries the current serial");
+    }
+
+    let records = zone.records();
+    let ns_names: Vec<Name> = records
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::NS(ns) => Some(ns.0.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    for record in records.iter().filter(|record| {
+        matches!(record.record_type(), RecordType::A | RecordType::AAAA)
+            && ns_names
+                .iter()
+                .any(|name| name.canonical() == record.name.canonical())
+    }) {
+        if let Some(address) = record_address(record) {
+            targets.push(SocketAddr::new(address, 53));
+        }
+    }
+    // Resolve nameserver names that have no in-zone glue.
+    if let Some(recursor) = control.recursor() {
+        for target in &ns_names {
+            let has_address = records.iter().any(|record| {
+                record.name.canonical() == target.canonical()
+                    && matches!(record.record_type(), RecordType::A | RecordType::AAAA)
+            });
+            if has_address {
+                continue;
+            }
+            let mut query = Message::query();
+            query.add_query(Query::query(target.clone(), RecordType::A));
+            if let Ok(Ok(response)) =
+                tokio::time::timeout(Duration::from_secs(2), recursor.resolve(&query)).await
+            {
+                for record in response
+                    .answers
+                    .iter()
+                    .filter(|record| record.name.canonical() == target.canonical())
+                {
+                    if let Some(address) = record_address(record) {
+                        targets.push(SocketAddr::new(address, 53));
+                    }
+                }
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.is_empty() {
+        debug!(zone = %origin, "NOTIFY skipped: no nameserver address known");
+        return;
+    }
+    xfr::send_notify(origin, soa, &targets).await;
 }
 
 fn fqdn(value: &str) -> Result<Name> {

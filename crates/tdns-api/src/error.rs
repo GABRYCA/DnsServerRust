@@ -16,6 +16,7 @@ pub enum ApiError {
     Forbidden(String),
     NotFound(String),
     PayloadTooLarge(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -40,6 +41,10 @@ impl ApiError {
         Self::PayloadTooLarge(message.into())
     }
 
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::ServiceUnavailable(message.into())
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
@@ -51,6 +56,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -62,6 +68,7 @@ impl ApiError {
             | Self::Forbidden(message)
             | Self::NotFound(message)
             | Self::PayloadTooLarge(message)
+            | Self::ServiceUnavailable(message)
             | Self::Internal(message) => message,
         }
     }

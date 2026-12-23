@@ -17,11 +17,13 @@ use tracing::{trace, warn};
 use crate::{
     blocklist::BlockMatch,
     cache::{CacheKey, DnsCache, StaleHit},
-    config::BlockingMode,
+    config::{BlockingMode, ForwarderProtocol},
     control::{RefreshReason, ServerControl},
     forwarder::Forwarder,
     recursor::Recursor,
     stats::QuerySource,
+    xfr,
+    zone::{FwdProtocol, ZoneKind},
 };
 
 const BUILTIN_TTL: u32 = 300;
@@ -51,6 +53,11 @@ pub async fn resolve(
             builder.rcode(ResponseCode::BADVERS).message(),
             QuerySource::Error,
         );
+    }
+    // NOTIFY (RFC 1996) is a query-opcode message handled before the
+    // "not implemented" reply for every other non-QUERY opcode.
+    if request.op_code() == OpCode::Notify {
+        return handle_notify(control, request, peer, builder);
     }
     if request.op_code() != OpCode::Query {
         return finish(
@@ -107,6 +114,17 @@ async fn resolve_after_builtin(
     }
 
     if let Some(answer) = control.zones().query(&qname, qtype, request.dnssec_ok()) {
+        // A secondary zone that expired (or has not transferred yet) must not
+        // leak the query into recursion: refuse it instead.
+        if answer.inactive {
+            return finish(
+                control,
+                request,
+                peer,
+                builder.rcode(ResponseCode::Refused).message(),
+                QuerySource::Refused,
+            );
+        }
         let mut builder = builder
             .rcode(answer.rcode)
             .authoritative(answer.authoritative);
@@ -136,6 +154,114 @@ async fn resolve_after_builtin(
             builder.rcode(ResponseCode::Refused).message(),
             QuerySource::Refused,
         );
+    }
+
+    // Stub and forwarder zones resolve through their own upstream set. Both
+    // need recursion to be allowed (v1 decision, matching the global
+    // forwarder gate) and are handled before the shared cache: the cache key
+    // is only the question, so their answers are cached globally like
+    // conditional-forwarder answers are upstream (documented limitation).
+    if let Some((zone, kind)) = control.zones().find_kind_zone(&qname) {
+        match kind {
+            ZoneKind::Stub { .. } => {
+                let Some(recursor) = control.recursor() else {
+                    return finish(
+                        control,
+                        request,
+                        peer,
+                        builder.rcode(ResponseCode::ServFail).message(),
+                        QuerySource::Error,
+                    );
+                };
+                let servers = zone.stub_servers();
+                if servers.is_empty() {
+                    return finish(
+                        control,
+                        request,
+                        peer,
+                        builder.rcode(ResponseCode::ServFail).message(),
+                        QuerySource::Error,
+                    );
+                }
+                // Note: delegation glue found while iterating is turned into
+                // addresses with the recursor's default port, so a stub zone
+                // on a non-standard port resolves directly answered names but
+                // may lose glue-only delegations (v1 limitation).
+                match recursor
+                    .resolve_from(request.message(), &servers, zone.name())
+                    .await
+                {
+                    Ok(upstream) => {
+                        let key = DnsCache::key_for(request);
+                        control.cache().insert(key, &upstream).await;
+                        let message = from_records(
+                            request,
+                            builder,
+                            upstream.metadata.response_code,
+                            upstream.answers,
+                            upstream.authorities,
+                            upstream.additionals,
+                        );
+                        return finish(control, request, peer, message, QuerySource::Recursor);
+                    }
+                    Err(error) => {
+                        warn!(%error, qname = %qname, "stub zone resolution failed");
+                        return finish(
+                            control,
+                            request,
+                            peer,
+                            builder.rcode(ResponseCode::ServFail).message(),
+                            QuerySource::Error,
+                        );
+                    }
+                }
+            }
+            ZoneKind::Forwarder { targets } => {
+                let mut forwarder_config = control.config().recursion.clone();
+                forwarder_config.forwarders = targets.iter().map(|target| target.socket).collect();
+                // Mixed target protocols use UDP for all of them (v1).
+                forwarder_config.forwarder_protocol = if !targets.is_empty()
+                    && targets
+                        .iter()
+                        .all(|target| target.protocol == FwdProtocol::Tcp)
+                {
+                    ForwarderProtocol::Tcp
+                } else {
+                    ForwarderProtocol::Udp
+                };
+                let resolved = match Forwarder::new(&forwarder_config) {
+                    Ok(forwarder) => forwarder.resolve(request.message()).await,
+                    Err(error) => Err(error),
+                };
+                match resolved {
+                    Ok(mut upstream) => {
+                        crate::util::sanitize_forwarded_response(&qname, &mut upstream);
+                        let key = DnsCache::key_for(request);
+                        control.cache().insert(key, &upstream).await;
+                        let message = from_records(
+                            request,
+                            builder,
+                            upstream.metadata.response_code,
+                            upstream.answers,
+                            upstream.authorities,
+                            upstream.additionals,
+                        );
+                        return finish(control, request, peer, message, QuerySource::Forwarder);
+                    }
+                    Err(error) => {
+                        warn!(%error, qname = %qname, "forwarder zone resolution failed");
+                        return finish(
+                            control,
+                            request,
+                            peer,
+                            builder.rcode(ResponseCode::ServFail).message(),
+                            QuerySource::Error,
+                        );
+                    }
+                }
+            }
+            ZoneKind::Primary | ZoneKind::Secondary { .. } => {}
+        }
     }
 
     let key = DnsCache::key_for(request);
@@ -192,6 +318,78 @@ async fn resolve_after_builtin(
             )
         }
     }
+}
+
+/// Handle a NOTIFY (RFC 1996) for one of our secondary/stub zones.
+///
+/// The sender must be one of the zone's primaries (compared by IP, since the
+/// source port is ephemeral) or a peer allowed to transfer zones. A serial
+/// newer than the local one wakes the zone's refresher; an older or equal
+/// serial is acknowledged without doing anything.
+fn handle_notify(
+    control: &ServerControl,
+    request: &RequestView<'_>,
+    peer: IpAddr,
+    builder: ResponseBuilder,
+) -> Message {
+    let qname = request.question().name().canonical();
+    let Some(zone) = control.zones().find_zone(&qname) else {
+        return finish(
+            control,
+            request,
+            peer,
+            builder.rcode(ResponseCode::Refused).message(),
+            QuerySource::Refused,
+        );
+    };
+    let primaries = zone.kind().primaries().to_vec();
+    let accepted_kind = matches!(
+        zone.kind(),
+        ZoneKind::Secondary { .. } | ZoneKind::Stub { .. }
+    );
+    let accepted_peer =
+        primaries.iter().any(|primary| primary.ip() == peer) || control.axfr_allowed(peer);
+    if !accepted_kind || !accepted_peer {
+        return finish(
+            control,
+            request,
+            peer,
+            builder.rcode(ResponseCode::Refused).message(),
+            QuerySource::Refused,
+        );
+    }
+
+    let remote_serial = request
+        .message()
+        .answers
+        .iter()
+        .find(|record| record.record_type() == RecordType::SOA && record.name.canonical() == qname)
+        .and_then(xfr::soa_serial);
+    if let Some(remote) = remote_serial
+        && !xfr::serial_is_newer(remote, zone.local_serial())
+    {
+        return finish(
+            control,
+            request,
+            peer,
+            builder
+                .authoritative(true)
+                .rcode(ResponseCode::NoError)
+                .message(),
+            QuerySource::Authoritative,
+        );
+    }
+    control.trigger_zone_refresh(&qname);
+    finish(
+        control,
+        request,
+        peer,
+        builder
+            .authoritative(true)
+            .rcode(ResponseCode::NoError)
+            .message(),
+        QuerySource::Authoritative,
+    )
 }
 
 /// Resolve through the configured upstream (forwarder first, then recursor),

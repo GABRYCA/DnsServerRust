@@ -1,5 +1,7 @@
 //! Zone management routes.
 
+use std::net::SocketAddr;
+
 use axum::{
     Json,
     extract::{Extension, Path, State},
@@ -11,7 +13,7 @@ use serde_json::{Value, json};
 use tdns_core::{
     auth::{Permissions, Principal, Section},
     dnssec::{DNSKEY_TTL, DnssecAlgorithm},
-    zone::{self, ZoneInfo},
+    zone::{self, FwdProtocol, FwdTarget, ZoneCreateOptions, ZoneInfo, ZoneKind},
 };
 use tdns_proto::dns::Name;
 
@@ -51,6 +53,22 @@ fn require_zone_exists(state: &ApiState, name: &Name) -> Result<(), ApiError> {
     }
 }
 
+/// DNSSEC operations only apply to primary zones.
+fn require_primary_zone(state: &ApiState, name: &Name) -> Result<(), ApiError> {
+    let zone = state
+        .control()
+        .zones()
+        .find_zone(name)
+        .ok_or_else(|| ApiError::not_found(format!("zone {name} not found")))?;
+    if !zone.kind().is_primary() {
+        return Err(ApiError::bad_request(format!(
+            "zone {name} is a {} zone; only primary zones support DNSSEC operations",
+            zone.kind().as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// `GET /api/zones`
 pub async fn list(
     State(state): State<ApiState>,
@@ -71,6 +89,168 @@ pub async fn list(
 #[derive(Debug, Deserialize)]
 pub struct CreateZone {
     name: String,
+    /// `"primary"` (default), `"secondary"`, `"stub"` or `"forwarder"`.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Primary server addresses for secondary/stub zones.
+    #[serde(default)]
+    primaries: Vec<String>,
+    /// TSIG key used for transfers from the primaries (secondary only).
+    #[serde(default)]
+    tsig_key: Option<String>,
+    /// Upstreams of a forwarder zone.
+    #[serde(default)]
+    forwarder_targets: Vec<ForwarderTargetBody>,
+    /// TSIG keys accepted for transfers *of* this zone.
+    #[serde(default)]
+    xfr_tsig_keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ForwarderTargetBody {
+    socket: String,
+    #[serde(default)]
+    protocol: Option<String>,
+}
+
+fn parse_socket(value: &str) -> Result<SocketAddr, ApiError> {
+    value.trim().parse::<SocketAddr>().map_err(|error| {
+        ApiError::bad_request(format!(
+            "invalid server address {value:?}: {error} (expected ip:port)"
+        ))
+    })
+}
+
+/// Turn the create-zone body into [`ZoneCreateOptions`], rejecting
+/// combinations that make no sense for the selected kind.
+fn zone_create_options(state: &ApiState, body: &CreateZone) -> Result<ZoneCreateOptions, ApiError> {
+    let kind_text = body
+        .kind
+        .as_deref()
+        .unwrap_or("primary")
+        .trim()
+        .to_ascii_lowercase();
+    let primaries: Vec<SocketAddr> = body
+        .primaries
+        .iter()
+        .map(|value| parse_socket(value))
+        .collect::<Result<_, _>>()?;
+    let reject_targets = || -> Result<(), ApiError> {
+        if !body.forwarder_targets.is_empty() {
+            return Err(ApiError::bad_request(
+                "forwarder_targets are only valid for forwarder zones",
+            ));
+        }
+        Ok(())
+    };
+
+    let kind = match kind_text.as_str() {
+        "" | "primary" => {
+            if !primaries.is_empty() {
+                return Err(ApiError::bad_request(
+                    "primaries are only valid for secondary or stub zones",
+                ));
+            }
+            reject_targets()?;
+            if body.tsig_key.is_some() {
+                return Err(ApiError::bad_request(
+                    "tsig_key is only valid for secondary zones",
+                ));
+            }
+            ZoneKind::Primary
+        }
+        "secondary" => {
+            if primaries.is_empty() {
+                return Err(ApiError::bad_request(
+                    "secondary zones require at least one primary server",
+                ));
+            }
+            reject_targets()?;
+            let tsig_key = match body.tsig_key.as_deref().map(str::trim) {
+                Some(name) if !name.is_empty() => {
+                    if state.control().tsig_key_by_str(name).is_none() {
+                        return Err(ApiError::bad_request(format!("unknown TSIG key {name:?}")));
+                    }
+                    Some(name.to_owned())
+                }
+                _ => None,
+            };
+            ZoneKind::Secondary {
+                primaries,
+                tsig_key,
+            }
+        }
+        "stub" => {
+            if primaries.is_empty() {
+                return Err(ApiError::bad_request(
+                    "stub zones require at least one primary server",
+                ));
+            }
+            reject_targets()?;
+            if body.tsig_key.is_some() {
+                return Err(ApiError::bad_request(
+                    "tsig_key is only valid for secondary zones",
+                ));
+            }
+            ZoneKind::Stub { primaries }
+        }
+        "forwarder" => {
+            if !primaries.is_empty() {
+                return Err(ApiError::bad_request(
+                    "primaries are only valid for secondary or stub zones",
+                ));
+            }
+            if body.tsig_key.is_some() {
+                return Err(ApiError::bad_request(
+                    "tsig_key is only valid for secondary zones",
+                ));
+            }
+            if body.forwarder_targets.is_empty() {
+                return Err(ApiError::bad_request(
+                    "forwarder zones require at least one target",
+                ));
+            }
+            let mut targets = Vec::new();
+            for target in &body.forwarder_targets {
+                let socket = parse_socket(&target.socket)?;
+                let protocol = match target
+                    .protocol
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                {
+                    None => FwdProtocol::Udp,
+                    Some(value) if value.is_empty() || value == "udp" => FwdProtocol::Udp,
+                    Some(value) if value == "tcp" => FwdProtocol::Tcp,
+                    Some(other) => {
+                        return Err(ApiError::bad_request(format!(
+                            "unknown forwarder protocol {other:?}; use udp or tcp"
+                        )));
+                    }
+                };
+                targets.push(FwdTarget { socket, protocol });
+            }
+            ZoneKind::Forwarder { targets }
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown zone kind {other:?}; use primary, secondary, stub or forwarder"
+            )));
+        }
+    };
+
+    for key in &body.xfr_tsig_keys {
+        if state.control().tsig_key_by_str(key).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "unknown TSIG key {key:?} in xfr_tsig_keys"
+            )));
+        }
+    }
+
+    Ok(ZoneCreateOptions {
+        kind,
+        xfr_tsig_keys: body.xfr_tsig_keys.clone(),
+    })
 }
 
 /// `POST /api/zones`
@@ -81,7 +261,11 @@ pub async fn create(
 ) -> Result<Json<ZoneSummary>, ApiError> {
     require(&principal, Section::Zones, Permissions::MODIFY)?;
     let name = parse_name(&body.name)?;
-    let info = state.control().zones().create(&name)?;
+    let options = zone_create_options(&state, &body)?;
+    let info = state
+        .control()
+        .zones()
+        .create_with_options(&name, options)?;
     Ok(Json(ZoneSummary::from_info(&info)))
 }
 
@@ -239,6 +423,7 @@ pub async fn dnssec_sign(
     require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
     let name = parse_name(&zone)?;
     require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
     let algorithm = match body.algorithm.as_deref() {
         None | Some("") => DnssecAlgorithm::Ed25519,
         Some(value) => DnssecAlgorithm::parse(value).ok_or_else(|| {
@@ -285,6 +470,7 @@ pub async fn dnssec_unsigned(
     require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
     let name = parse_name(&zone)?;
     require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
     state.control().zones().unsigned_zone(&name)?;
     Ok(Json(json!({ "status": "unsigned" })))
 }
