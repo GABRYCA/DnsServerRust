@@ -1087,6 +1087,53 @@ async fn serve_router(control: Arc<ServerControl>) -> (String, tokio::task::Join
     (format!("http://{address}"), server)
 }
 
+/// A fake secondary: accepts `/api/cluster/notify` and counts the requests.
+async fn mock_notify_server() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let app = {
+        let counter = Arc::clone(&counter);
+        Router::new().route(
+            "/api/cluster/notify",
+            axum::routing::post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    (format!("http://{address}"), counter, server)
+}
+
+/// Wait until the mock secondary has received `expected` notify requests.
+async fn wait_for_pushes(counter: &Arc<std::sync::atomic::AtomicUsize>, expected: usize) {
+    use std::sync::atomic::Ordering;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while counter.load(Ordering::SeqCst) < expected {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {expected} cluster pushes (got {})",
+            counter.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn cluster_state_etag_transfer_and_secondary_sync() {
     // -- Primary node with one zone.
@@ -1474,6 +1521,79 @@ async fn cluster_step_down_points_the_secondaries_at_the_new_primary() {
         .await
         .expect("wake permit");
 
+    // A notify can carry a primary URL too: it goes through updatePrimary.
+    let secondary_app = router(ApiState::new(Arc::clone(&secondary)));
+    let (status, _, body) = send_app(
+        &secondary_app,
+        with_token(
+            json_request(
+                Method::POST,
+                "/api/cluster/notify",
+                json!({ "primary_url": "http://127.0.0.1:5398" }),
+            ),
+            SHARED_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        secondary.cluster_primary_url().as_deref(),
+        Some("http://127.0.0.1:5398")
+    );
+
     secondary_server.abort();
     let _ = secondary_server.await;
+}
+
+#[tokio::test]
+async fn cluster_primary_pushes_a_debounced_notify() {
+    use std::sync::atomic::Ordering;
+
+    let (mock_url, counter, mock_server) = mock_notify_server().await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cluster = cluster_config(ClusterRole::Primary, None, Some("push-token".into()));
+    cluster.secondary_urls = vec![mock_url];
+    let primary = cluster_node(&dir, cluster);
+
+    // The zone notifier feeds the push task; the supervisor runs both the
+    // push task and (idle) role handling.
+    let refreshers = tokio::spawn({
+        let control = Arc::clone(&primary);
+        async move { control.run_zone_refreshers().await }
+    });
+    let supervisor = tokio::spawn({
+        let control = Arc::clone(&primary);
+        async move { control.run_cluster_sync().await }
+    });
+
+    let origin = Name::from_ascii("push.example.").expect("origin");
+    primary.zones().create(&origin).expect("zone");
+    // Two quick changes collapse into one push.
+    for address in ["192.0.2.1", "192.0.2.2"] {
+        let records = tdns_core::zone::parse_records(&origin, &format!("host 60 IN A {address}"))
+            .expect("records");
+        primary.zones().add_records(&origin, &records).expect("add");
+    }
+    wait_for_pushes(&counter, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "a burst of changes must push once"
+    );
+
+    // A later change pushes exactly once more.
+    let records =
+        tdns_core::zone::parse_records(&origin, "later 60 IN A 192.0.2.9").expect("records");
+    primary.zones().add_records(&origin, &records).expect("add");
+    wait_for_pushes(&counter, 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+    primary.shutdown().cancel();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+    refreshers.abort();
+    mock_server.abort();
+    let _ = mock_server.await;
 }

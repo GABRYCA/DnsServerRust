@@ -48,15 +48,16 @@
 //!
 //! With `cluster.secondary_read_only` (default true) the secondary's API
 //! rejects mutating calls with 409; upstream instead proxies primary-only
-//! calls to the primary. Node-local auth operations stay allowed.
+//! calls to the primary. Node-local auth operations and `POST
+//! /api/cluster/promote` stay allowed.
 //!
-//! Push notifications: the secondary exposes `POST /api/cluster/notify` and
-//! honours it by polling immediately, but this v1 primary does not send one
-//! on every mutation. Staleness is bounded by `poll_interval_secs` (900 s by
-//! default); a primary (or an operator with `curl`) may call the endpoint to
-//! shorten it. The pull is conditional on `If-None-Match` (the snapshot
-//! `ETag`) rather than upstream's `If-Modified-Since`: both avoid
-//! re-downloading an unchanged configuration.
+//! Push notifications: a primary coalesces zone changes (2 s) and POSTs
+//! `POST /api/cluster/notify` to every `cluster.secondary_urls` entry, so a
+//! secondary polls immediately instead of waiting for `poll_interval_secs`.
+//! The endpoint also accepts the shared cluster token and an optional
+//! `{ "primary_url": ... }` body that re-points the secondary. The pull is
+//! conditional on `If-None-Match` (the snapshot `ETag`) rather than upstream's
+//! `If-Modified-Since`: both avoid re-downloading an unchanged configuration.
 
 use std::{
     collections::HashSet,
@@ -72,7 +73,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tdns_proto::name::NameExt;
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     auth::UserRecord,
@@ -312,7 +313,14 @@ impl ClusterState {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let temp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.subsec_nanos())
+                .unwrap_or_default()
+        ));
         {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -953,6 +961,9 @@ pub enum ClusterActionError {
 
 type ActionResult<T> = std::result::Result<T, ClusterActionError>;
 
+/// How long zone changes are coalesced before one cluster notify is pushed.
+const CLUSTER_PUSH_DEBOUNCE: Duration = Duration::from_secs(2);
+
 /// HTTP client for short control calls between cluster peers.
 fn peer_client() -> ClusterResult<reqwest::Client> {
     reqwest::Client::builder()
@@ -997,12 +1008,22 @@ async fn post_peer(
 impl ServerControl {
     /// Cluster supervisor, spawned once at startup whenever clustering is
     /// enabled: runs the secondary sync and heartbeat loop while this node is
-    /// a secondary and idles while it is a primary, following runtime role
-    /// changes (promotion, step-down) until shutdown.
+    /// a secondary, idles while it is a primary, and runs the primary-side
+    /// push task throughout, following runtime role changes (promotion,
+    /// step-down) until shutdown.
     pub async fn run_cluster_sync(self: Arc<Self>) {
         if !self.config().cluster.enabled {
             return;
         }
+        let push = {
+            let control = Arc::clone(&self);
+            tokio::spawn(async move { control.run_cluster_push().await })
+        };
+        self.run_cluster_supervisor().await;
+        push.abort();
+    }
+
+    async fn run_cluster_supervisor(&self) {
         let wake = self.cluster_wake();
         loop {
             if self.is_shutting_down() {
@@ -1116,6 +1137,68 @@ impl ServerControl {
                         return;
                     }
                     next_poll = Instant::now();
+                }
+            }
+        }
+    }
+
+    /// Primary-side push task: coalesce zone changes and notify the
+    /// configured secondaries (`cluster.secondary_urls`) so they sync
+    /// immediately instead of waiting for the poll interval.
+    ///
+    /// Runs until shutdown. Bursts are coalesced for
+    /// [`CLUSTER_PUSH_DEBOUNCE`]: any number of changes within that window
+    /// results in exactly one round of notify requests. Failures are logged
+    /// and never retried here (the next change or poll covers them).
+    async fn run_cluster_push(self: Arc<Self>) {
+        let cfg = self.config().cluster.clone();
+        if !cfg.enabled || cfg.secondary_urls.is_empty() {
+            return;
+        }
+        let client = match peer_client() {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(%error, "cannot start the cluster push");
+                return;
+            }
+        };
+        let wake = self.cluster_push_wake();
+        // 0, not the current generation: changes made before this task starts
+        // must still be pushed.
+        let mut last_pushed = 0u64;
+        loop {
+            tokio::select! {
+                _ = self.shutdown().cancelled() => return,
+                _ = wake.notified() => {}
+            }
+            // Coalesce the burst: everything queued in this window is one push.
+            tokio::select! {
+                _ = self.shutdown().cancelled() => return,
+                _ = tokio::time::sleep(CLUSTER_PUSH_DEBOUNCE) => {}
+            }
+            let generation = self.cluster_push_generation();
+            if generation == last_pushed {
+                continue;
+            }
+            last_pushed = generation;
+            // A role change may have happened during the debounce window.
+            if self.cluster_role() != ClusterRole::Primary {
+                continue;
+            }
+            for base in &cfg.secondary_urls {
+                match post_peer(
+                    &client,
+                    base,
+                    "/api/cluster/notify",
+                    cfg.api_token.as_deref(),
+                    serde_json::json!({}),
+                )
+                .await
+                {
+                    Ok(()) => debug!(secondary = %base, "cluster notify pushed"),
+                    Err(error) => {
+                        warn!(%error, secondary = %base, "cluster notify push failed")
+                    }
                 }
             }
         }

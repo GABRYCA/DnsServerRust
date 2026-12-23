@@ -315,6 +315,10 @@ pub struct ServerControl {
     zone_rescan: Arc<Notify>,
     /// Wake handle of the cluster configuration sync loop (secondary role).
     cluster_wake: Arc<Notify>,
+    /// Wakes the primary-side push task after zone changes.
+    cluster_push: Arc<Notify>,
+    /// Bumped on every zone change; the push task sends once per burst.
+    cluster_push_generation: AtomicU64,
     /// Cluster role and primary URL in force. Seeded at startup from the
     /// state file (which overrides the configuration) and swapped live by a
     /// promotion or a step-down.
@@ -450,6 +454,8 @@ impl ServerControl {
             zone_wakes: Mutex::new(HashMap::new()),
             zone_rescan: Arc::new(Notify::new()),
             cluster_wake: Arc::new(Notify::new()),
+            cluster_push: Arc::new(Notify::new()),
+            cluster_push_generation: AtomicU64::new(0),
             cluster: ArcSwap::from_pointee(cluster_state),
             cluster_last_sync: AtomicU64::new(0),
             cluster_last_error: Mutex::new(None),
@@ -818,6 +824,28 @@ impl ServerControl {
     /// A no-op when no cluster task is running; the permit is kept until it is.
     pub fn trigger_cluster_sync(&self) {
         self.cluster_wake.notify_one();
+    }
+
+    /// Signal that zone data changed: the primary-side push task coalesces
+    /// bursts and then notifies `cluster.secondary_urls`. Cheap and
+    /// non-blocking (one atomic and one notify); a no-op when no push target
+    /// is configured.
+    pub fn schedule_cluster_push(&self) {
+        if !self.config.cluster.enabled || self.config.cluster.secondary_urls.is_empty() {
+            return;
+        }
+        self.cluster_push_generation.fetch_add(1, Ordering::Relaxed);
+        self.cluster_push.notify_one();
+    }
+
+    /// Wake handle of the primary-side cluster push task.
+    pub fn cluster_push_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.cluster_push)
+    }
+
+    /// Number of zone changes seen by [`schedule_cluster_push`].
+    pub fn cluster_push_generation(&self) -> u64 {
+        self.cluster_push_generation.load(Ordering::Relaxed)
     }
 
     /// The cluster state in force (role, primary URL, generation).
@@ -1238,6 +1266,9 @@ async fn consume_notifies(control: Arc<ServerControl>, receiver: &mut mpsc::Rece
         let Some((origin, serial)) = message else {
             return;
         };
+        // Every zone change (before the per-zone debounce below) may need to
+        // reach the cluster secondaries; the push task coalesces them.
+        control.schedule_cluster_push();
         let origin = origin.canonical();
         {
             let mut pending_guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
