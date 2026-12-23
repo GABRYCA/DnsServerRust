@@ -164,6 +164,9 @@ pub struct ServerControl {
     dhcp_server: RwLock<Option<Arc<crate::dhcp::DhcpServer>>>,
     /// Wake handles of the per-zone refreshers, keyed by zone origin.
     zone_wakes: Mutex<HashMap<Name, Arc<Notify>>>,
+    /// Wakes the refresher scan loop so a newly created zone gets its
+    /// refresher task without waiting for the 60 s rescan.
+    zone_rescan: Arc<Notify>,
     /// Wake handle of the cluster configuration sync loop (secondary role).
     cluster_wake: Arc<Notify>,
     /// NOTIFY messages produced by zones after changes. The matching sender
@@ -259,6 +262,7 @@ impl ServerControl {
             shutdown: CancellationToken::new(),
             dhcp_server: RwLock::new(None),
             zone_wakes: Mutex::new(HashMap::new()),
+            zone_rescan: Arc::new(Notify::new()),
             cluster_wake: Arc::new(Notify::new()),
             notify_rx: Mutex::new(Some(notify_rx)),
             tsig_keys,
@@ -458,6 +462,8 @@ impl ServerControl {
         // `notify_one` stores a permit when no waiter is registered, so a
         // wake sent while the refresher is busy is not lost.
         self.zone_wake(origin).notify_one();
+        // The zone may be new (catalog member): make the scan loop pick it up.
+        self.zone_rescan.notify_one();
     }
 
     /// Wake handle of the cluster configuration sync loop.
@@ -489,6 +495,11 @@ impl ServerControl {
         // exit so a deleted-and-recreated zone gets a new one.
         let spawned: Arc<Mutex<HashSet<Name>>> = Arc::new(Mutex::new(HashSet::new()));
         loop {
+            // Catalog maintenance (RFC 9432) rides on the same 60 s cadence:
+            // the provider diffs membership, the consumer repairs drift.
+            if let Err(error) = crate::catalog::reconcile_all(self).await {
+                warn!(%error, "catalog reconciliation failed");
+            }
             for info in self.zones.list() {
                 if !matches!(
                     info.kind,
@@ -515,6 +526,8 @@ impl ServerControl {
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                // A zone was just created or refreshed: rescan immediately.
+                _ = self.zone_rescan.notified() => {}
                 // Periodic rescan: picks up zones created or reloaded later.
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             }
@@ -687,6 +700,13 @@ async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
                 zone.mark_secondary_success(serial);
                 persist_secondary_freshness(control, &origin, serial);
                 info!(zone = %origin, serial, server = %server, "secondary zone transferred");
+                // A freshly transferred catalog provisions its members right
+                // away instead of waiting for the next 60 s rescan.
+                if zone.meta().is_catalog
+                    && let Err(error) = crate::catalog::reconcile_consumer(control, &origin).await
+                {
+                    warn!(zone = %origin, %error, "catalog reconciliation failed");
+                }
                 return Duration::from_secs(u64::from(remote.refresh.max(300)));
             }
             Err(error) => {
@@ -884,6 +904,17 @@ async fn send_notifies_for(control: &ServerControl, origin: &Name, queued_serial
                 }
             }
         }
+    }
+    // Explicit cluster peers (any port) in addition to NS-derived targets.
+    targets.extend(zone.meta().notify_targets.iter().copied());
+    if let Some(catalog) = zone
+        .meta()
+        .catalog_zone
+        .as_deref()
+        .and_then(|catalog| Name::from_ascii(catalog).ok())
+        && let Some(catalog_zone) = control.zones().find_zone(&catalog)
+    {
+        targets.extend(catalog_zone.meta().notify_targets.iter().copied());
     }
     targets.sort_unstable();
     targets.dedup();

@@ -23,15 +23,15 @@ Status values:
 | Block lists | Implemented |
 | Recursion and zone-transfer ACLs | Implemented |
 | AXFR / IXFR zone transfers | Implemented |
-| DNSSEC signing and validation | Implemented (signing: NSEC only) |
+| DNSSEC signing and validation | Implemented (signing: NSEC + NSEC3) |
 | HTTP API, DoH, web console | Implemented |
-| Encrypted transports (DoT, DoQ, DoH3) | Partial (DoT + DoQ yes, DoH3 deferred) |
+| Encrypted transports (DoT, DoQ, DoH3) | Implemented |
 | Secondary / stub / forwarder zones, NOTIFY, TSIG | Implemented |
 | DHCP server | Implemented |
 | Dynamic updates (RFC 2136) | Implemented |
-| Clustering | Partial (config snapshot sync) |
+| Clustering | Partial (config snapshot + RFC 9432 catalog zones) |
 | RBAC / multi-user | Implemented |
-| Plugin apps | Partial (builtin trait apps, no dynamic loading) |
+| Plugin apps | Implemented (builtin apps, cdylib apps via `tdns-app-abi`, per-zone APP records; .NET apps incompatible) |
 
 ## Details
 
@@ -52,7 +52,7 @@ Status values:
 | NOTIFY send/receive | Implemented | Debounced after primary commits and secondary refreshes; receive is gated to primaries/AXFR ACL on secondary/stub zones, serial-gated; TSIG verified when present. |
 | IXFR server | Implemented | Deltas from an in-memory history ring (not persisted); falls back to AXFR for unknown serials and for signed zones. |
 | TSIG-protected transfers | Implemented | RFC 8945 HMAC-SHA256 (`zones.tsig_keys`, per-zone `xfr_tsig_keys`), chained response signing, NOTAUTH on bad MAC. SHA-384/512 alphabets exist in hickory but are not exposed in config. |
-| DNSSEC signing | Implemented | Ed25519 (default) and ECDSAP256SHA256 KSK+ZSK; NSEC chain; inception backdated 3600s, validity 2×SOA expire; re-signs on every mutation/reload; `POST /api/zones/{zone}/dnssec/sign`. NSEC3 signing and automatic key rollover are not implemented. |
+| DNSSEC signing | Implemented | Ed25519 (default) and ECDSAP256SHA256 KSK+ZSK; per-zone proof mode NSEC (default) or NSEC3 (RFC 5155), with NSEC3 parameters persisted in the DNSSEC key metadata (`<zones.dir>/dnssec/<zone>/meta.json`) rather than `tdns.toml`; inception backdated 3600s, validity 2×SOA expire; re-signs on every mutation/reload; `POST /api/zones/{zone}/dnssec/sign` (`nx_proof`, `iterations`, `salt_length`, `salt`, `opt_out`), plus `.../dnssec/nsec3` and `.../dnssec/nsec` to convert proof modes. Caps: iterations ≤ 50 when signing (the validator accepts up to 100), salt ≤ 32 bytes, Opt-Out off by default (upstream has no Opt-Out). A deterministic salt can be supplied through the API for tests; upstream only generates a random salt of a given length. Automatic key rollover is not implemented. |
 | Dynamic updates (RFC 2136) | Implemented | Primary zones only; full prerequisite matrix (ANY=exists, NONE=does-not-exist per RFC/upstream), deny-by-default ACL (`zones.allow_update_from`, per-zone meta) or TSIG policy; one serial bump per update, NOTIFY + re-signing included. |
 | Zone journal / persistence of IXFR history | Partial | History is in-memory only (cap 64 diff-sequences); a restart forces AXFR fallback for IXFR clients. |
 | `$INCLUDE` in zone files | Not supported | Rejected on purpose: zone text can arrive through the API, and `$INCLUDE` reads arbitrary paths. |
@@ -71,7 +71,7 @@ Status values:
 | DoH (RFC 8484) | Implemented | `GET/POST /dns-query` on the API listener (plain HTTP; terminate TLS in a reverse proxy, or serve DoT/DoQ directly). |
 | DoT (RFC 7858) | Implemented | `[transports] dot_listen` (default 853/tcp), rustls, PEM cert/key (upstream uses PKCS#12 — documented deviation), empty ALPN like upstream. AXFR over DoT works and is QPM-limited. |
 | DoQ (RFC 9250) | Implemented | `[transports] doq_listen` (default 853/udp), quinn, ALPN `doq`, zero-ID enforcement, 100 streams/connection, 60s idle. Zone transfers are not served over DoQ. |
-| DoH3 | Roadmap | `doh3_enabled` is accepted in config and logs a warning. Deferred while the Rust HTTP/3 stack is pre-1.0 (h3 0.0.x); plain DoH and DoH-over-HTTP/2 via axum cover the use case. |
+| DoH3 (RFC 8484 over HTTP/3) | Implemented | `[transports] doh3_enabled` + `doh3_listen` (default 443/udp), in-process TLS with the DoT/DoQ PEM certificate/key; serves only `/dns-query` through the exact DoH path (recursion ACL, QPM 429, global query bound). Bounded: 1024 connections, 100 streams/connection, 16 KiB header sections, 65,535-byte DNS messages, idle/read timeouts. Port 53, port 853 and DoQ address overlaps are rejected. Stack h3 0.0.9 + h3-quinn 0.0.12 is pre-1.0 (documented risk). Upstream serves DoH3 on its DoH HTTPS listener; here it is a separate QUIC listener on the same path. |
 | Built-in zones (`localhost`, `invalid`, `onion`, `local`) | Implemented | |
 
 ### Resolver
@@ -82,7 +82,7 @@ Status values:
 | TCP fallback and EDNS fallback | Implemented | On truncation or FORMERR/BADVERS. |
 | Forwarding over TCP / DoT upstreams | Implemented | `forwarder_protocol = "tcp"`; DoT/DoH upstreams are not configurable (roadmap). |
 | Iterative recursion from root hints | Implemented | Embedded root hints or `recursion.root_hints`; bailiwick filtering; depth and delegation-loop limits. QNAME minimisation (RFC 9156, on by default, with full-name fallback) and 0x20 randomisation (off by default, strict-case echo validation) included. |
-| DNSSEC validation | Implemented | DS→DNSKEY→RRSIG chain per zone cut, NSEC/NSEC3 denial proofs, KeyTrap caps (≤4 key-tag collisions, ≤4 crypto failures/RRset, ≤100 outbound queries), root anchors 20326/38696 plus custom `recursion.trust_anchors` and locally signed zones as anchors. AD only when fully Secure and not CD; bogus → SERVFAIL (not cached). Gaps: wildcard/closest-encloser denial proofs return Insecure rather than Bogus (never AD); NSEC3 iterations >100 are Insecure (RFC 9276); forwarded answers are not validated (never AD). |
+| DNSSEC validation | Implemented | DS→DNSKEY→RRSIG chain per zone cut, NSEC/NSEC3 denial proofs, KeyTrap caps (≤4 key-tag collisions, ≤4 crypto failures/RRset, ≤100 outbound queries), root anchors 20326/38696 plus custom `recursion.trust_anchors` and locally signed zones as anchors. AD only when fully Secure and not CD; bogus → SERVFAIL (not cached). NSEC3 NXDOMAIN uses the full RFC 5155 section 8.3 closest-encloser proof and NSEC3 wildcard NODATA section 8.7; Opt-Out proofs never yield Secure/AD. Gaps: NSEC wildcard denial for NXDOMAIN is lenient (Insecure rather than Bogus, never AD); NSEC3 iterations >100 are Insecure (RFC 9276); forwarded answers are not validated (never AD). |
 | Recursion policy (allow/deny/private/ACL) | Implemented | Default is private networks only. |
 | Response validation against spoofing | Implemented | ID and question checked on every upstream reply (case-sensitively when 0x20 is on). |
 | Serve-stale, prefetch | Implemented | See Cache below. |
@@ -133,8 +133,8 @@ Status values:
 | Feature | Status | Notes |
 | --- | --- | --- |
 | DHCP server | Implemented | DHCPv4 scopes (round-robin offers, 60s offer reservations), reservations, exclusions, allow-only-reserved, lease persistence, relay (giaddr) replies, DNS A/PTR publication with TTL 900 for acknowledged leases. API: scopes/leases/release. Gaps: no classless static routes (option 121), no DHCPv6 (upstream has none either). |
-| Clustering | Partial | Primary/secondary roles over the HTTP API: `state` heartbeat with ETag/304, `transferConfig` snapshot (zones + meta + recursion/cache/blocklist settings + TSIG keys) applied by secondaries, poll loop (900s default) + heartbeat (30s), notify receiver. Gaps vs upstream: no catalog zones (zone files are synced directly), auth/users are not synced (secondaries keep their own), settings are exported/hashed but not applied at runtime, DHCP scopes excluded (like upstream), no primary push sender yet (secondaries poll), secondary API is not locked read-only, DNSSEC signing keys are not transferred. |
-| App / plugin system | Partial | `DnsApp` trait mirroring upstream's six hooks (request controller, authoritative handler, blocking handler, post-processor, query logger) with preference ordering and panic isolation; builtin apps `synthesizer`, `refuse-list`, `query-logger` enabled via `[apps]`; `GET /api/apps`. Gaps: no dynamic loading of external assemblies (the Rust ABI is unstable — `apps.folder` is reserved), no per-zone `APP` records, no app management API beyond listing. DHCP apps do not exist upstream either. |
+| Clustering | Partial | Primary/secondary roles over the HTTP API: `state` heartbeat with ETag/304, `transferConfig` snapshot (zones + meta + recursion/cache/blocklist settings + TSIG keys) applied by secondaries, poll loop (900s default) + heartbeat (30s), notify receiver. RFC 9432 catalog-zone replication (`zone_sync = "catalog"`, `catalog_zone` default `cluster-catalog.<cluster_domain>`): the primary keeps the catalog as an ordinary primary zone (`version.C TXT "2"`, `L.zones.C PTR` member plus `zone-type.ext.L.zones.C` TXT, deterministic lowercase base32hex-SHA256 member labels - upstream uses random ones); consumers transfer it as an ordinary secondary and reconcile members into local zones (primary/secondary members become secondary zones, stub members stay stub, forwarder members are skipped with a warning), honour `coo` ownership transfer, adopt legacy snapshot-managed zones and never remove members when the catalog fails to parse. Snapshot sync skips catalog zones and their members; settings still travel in the snapshot. `secondary_read_only` (default true) answers mutating API calls on a secondary with 409 except `/api/logout`, `/api/auth/token` and `/api/auth/password`. Gaps vs upstream: auth/users are not synced (secondaries keep their own), settings are exported/hashed but not applied at runtime (a restart is required), no promotion/failover, no cluster DNS zone, DNSSEC signing keys are not transferred, DHCP scopes excluded (like upstream), no primary push sender for snapshot sync (secondaries poll; catalog changes are NOTIFYed). |
+| App / plugin system | Implemented (Rust ABI) | `DnsApp` trait mirroring upstream's hooks (request controller, authoritative handler, blocking handler, post-processor, query logger) with preference ordering and panic isolation; builtin apps `synthesizer`, `refuse-list`, `query-logger`; external apps as cdylib libraries under `apps.folder` loaded through the versioned C ABI of `tdns-app-abi` (host validates major/minor, struct sizes, capability/pointer consistency; libraries are never unloaded; a bad app is logged and skipped). Per-zone `APP` records (type 65282) with exact-owner, ancestor and wildcard dispatch, the Technitium wire format and zone-text presentation. API: list, per-app config get/set, install from a JSON base64 zip, uninstall, reload, gated by Apps permissions. Gaps: **Technitium .NET apps and its app store cannot be loaded** (a port must be rewritten against `tdns-app-abi`); no URL download (avoids SSRF); no multipart upload; a native app runs in-process without a sandbox, so it is fully trusted. DHCP apps do not exist upstream either. |
 | Docker image, systemd units, install script | Implemented | Multi-arch container, hardened unit, Ubuntu/Debian installer. |
 | CLI (`tdns serve`, `tdns healthcheck`) | Implemented | Also `check-config`, `config-init`, `version`. |
 | Upstream sync (`cargo xtask upstream-sync`) | Implemented | Tracks the official repository in `upstream.lock.json`. |

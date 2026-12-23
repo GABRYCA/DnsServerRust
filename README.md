@@ -12,11 +12,12 @@ response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP
 transports (DoT/DoQ/DoH), a JSON API with RBAC, minimal clustering, a plugin-app trait system and a
 small web console.
 
-> **Status: 0.2.0.** The 0.1.0 roadmap is implemented and covered by 320+ tests: DNSSEC signing and
-> validation, DoT/DoQ, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
-> serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC, EDNS ECS, QNAME
-> minimisation and 0x20. Remaining gaps (DoH3 serving, NSEC3 signing, dynamic app loading,
-> catalog-zone clustering) are listed in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> **Status: 0.2.0.** The 0.1.0 roadmap is implemented and covered by 320+ tests: DNSSEC signing
+> (NSEC and NSEC3) and validation, DoT/DoQ/DoH3, secondary/stub/forwarder zones with
+> NOTIFY/IXFR/TSIG, dynamic updates, DHCP, serve-stale/prefetch and per-client QPM rate limiting,
+> multi-user RBAC, EDNS ECS, QNAME minimisation and 0x20. Remaining gaps (dynamic app loading,
+> cluster auth/user sync, runtime application of synced settings) are listed in
+> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked automatically, see
 [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md)).
@@ -81,15 +82,15 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | Recursion policy ACL and zone-transfer ACL | Implemented |
 | HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded web console | Implemented |
 | Argon2id admin auth, sessions, API token, login lockout | Implemented |
-| DNSSEC signing (Ed25519/ECDSAP256, NSEC) and validation (chain + NSEC/NSEC3 proofs, AD bit) | Implemented |
-| DoT and DoQ | Implemented (DoH3 deferred: h3 stack is pre-1.0) |
+| DNSSEC signing (Ed25519/ECDSAP256, NSEC + NSEC3) and validation (chain + NSEC/NSEC3 proofs, AD bit) | Implemented |
+| DoT, DoQ and DoH3 | Implemented |
 | Secondary/stub/forwarder zones, NOTIFY, IXFR, TSIG, dynamic updates (RFC 2136) | Implemented |
 | Serve-stale + prefetch, per-client-subnet QPM rate limiting | Implemented |
 | EDNS ECS, QNAME minimisation, 0x20 randomisation | Implemented |
 | DHCPv4 server (scopes, leases, DNS updates) + API | Implemented |
 | Multi-user RBAC (users/groups/sections, per-zone permissions) | Implemented |
-| Clustering (primary/secondary config sync) | Partial (no catalog zones; auth not synced) |
-| Plugin apps (builtin trait apps; no dynamic loading) | Partial |
+| Clustering (primary/secondary config sync, RFC 9432 catalog zones) | Partial (auth not synced; synced settings need a restart) |
+| Plugin apps (`tdns-app-abi` cdylibs, per-zone APP records; .NET apps incompatible) | Implemented |
 
 Full matrix: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
@@ -133,6 +134,7 @@ urls = []
 [transports]
 dot_enabled = false             # DNS-over-TLS on dot_listen (default 853/tcp, PEM cert/key)
 doq_enabled = false             # DNS-over-QUIC on doq_listen (default 853/udp, ALPN "doq")
+doh3_enabled = false            # DNS-over-HTTPS/3 on doh3_listen (default 443/udp, same cert)
 
 [dhcp]
 enabled = false                 # DHCPv4 scopes live under dhcp.scopes
@@ -140,9 +142,17 @@ enabled = false                 # DHCPv4 scopes live under dhcp.scopes
 [cluster]
 enabled = false
 role = "primary"                # or "secondary" (requires primary_url)
+zone_sync = "snapshot"          # or "catalog" (RFC 9432 catalog-zone replication)
+# catalog_zone = "cluster-catalog.example.com"     # default cluster-catalog.<cluster_domain>
+# catalog_include_all = true    # primary: publish every zone (false: only assigned ones)
+# primary_dns = "192.0.2.53:53"  # secondary: the primary's DNS address
+# secondary_dns = ["192.0.2.54:53"]  # primary: NOTIFY targets for catalog changes
+# transfer_tsig_key = "xfr-key."     # shared TSIG key for catalog/member transfers
+# secondary_read_only = true    # mutating API calls on a secondary return 409
 
 [apps]
-enabled = []                    # e.g. ["synthesizer", "query-logger"]
+enabled = []                    # builtins, e.g. ["synthesizer", "query-logger"]
+folder = "data/apps"            # external cdylib apps (tdns-app-abi), one directory each
 
 [api]
 enabled = true
@@ -197,7 +207,7 @@ crates/
   tdns-core    engine: config, ACL, zones (+secondary/stub/forwarder, XFR, TSIG), DNSSEC
                signing/validation, cache (serve-stale/prefetch), block list, forwarder, recursor,
                DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server
-  tdns-api     axum HTTP API, DoH, Prometheus endpoint and embedded dashboard
+  tdns-api     axum HTTP API, DoH/DoH3, Prometheus endpoint and embedded dashboard
   tdns         the `tdns` CLI binary
 xtask          upstream synchronization and dev automation
 ```

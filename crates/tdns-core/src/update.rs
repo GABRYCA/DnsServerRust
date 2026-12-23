@@ -175,6 +175,12 @@ fn apply_update_record(
     }
     let owner = record.name.canonical();
     let record_type = record.record_type();
+    // APP records are app-pipeline data: they are managed through the API
+    // (which enforces the app/handler pairing) and never through dynamic
+    // updates, where a client could inject an arbitrary handler binding.
+    if crate::apps::record::is_app_type(record_type) {
+        return Err(ResponseCode::Refused);
+    }
     match record.dns_class {
         DNSClass::IN => {
             // Add to an RRset (§2.5.1): needs actual RDATA and a real type.

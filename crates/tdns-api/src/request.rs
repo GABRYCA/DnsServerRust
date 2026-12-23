@@ -134,6 +134,46 @@ pub async fn require_auth(
     Ok(next.run(request).await)
 }
 
+/// Reject mutating API calls on a cluster secondary when
+/// `cluster.secondary_read_only` is set. Node-local auth operations stay
+/// allowed, and so does the notify endpoint (it is outside the protected
+/// router). Upstream instead proxies primary-only calls to the primary; a
+/// hard lock is simpler and matches this project's documented intent.
+pub async fn enforce_secondary_read_only(
+    State(state): State<ApiState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    use tdns_core::config::ClusterRole;
+
+    let config = state.control().config();
+    let cluster = &config.cluster;
+    let mutating = matches!(
+        *request.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    if cluster.enabled
+        && cluster.role == ClusterRole::Secondary
+        && cluster.secondary_read_only
+        && mutating
+    {
+        let path = request.uri().path();
+        let node_local = matches!(
+            path,
+            "/api/logout" | "/api/auth/token" | "/api/auth/password"
+        );
+        if !node_local {
+            return Err(ApiError::conflict(
+                "this node is a read-only cluster secondary",
+            ));
+        }
+    }
+    Ok(next.run(request).await)
+}
+
 /// Enforce a permission on a non-zone-scoped operation.
 pub fn require(principal: &Principal, section: Section, flag: Permissions) -> Result<(), ApiError> {
     if principal.can(section, flag, None) {

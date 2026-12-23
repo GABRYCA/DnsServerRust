@@ -772,6 +772,18 @@ pub(crate) fn sign_zone_with(
     now: u32,
 ) -> Result<SigningOverlay> {
     let origin = origin.canonical();
+    // APP records are private-type data for the DNS app pipeline and are
+    // never signed (upstream rejects APP in signed zones at edit time; here
+    // the signing operation is the last line of defence).
+    if let Some((owner, _)) = data
+        .records
+        .iter()
+        .find(|(_, types)| types.contains_key(&crate::apps::record::APP_RECORD_TYPE))
+    {
+        return Err(Error::zone(format!(
+            "zone {origin} contains an APP record at {owner}; APP records cannot be DNSSEC signed"
+        )));
+    }
     let soa = data
         .soa()
         .ok_or_else(|| Error::zone(format!("zone {origin} has no SOA record")))?;

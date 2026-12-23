@@ -8,12 +8,13 @@
 //! takes explicit slices and an injected `now` so it can be unit-tested with
 //! signed fixtures.
 //!
-//! Deviations from a full validator (documented, v1):
-//! - NSEC3 closest-encloser and wildcard proofs are not implemented: when a
-//!   denial cannot be proven exactly, the result is `Insecure` (no AD bit)
-//!   rather than `Bogus`.
-//! - NSEC wildcard denial for NXDOMAIN is not proven either (same lenient
-//!   fallback: only the covering NSEC for the queried name is required).
+//! NSEC3 denials follow RFC 5155: the closest-encloser proof (§8.3) for
+//! NXDOMAIN, exact-match and wildcard proofs for NODATA (§8.6/§8.7). Opt-Out
+//! covering proofs never yield `Secure` (no AD bit, §9.2).
+//!
+//! Remaining deviations (documented):
+//! - NSEC wildcard denial for NXDOMAIN only requires the covering NSEC for
+//!   the queried name, without the full closest-encloser/wildcard proof.
 //! - NSEC3 iterations above [`MAX_NSEC3_ITERATIONS`] are treated as
 //!   `Insecure` (RFC 9276 recommends exactly that).
 

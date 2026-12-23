@@ -17,9 +17,10 @@ use tdns_proto::{
 use tracing::{trace, warn};
 
 use crate::{
+    apps::record::is_app_type,
     apps::{
-        AppResponse, ControllerAction, PostAction, RequestInfo, call_authoritative, call_blocking,
-        call_controller, call_log_query, call_post_process,
+        AppRecordContext, AppResponse, ControllerAction, PostAction, RequestInfo, call_app_record,
+        call_authoritative, call_blocking, call_controller, call_log_query, call_post_process,
     },
     blocklist::BlockMatch,
     cache::{CacheKey, DnsCache, StaleHit},
@@ -31,7 +32,7 @@ use crate::{
     stats::QuerySource,
     tsig::{self, TsigKey},
     xfr,
-    zone::{FwdProtocol, Zone, ZoneKind},
+    zone::{AppRecordHit, FwdProtocol, Zone, ZoneKind},
 };
 
 const BUILTIN_TTL: u32 = 300;
@@ -115,6 +116,17 @@ pub async fn resolve(
             QuerySource::Refused,
         ));
     }
+    // APP records are internal app bindings, not client data: they are only
+    // processed implicitly when a query reaches their owner.
+    if is_app_type(qtype) {
+        return Some(finish(
+            control,
+            request,
+            peer,
+            builder.rcode(ResponseCode::Refused).message(),
+            QuerySource::Refused,
+        ));
+    }
 
     // Request-controller apps run after the request-shape checks and before
     // the built-in answers, mirroring upstream's controller stage: they may
@@ -187,6 +199,16 @@ async fn resolve_after_builtin(
                 builder.rcode(ResponseCode::Refused).message(),
                 QuerySource::Refused,
             );
+        }
+        if let Some(hit) = &answer.app {
+            let soa = answer
+                .authorities
+                .iter()
+                .find(|record| record.record_type() == RecordType::SOA)
+                .cloned();
+            if let Some(reply) = app_record_reply(control, info, hit, soa.as_ref(), false) {
+                return build_app_message(builder, reply);
+            }
         }
         let mut builder = builder
             .rcode(answer.rcode)
@@ -319,6 +341,14 @@ async fn resolve_after_builtin(
                 }
             }
             ZoneKind::Forwarder { targets } => {
+                // APP records in a forwarder zone are processed first; with
+                // no handler result the query continues to the upstreams.
+                if let Some(hit) = zone.app_lookup(&qname) {
+                    let soa = zone.local_soa();
+                    if let Some(reply) = app_record_reply(control, info, &hit, soa.as_ref(), true) {
+                        return build_app_message(builder, reply);
+                    }
+                }
                 let mut forwarder_config = control.config().recursion.clone();
                 forwarder_config.forwarders = targets.iter().map(|target| target.socket).collect();
                 // Mixed target protocols use UDP for all of them (v1).
@@ -1013,11 +1043,105 @@ fn finish(
 
 // ---- App hook drivers -----------------------------------------------------
 //
-// The registry is always iterated in preference order. Every trait call goes
-// through the panic-isolating wrappers in `crate::apps`.
+// The registry is always iterated in preference order over one snapshot per
+// query, so an app reload never changes the app set in the middle of a
+// query. Every trait call goes through the panic-isolating wrappers in
+// `crate::apps`.
+
+/// Reply produced by an APP record handler (or by its absence).
+#[derive(Debug, Default)]
+struct AppRecordReply {
+    rcode: ResponseCode,
+    authoritative: bool,
+    answers: Vec<Record>,
+    authorities: Vec<Record>,
+    additionals: Vec<Record>,
+}
+
+fn build_app_message(builder: ResponseBuilder, reply: AppRecordReply) -> Message {
+    let mut builder = builder
+        .rcode(reply.rcode)
+        .authoritative(reply.authoritative);
+    for record in reply.answers {
+        builder.add_answer(record);
+    }
+    for record in reply.authorities {
+        builder.add_authority(record);
+    }
+    for record in reply.additionals {
+        builder.add_additional(record);
+    }
+    builder.message()
+}
+
+/// Dispatch one APP record to its `(app name, class path)` handler.
+///
+/// Returns `None` only for a forwarder zone whose handler produced nothing:
+/// the caller then continues with the FWD upstreams. A missing handler is a
+/// SERVFAIL with the zone SOA; an empty handler answer is NODATA when the
+/// question equals the APP owner (or the owner is a wildcard) and NXDOMAIN
+/// otherwise, again with the SOA.
+fn app_record_reply(
+    control: &ServerControl,
+    info: &RequestInfo,
+    hit: &AppRecordHit,
+    soa: Option<&Record>,
+    forwarder: bool,
+) -> Option<AppRecordReply> {
+    let negative = |rcode: ResponseCode| AppRecordReply {
+        rcode,
+        authoritative: true,
+        authorities: soa.cloned().into_iter().collect(),
+        ..AppRecordReply::default()
+    };
+    let Some(handler) = control
+        .apps()
+        .app_handler(hit.record.app_name(), hit.record.class_path())
+    else {
+        warn!(
+            app = hit.record.app_name(),
+            class_path = hit.record.class_path(),
+            owner = %hit.owner,
+            "APP record references a DNS app handler that is not loaded"
+        );
+        return Some(negative(ResponseCode::ServFail));
+    };
+    let context = AppRecordContext {
+        zone: &hit.zone,
+        owner: &hit.owner,
+        ttl: hit.ttl,
+        data: &hit.record,
+    };
+    match call_app_record(handler.as_ref(), info, &context) {
+        Some(response)
+            if !response.answers.is_empty() || response.rcode != ResponseCode::NoError =>
+        {
+            Some(AppRecordReply {
+                rcode: response.rcode,
+                authoritative: response.authoritative,
+                answers: response.answers,
+                authorities: response.authorities,
+                additionals: response.additionals,
+            })
+        }
+        _ => {
+            if forwarder {
+                return None;
+            }
+            let qname = info.name.canonical();
+            let rcode = if qname == hit.owner.canonical() || hit.is_wildcard() {
+                ResponseCode::NoError
+            } else {
+                ResponseCode::NXDomain
+            };
+            Some(negative(rcode))
+        }
+    }
+}
 
 fn apps_controller(control: &ServerControl, info: &RequestInfo) -> ControllerAction {
-    for app in control.apps().apps() {
+    let apps = control.apps().snapshot();
+    for app in apps.apps() {
         let action = call_controller(app.as_ref(), info);
         if action != ControllerAction::Allow {
             return action;
@@ -1029,8 +1153,9 @@ fn apps_controller(control: &ServerControl, info: &RequestInfo) -> ControllerAct
 /// Any explicit block wins; otherwise an explicit allow bypasses the block
 /// list; otherwise every app abstained.
 fn apps_blocking(control: &ServerControl, info: &RequestInfo) -> Option<bool> {
+    let apps = control.apps().snapshot();
     let mut allow = false;
-    for app in control.apps().apps() {
+    for app in apps.apps() {
         match call_blocking(app.as_ref(), info) {
             Some(false) => return Some(false),
             Some(true) => allow = true,
@@ -1041,9 +1166,8 @@ fn apps_blocking(control: &ServerControl, info: &RequestInfo) -> Option<bool> {
 }
 
 fn apps_authoritative(control: &ServerControl, info: &RequestInfo) -> Option<AppResponse> {
-    control
-        .apps()
-        .apps()
+    let apps = control.apps().snapshot();
+    apps.apps()
         .iter()
         .find_map(|app| call_authoritative(app.as_ref(), info))
 }
@@ -1053,7 +1177,8 @@ fn apps_post_process(
     info: &RequestInfo,
     response: &mut AppResponse,
 ) -> PostAction {
-    for app in control.apps().apps() {
+    let apps = control.apps().snapshot();
+    for app in apps.apps() {
         if call_post_process(app.as_ref(), info, response) == PostAction::Drop {
             return PostAction::Drop;
         }
@@ -1062,7 +1187,8 @@ fn apps_post_process(
 }
 
 fn apps_log_query(control: &ServerControl, info: &RequestInfo, response: &AppResponse) {
-    for app in control.apps().apps() {
+    let apps = control.apps().snapshot();
+    for app in apps.apps() {
         call_log_query(app.as_ref(), info, response);
     }
 }

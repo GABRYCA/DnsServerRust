@@ -23,10 +23,13 @@ use tdns_proto::name::NameExt;
 use tokio::sync::mpsc::Sender;
 
 use crate::{
+    apps::record::{APP_RECORD_TYPE, AppRecordData, extract_app_records, is_app_type},
     dnssec::{DnssecAlgorithm, DnssecStatus, SigningOverlay},
     error::{Error, Result},
     update::UpdateError,
 };
+
+pub use crate::apps::record::record_text;
 
 /// Zone role. Everything but the runtime state lives in the zone's metadata
 /// sidecar, so the role survives restarts.
@@ -131,6 +134,17 @@ pub struct ZoneMeta {
     /// created zones are never touched by the sync.
     #[serde(default)]
     pub cluster_managed: bool,
+    /// This zone is an RFC 9432 catalog zone (provider or consumer).
+    #[serde(default)]
+    pub is_catalog: bool,
+    /// Canonical ASCII name of the catalog zone this zone is a member of,
+    /// set only for catalog-provisioned members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_zone: Option<String>,
+    /// Explicit NOTIFY peers for this zone (cluster nodes), on any port.
+    /// They are added to the NS-derived targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notify_targets: Vec<SocketAddr>,
 }
 
 impl Default for ZoneMeta {
@@ -145,6 +159,9 @@ impl Default for ZoneMeta {
             update_tsig_keys: Vec::new(),
             update_acl: Vec::new(),
             cluster_managed: false,
+            is_catalog: false,
+            catalog_zone: None,
+            notify_targets: Vec::new(),
         }
     }
 }
@@ -205,12 +222,35 @@ fn wildcard_name(name: &Name) -> std::result::Result<Name, hickory_proto::ProtoE
     Name::from_ascii(format!("*.{}", name.to_ascii()))
 }
 
+/// Default TTL for zone text records without an explicit TTL, matching the
+/// API record parser's `$TTL 300`.
+const DEFAULT_TEXT_TTL: u32 = 300;
+
 /// The ancestor of `qname` with exactly one more label than `encloser`.
 fn next_closer_name(qname: &Name, encloser: &Name) -> Name {
     let skip =
         usize::from(qname.num_labels()).saturating_sub(usize::from(encloser.num_labels()) + 1);
     let labels: Vec<_> = qname.iter().skip(skip).collect();
     Name::from_labels(labels).unwrap_or_else(|_| qname.clone())
+}
+
+/// APP record surfaced by a zone lookup: the record that a DNS app handler
+/// must process instead of answering the question normally.
+#[derive(Debug, Clone)]
+pub struct AppRecordHit {
+    /// Zone the APP record belongs to.
+    pub zone: Name,
+    /// Owner of the APP record (the exact name, an ancestor or a wildcard).
+    pub owner: Name,
+    pub ttl: u32,
+    pub record: AppRecordData,
+}
+
+impl AppRecordHit {
+    /// Whether the APP record was found at a wildcard owner.
+    pub fn is_wildcard(&self) -> bool {
+        self.owner.to_ascii().starts_with("*.")
+    }
 }
 
 /// Result of an authoritative lookup.
@@ -225,6 +265,9 @@ pub struct ZoneAnswer {
     pub answers: Vec<Record>,
     pub authorities: Vec<Record>,
     pub additionals: Vec<Record>,
+    /// APP record to dispatch to a DNS app instead of answering. Never part
+    /// of `answers`: APP records are processed, not returned to clients.
+    pub app: Option<AppRecordHit>,
 }
 
 /// In-memory contents of one zone. Visible to `crate::dnssec`, which signs a
@@ -431,31 +474,39 @@ impl ZoneData {
 }
 
 /// A single authoritative zone with copy-on-write snapshots.
+///
+/// Everything mutable is shared through `Arc`, so a metadata update
+/// ([`ZoneStore::update_meta`]) can build a replacement `Zone` with a new
+/// [`ZoneMeta`] while in-flight queries and writers keep operating on the
+/// same data, signing overlay, history and secondary state.
 #[derive(Debug)]
 pub struct Zone {
     origin: Name,
     meta: ZoneMeta,
     file: PathBuf,
-    data: ArcSwap<ZoneData>,
+    data: Arc<ArcSwap<ZoneData>>,
     /// DNSSEC records (DNSKEY, RRSIG, NSEC) generated from `data` and the keys
     /// on disk. Kept separate so the unsigned zone file stays the source of
     /// truth; `None` when the zone is unsigned.
-    signing: ArcSwap<Option<Arc<SigningOverlay>>>,
-    write_lock: Mutex<()>,
+    signing: Arc<ArcSwap<Option<Arc<SigningOverlay>>>>,
+    write_lock: Arc<Mutex<()>>,
     /// Secondary-zone state. This is a `std` mutex (not `tokio`'s) because
     /// `Zone::query` is synchronous: the lock is only ever held for a few
     /// field reads and never across an await point.
-    secondary_state: Mutex<SecondaryRuntime>,
+    secondary_state: Arc<Mutex<SecondaryRuntime>>,
     /// Nameservers currently used by a stub zone, refreshed from its NS set.
-    stub_servers: RwLock<Vec<SocketAddr>>,
+    stub_servers: Arc<RwLock<Vec<SocketAddr>>>,
     /// Serial-to-serial differences for IXFR answers (in-memory only).
-    history: Mutex<Vec<DiffSeq>>,
+    history: Arc<Mutex<Vec<DiffSeq>>>,
     /// NOTIFY sink of the owning [`ZoneStore`], if one is installed.
-    notify_tx: RwLock<Option<Sender<(Name, u32)>>>,
+    notify_tx: Arc<RwLock<Option<NotifySender>>>,
 }
 
 /// Number of IXFR differences kept per zone.
 const MAX_HISTORY: usize = 64;
+
+/// NOTIFY sink: zone origin plus the new serial.
+pub type NotifySender = Sender<(Name, u32)>;
 
 impl Zone {
     fn from_records(
@@ -516,14 +567,32 @@ impl Zone {
             origin,
             meta,
             file,
-            data: ArcSwap::from_pointee(data),
-            signing: ArcSwap::from_pointee(None),
-            write_lock: Mutex::new(()),
-            secondary_state: Mutex::new(secondary_state),
-            stub_servers: RwLock::new(stub_servers),
-            history: Mutex::new(Vec::new()),
-            notify_tx: RwLock::new(None),
+            data: Arc::new(ArcSwap::from_pointee(data)),
+            signing: Arc::new(ArcSwap::from_pointee(None)),
+            write_lock: Arc::new(Mutex::new(())),
+            secondary_state: Arc::new(Mutex::new(secondary_state)),
+            stub_servers: Arc::new(RwLock::new(stub_servers)),
+            history: Arc::new(Mutex::new(Vec::new())),
+            notify_tx: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// A replacement handle with `meta`, sharing every mutable part of this
+    /// zone (data, signing overlay, write lock, secondary state, history and
+    /// NOTIFY sink).
+    fn with_meta(&self, meta: ZoneMeta) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            meta,
+            file: self.file.clone(),
+            data: Arc::clone(&self.data),
+            signing: Arc::clone(&self.signing),
+            write_lock: Arc::clone(&self.write_lock),
+            secondary_state: Arc::clone(&self.secondary_state),
+            stub_servers: Arc::clone(&self.stub_servers),
+            history: Arc::clone(&self.history),
+            notify_tx: Arc::clone(&self.notify_tx),
+        }
     }
 
     fn from_text(
@@ -535,7 +604,14 @@ impl Zone {
     ) -> Result<Self> {
         reject_includes(text)?;
         let origin = expected_origin.map(Name::canonical);
-        let (parsed_origin, record_map) = Parser::new(text, path, origin.clone())
+        // APP records use a Technitium-private type hickory cannot parse, so
+        // they are decoded here and removed from the text before parsing.
+        let (text, app_records) = extract_app_records(
+            text,
+            origin.as_ref().unwrap_or(&Name::root()),
+            DEFAULT_TEXT_TTL,
+        )?;
+        let (parsed_origin, record_map) = Parser::new(&text, path, origin.clone())
             .parse()
             .map_err(|error| Error::zone(format!("cannot parse zone file: {error}")))?;
         if let Some(expected) = &origin
@@ -553,6 +629,7 @@ impl Zone {
         // comments (see DNSSEC_RECORD_MARKER).
         let keep_dnssec = meta.kind.is_secondary();
         let mut records = Vec::new();
+        records.extend(app_records);
         for set in record_map.into_values() {
             if keep_dnssec {
                 for record in set.records_with_rrsigs() {
@@ -565,7 +642,7 @@ impl Zone {
             }
         }
         if keep_dnssec {
-            records.extend(extract_dnssec_markers(text));
+            records.extend(extract_dnssec_markers(&text));
         }
         Self::from_records(parsed_origin, meta, file, records)
     }
@@ -669,8 +746,101 @@ impl Zone {
         Some(self.query_authoritative(qname, qtype, dnssec_ok))
     }
 
-    /// RFC 1034/4592 lookup within this zone's data.
+    /// RFC 1034/4592 lookup within this zone's data, with APP processing.
+    ///
+    /// APP records are never part of an answer: a query for the APP type (or
+    /// any query that finds no RRset of its type at an existing name) surfaces
+    /// the closest APP record in [`ZoneAnswer::app`] for the pipeline to
+    /// dispatch to a DNS app.
     fn query_authoritative(&self, qname: &Name, qtype: RecordType, dnssec_ok: bool) -> ZoneAnswer {
+        let qname = qname.canonical();
+        if is_app_type(qtype) {
+            let data = self.data.load();
+            return self.app_query(&data, &qname);
+        }
+        let mut answer = self.query_authoritative_base(&qname, qtype, dnssec_ok);
+        if answer.authoritative && answer.answers.is_empty() && answer.app.is_none() {
+            let data = self.data.load();
+            answer.app = self.find_app(&data, &qname);
+        }
+        answer
+    }
+
+    /// APP lookup for a question of the APP type: the closest APP record or a
+    /// NODATA/NXDOMAIN negative answer.
+    fn app_query(&self, data: &ZoneData, qname: &Name) -> ZoneAnswer {
+        if let Some(hit) = self.find_app(data, qname) {
+            return ZoneAnswer {
+                rcode: ResponseCode::NoError,
+                authoritative: true,
+                app: Some(hit),
+                ..ZoneAnswer::default()
+            };
+        }
+        let rcode = if data.existing.contains(qname) {
+            ResponseCode::NoError
+        } else {
+            ResponseCode::NXDomain
+        };
+        self.negative(data, qname, rcode, false)
+    }
+
+    /// The APP record at `name`, decoded, if any.
+    fn app_at(&self, data: &ZoneData, name: &Name) -> Option<AppRecordHit> {
+        let name = name.canonical();
+        let record = data.rrset(&name, APP_RECORD_TYPE)?.first()?;
+        let parsed = AppRecordData::from_record(record)?;
+        Some(AppRecordHit {
+            zone: self.origin.clone(),
+            owner: name,
+            ttl: record.ttl,
+            record: parsed,
+        })
+    }
+
+    /// Closest APP record for `qname`: the name itself, its nearest ancestor
+    /// down to the apex, or a wildcard below the closest encloser (upstream's
+    /// `AuthZoneManager` closest/apex semantics).
+    fn find_app(&self, data: &ZoneData, qname: &Name) -> Option<AppRecordHit> {
+        let qname = qname.canonical();
+        let mut node = qname.clone();
+        loop {
+            if let Some(hit) = self.app_at(data, &node) {
+                return Some(hit);
+            }
+            if node == self.origin {
+                break;
+            }
+            match node.parent_name() {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+        let mut encloser = qname.parent_name().unwrap_or_else(|| self.origin.clone());
+        while !data.existing.contains(&encloser) && encloser != self.origin {
+            match encloser.parent_name() {
+                Some(parent) => encloser = parent,
+                None => break,
+            }
+        }
+        wildcard_name(&encloser)
+            .ok()
+            .and_then(|wildcard| self.app_at(data, &wildcard))
+    }
+
+    /// APP lookup used by forwarder zones before falling through to FWD.
+    pub fn app_lookup(&self, qname: &Name) -> Option<AppRecordHit> {
+        let data = self.data.load();
+        self.find_app(&data, qname)
+    }
+
+    /// RFC 1034/4592 lookup within this zone's data.
+    fn query_authoritative_base(
+        &self,
+        qname: &Name,
+        qtype: RecordType,
+        dnssec_ok: bool,
+    ) -> ZoneAnswer {
         let data = self.data.load();
         let qname = qname.canonical();
 
@@ -858,6 +1028,12 @@ impl Zone {
             if qtype == RecordType::ANY {
                 for records in rrsets.values() {
                     for record in records {
+                        // APP records are processed by the app pipeline,
+                        // never returned as ordinary data (upstream skips
+                        // them in ANY answers too).
+                        if is_app_type(record.record_type()) {
+                            continue;
+                        }
                         if dnssec_ok || !record.record_type().is_dnssec() {
                             answer.answers.push(owner(record));
                         }
@@ -1364,17 +1540,29 @@ impl Zone {
             return Ok(());
         }
         next.rebuild_existing(&self.origin);
-        next.validate(&self.origin)?;
+        // Forwarder/stub zones may hold non-authoritative data (APP records
+        // for the app pipeline) without an apex SOA; only zones with an SOA
+        // (or primary zones, which always have one) are structurally
+        // validated and serial-bumped.
+        if self.meta.kind.is_primary() || next.soa.is_some() {
+            next.validate(&self.origin)?;
+        }
         let from_serial = current.serial;
-        let to_serial = next.bump_serial(&self.origin)?;
+        let to_serial = if next.soa.is_some() {
+            next.bump_serial(&self.origin)?
+        } else {
+            current.serial
+        };
         self.save(&next)?;
         // Only recorded once the new data is safely on disk.
-        if self.meta.kind.is_primary() {
+        if self.meta.kind.is_primary() && next.soa.is_some() {
             self.push_history(&current, &next, from_serial, to_serial);
         }
         self.resign(&next);
         self.data.store(Arc::new(next));
-        self.send_notify(to_serial);
+        if to_serial != from_serial {
+            self.send_notify(to_serial);
+        }
         Ok(())
     }
 
@@ -1946,6 +2134,32 @@ impl ZoneStore {
         Ok(info)
     }
 
+    /// Atomically change one zone's persistent metadata: the sidecar is
+    /// written first, then the zone handle in the map is replaced by one
+    /// sharing the same runtime state. Returns whether anything changed.
+    pub fn update_meta(&self, name: &Name, change: impl FnOnce(&mut ZoneMeta)) -> Result<bool> {
+        let name = name.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        let mut zones = self
+            .zones
+            .write()
+            .map_err(|_| Error::zone("zone map lock poisoned"))?;
+        let Some(zone) = zones.get(&name).cloned() else {
+            return Err(Error::zone(format!("zone {name} not found")));
+        };
+        let mut meta = zone.meta().clone();
+        change(&mut meta);
+        if meta == *zone.meta() {
+            return Ok(false);
+        }
+        write_zone_meta(zone.file(), &meta)?;
+        zones.insert(name, Arc::new(zone.with_meta(meta)));
+        Ok(true)
+    }
+
     pub fn delete(&self, name: &Name) -> Result<bool> {
         let name = name.canonical();
         let _admin = self
@@ -2003,6 +2217,15 @@ impl ZoneStore {
                     record.name
                 )));
             }
+        }
+        if zone.is_signed()
+            && records
+                .iter()
+                .any(|record| is_app_type(record.record_type()))
+        {
+            return Err(Error::zone(format!(
+                "cannot add an APP record to DNSSEC signed zone {origin}"
+            )));
         }
         if records.is_empty() {
             return Ok(0);
@@ -2451,7 +2674,7 @@ fn render_zone_text(origin: &Name, data: &ZoneData) -> String {
             }
             continue;
         }
-        out.push_str(&record.to_string());
+        out.push_str(&record_text(&record));
         out.push('\n');
     }
     out
@@ -2535,11 +2758,12 @@ fn reject_includes(text: &str) -> Result<()> {
 pub fn parse_records(origin: &Name, text: &str) -> Result<Vec<Record>> {
     reject_includes(text)?;
     let origin = origin.canonical();
-    let zone_text = format!("$ORIGIN {origin}\n$TTL 300\n{text}\n");
+    let zone_text = format!("$ORIGIN {origin}\n$TTL {DEFAULT_TEXT_TTL}\n{text}\n");
+    let (zone_text, app_records) = extract_app_records(&zone_text, &origin, DEFAULT_TEXT_TTL)?;
     let (_, record_map) = Parser::new(&zone_text, None, Some(origin))
         .parse()
         .map_err(|error| Error::zone(format!("cannot parse records: {error}")))?;
-    let mut records = Vec::new();
+    let mut records = app_records;
     for set in record_map.into_values() {
         for record in set.records_without_rrsigs() {
             records.push(record.clone());
@@ -3529,5 +3753,179 @@ b IN CNAME a
         let reloaded = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
         reloaded.load_dir().unwrap();
         assert!(reloaded.find_zone(&origin).unwrap().meta().cluster_managed);
+    }
+
+    // -- APP records -------------------------------------------------------
+
+    use crate::apps::record::{APP_RECORD_TYPE, AppRecordData, is_app_type};
+
+    fn app_record(owner: &str, app: &str, class: &str, data: &str) -> Record {
+        AppRecordData::new(app, class, data)
+            .unwrap()
+            .to_record(name(owner), 60)
+            .unwrap()
+    }
+
+    const APP_ZONE: &str = r#"
+$ORIGIN example.com.
+$TTL 300
+@ IN SOA ns1.example.com. hostmaster.example.com. 2024010101 3600 600 604800 300
+@ IN NS ns1.example.com.
+ns1 IN A 192.0.2.1
+www IN A 192.0.2.10
+app IN APP "Wild IP" "WildIp.App" aGVsbG8=
+*.wild IN APP "Wild IP" "WildIp.App" d29ybGQ=
+"#;
+
+    fn app_zone() -> Zone {
+        Zone::from_text(
+            Some(&name("example.com.")),
+            APP_ZONE,
+            None,
+            PathBuf::from("example.com.zone"),
+            ZoneMeta::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn app_records_are_surfaced_not_answered() {
+        let zone = app_zone();
+
+        // Another type at the APP owner: the APP record is surfaced.
+        let answer = lookup(&zone, "app.example.com.", RecordType::A);
+        assert!(answer.answers.is_empty());
+        assert_eq!(answer.rcode, ResponseCode::NoError);
+        let hit = answer.app.expect("APP record surfaced");
+        assert_eq!(hit.zone, name("example.com."));
+        assert_eq!(hit.owner, name("app.example.com."));
+        assert_eq!(hit.record.app_name(), "Wild IP");
+        assert_eq!(hit.record.class_path(), "WildIp.App");
+        assert_eq!(hit.record.data(), "hello");
+
+        // Below the APP owner: nearest ancestor.
+        let answer = lookup(&zone, "sub.app.example.com.", RecordType::A);
+        assert_eq!(
+            answer.app.expect("ancestor APP").owner,
+            name("app.example.com.")
+        );
+
+        // The APP type itself finds it.
+        let answer = lookup(&zone, "app.example.com.", APP_RECORD_TYPE);
+        assert!(answer.app.is_some());
+        assert!(answer.answers.is_empty());
+
+        // ANY excludes APP from the answer but still surfaces it.
+        let any = lookup(&zone, "app.example.com.", RecordType::ANY);
+        assert!(
+            any.answers
+                .iter()
+                .all(|record| !is_app_type(record.record_type()))
+        );
+        assert!(any.app.is_some());
+
+        // A real RRset answer does not surface an ancestor APP record.
+        let answer = lookup(&zone, "www.example.com.", RecordType::A);
+        assert_eq!(answer.answers.len(), 1);
+        assert!(answer.app.is_none());
+    }
+
+    #[test]
+    fn wildcard_app_records_are_surfaced_and_flagged() {
+        let zone = app_zone();
+        let answer = lookup(&zone, "x.wild.example.com.", RecordType::A);
+        let hit = answer.app.expect("wildcard APP");
+        assert!(hit.is_wildcard());
+        assert_eq!(hit.owner, name("*.wild.example.com."));
+        assert_eq!(hit.record.data(), "world");
+    }
+
+    #[test]
+    fn app_without_handler_target_is_negative() {
+        let zone = app_zone();
+        let unknown = lookup(&zone, "nope.example.com.", RecordType::A);
+        assert_eq!(unknown.rcode, ResponseCode::NXDomain);
+        assert!(unknown.app.is_none());
+
+        // A query for the APP type at a missing name is NXDOMAIN with SOA.
+        let missing = lookup(&zone, "nope.example.com.", APP_RECORD_TYPE);
+        assert_eq!(missing.rcode, ResponseCode::NXDomain);
+        assert!(
+            missing
+                .authorities
+                .iter()
+                .any(|record| record.record_type() == RecordType::SOA)
+        );
+    }
+
+    #[test]
+    fn app_records_roundtrip_through_zone_text() {
+        let zone = app_zone();
+        let exported = render_zone_text(&zone.origin, &zone.data.load());
+        assert!(
+            exported.contains(r#"app.example.com. 300 IN APP "Wild IP" "WildIp.App" aGVsbG8="#),
+            "{exported}"
+        );
+        let reparsed = Zone::from_text(
+            Some(&name("example.com.")),
+            &exported,
+            None,
+            PathBuf::from("example.com.zone"),
+            ZoneMeta::default(),
+        )
+        .unwrap();
+        let mut before = zone.records();
+        let mut after = reparsed.records();
+        sort_records(&mut before);
+        sort_records(&mut after);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn signed_zones_reject_app_records() {
+        use crate::dnssec::DnssecAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                app_record("app.example.com.", "Wild IP", "WildIp.App", "x"),
+            )
+            .unwrap();
+        assert!(store.sign_zone(&origin, DnssecAlgorithm::Ed25519).is_err());
+
+        // And once signed, APP records cannot be added.
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store.sign_zone(&origin, DnssecAlgorithm::Ed25519).unwrap();
+        assert!(
+            store
+                .add_record(
+                    &origin,
+                    app_record("app.example.com.", "Wild IP", "WildIp.App", "x")
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn app_records_are_exported_and_imported_through_the_api_parser() {
+        let origin = name("example.com.");
+        let records = parse_records(
+            &origin,
+            "sub 120 IN APP \"Wild IP\" \"WildIp.App\" aGVsbG8=\n",
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        let app = AppRecordData::from_record(&records[0]).unwrap();
+        assert_eq!(app.app_name(), "Wild IP");
+        assert_eq!(records[0].name, name("sub.example.com."));
+        assert_eq!(records[0].ttl, 120);
+
+        assert!(parse_records(&origin, "sub IN APP \"app\" \"Class\" not-base64!").is_err());
     }
 }

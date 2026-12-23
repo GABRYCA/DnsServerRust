@@ -159,7 +159,9 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET | `/api/dnsClient/resolve` | Yes | Resolve a name through the server pipeline. |
 | GET | `/metrics` | Yes | Prometheus metrics. |
 | GET | `/api/zones/{zone}/dnssec` | Yes | DNSSEC signing status of a primary zone. |
-| POST | `/api/zones/{zone}/dnssec/sign` | Yes | Sign a primary zone (generates KSK/ZSK). |
+| POST | `/api/zones/{zone}/dnssec/sign` | Yes | Sign a primary zone (generates KSK/ZSK; NSEC or NSEC3). |
+| POST | `/api/zones/{zone}/dnssec/nsec3` | Yes | Convert a signed zone to NSEC3 or update its NSEC3 parameters. |
+| POST | `/api/zones/{zone}/dnssec/nsec` | Yes | Convert an NSEC3-signed zone back to NSEC. |
 | POST | `/api/zones/{zone}/dnssec/unsigned` | Yes | Remove DNSSEC signing and delete keys. |
 | GET | `/api/users` | Yes | List API users (Administration section). |
 | POST | `/api/users` | Yes | Create a user. |
@@ -227,7 +229,9 @@ TOKEN=$(curl -s -X POST http://127.0.0.1:5380/api/login \
 ### `GET /dns-query` and `POST /dns-query`
 
 DNS-over-HTTPS (RFC 8484). No authentication, but the **recursion ACL still applies** to the client
-IP (see below). Requests share the same global query concurrency limit as UDP/TCP.
+IP (see below). Requests share the same global query concurrency limit as UDP/TCP. When
+`[transports] doh3_enabled` is set, the same `/dns-query` path is also served over HTTP/3 on
+`doh3_listen` (see the security notes).
 
 `GET /dns-query?dns=<base64url>`: the `dns` parameter is the DNS query message in unpadded (padding
 is tolerated) base64url. `POST /dns-query` requires `Content-Type: application/dns-message` and the
@@ -527,8 +531,10 @@ Lists loaded zones, sorted by name.
 ]
 ```
 
-`kind` is one of `primary`, `secondary`, `stub` or `forwarder` (see `POST /api/zones`). Primary
-zone summaries also carry `dnssec_status` (`unsigned` or `signed-nsec`).
+`kind` is one of `primary`, `secondary`, `stub` or `forwarder` (see `POST /api/zones`). Zone
+summaries also carry `dnssec_status`: `unsigned`, `signed-nsec-<algorithm>` or
+`signed-nsec3-<algorithm>` for locally signed zones, and `signed-nsec3-secondary` for a
+transferred NSEC3-signed secondary.
 
 ### `POST /api/zones`
 
@@ -761,19 +767,50 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 Only primary zones can be signed. Private keys are generated on first sign, stored as PKCS#8 DER
 under `<zones.dir>/dnssec/<zone>/` (never in zone files or API responses), and reused across
 restarts; zones are re-signed automatically after every mutation while signed. Signed records
-(DNSKEY/RRSIG/NSEC) are served when the client sends DO=1 or asks for a DNSSEC type, and are
-included in AXFR transfers. Algorithms: `ed25519` (default) and `ecdsa-p256`.
+(DNSKEY/RRSIG/NSEC or NSEC3/NSEC3PARAM) are served when the client sends DO=1 or asks for a DNSSEC
+type, and are included in AXFR transfers. Algorithms: `ed25519` (default) and `ecdsa-p256`.
+
+Each signed zone uses one proof mode: NSEC (the default) or NSEC3 (RFC 5155). NSEC3 parameters are
+persisted in the DNSSEC key metadata (`<zones.dir>/dnssec/<zone>/meta.json`), not in `tdns.toml`.
+Signing caps: iterations at most 50 (upstream parity; the validator accepts up to 100), salt at
+most 32 bytes, and Opt-Out off by default (upstream has no Opt-Out; this server supports it). Glue
+below delegations is excluded from the denial chain (RFC 5155 section 7.1; upstream includes it).
 
 ### `GET /api/zones/{zone}/dnssec`
 
-Returns `{ "status": "unsigned" }` or
-`{ "status": "signed-nsec", "algorithm": "ed25519", "ksk_keytag": 12345, "zsk_keytag": 23456 }`.
+Returns `{ "status": "unsigned" }`,
+`{ "status": "signed-nsec", "algorithm": "ed25519", "ksk_keytag": 12345, "zsk_keytag": 23456 }`
+or the same object with `"status": "signed-nsec3"` and an `nsec3` object:
+
+```json
+{
+  "status": "signed-nsec3",
+  "algorithm": "ed25519",
+  "ksk_keytag": 12345,
+  "zsk_keytag": 23456,
+  "nsec3": { "iterations": 0, "salt": "a1b2", "salt_length": 2, "opt_out": false }
+}
+```
 
 ### `POST /api/zones/{zone}/dnssec/sign`
 
-Request: `{ "algorithm": "ed25519" }` (`algorithm` optional). Idempotent for the same algorithm;
-signing an already-signed zone with the other algorithm returns `409`. Non-primary zones return
-`400`.
+All body fields are optional: `algorithm` (`"ed25519"` default or `"ecdsa-p256"`), `nx_proof`
+(`"nsec"` or `"nsec3"`; omitted keeps the zone's current proof mode, NSEC for a new signing),
+`iterations`, `salt_length` (random salt length in bytes) or `salt` (explicit hex salt, which wins
+over `salt_length`; useful for reproducible tests), and `opt_out`. Idempotent for the same
+algorithm; signing an already-signed zone with the other algorithm returns `409`. Non-primary zones
+return `400`. The response is the status object above plus `dnskey_ttl` (the apex DNSKEY TTL, 3600).
+
+### `POST /api/zones/{zone}/dnssec/nsec3`
+
+Converts a signed zone to NSEC3 or updates its NSEC3 parameters (a full re-signing). It accepts the
+same NSEC3 fields (`iterations`, `salt_length`, `salt`, `opt_out`) and returns the same status
+object. `400` when the zone is not signed.
+
+### `POST /api/zones/{zone}/dnssec/nsec`
+
+Converts an NSEC3-signed zone back to NSEC (a full re-signing). `400` when the zone is not signed or
+not NSEC3-signed.
 
 ### `POST /api/zones/{zone}/dnssec/unsigned`
 
@@ -825,13 +862,39 @@ unknown key, `503` when no DHCP server is running.
 
 ### `GET /api/apps`
 
-Apps/View. Lists the loaded in-process DNS apps (`[{ "name", "preference" }]`). Apps are enabled
-in configuration (`[apps]`); there is no runtime upload/reload in 0.2.0.
+Apps/View. Lists the loaded DNS apps: builtins enabled in `[apps]` plus every external cdylib app found
+under `apps.folder` (each directory has an `app.toml` and a `dnsApp.config`). Entries carry the app
+name, its DNS app descriptors (class path, capabilities, preference) and whether it came from the
+folder.
+
+### `GET/PUT /api/apps/{name}/config`
+
+Apps/View reads `{ "config": string|null }` from the app's `dnsApp.config`; Apps/Modify writes
+`{ "config": string }`, reinitializes the app and persists the file atomically (a rejected config keeps
+the old one and returns `400`).
+
+### `POST /api/apps/install`
+
+Apps/Delete. Body `{ "zipBase64": "..." }` (and optional `"name"`): installs an app from a zip
+containing `app.toml`, the library and optionally `dnsApp.config`. Entries are bounds-checked and
+path-sanitized (zip-slip rejected); there is no URL download.
+
+### `DELETE /api/apps/{name}`
+
+Apps/Delete. Uninstalls an app; its `APP` records in zones are left untouched, like upstream.
+
+### `POST /api/apps/reload`
+
+Apps/Modify. Rescans `apps.folder` and swaps the registry atomically.
 
 ## Clustering
 
 Cluster routes exist only when `[cluster] enabled = true`. They accept the shared cluster
-`api_token` bearer or a sufficiently privileged session/API-token principal.
+`api_token` bearer or a sufficiently privileged session/API-token principal. With
+`cluster.zone_sync = "catalog"` zones replicate through an RFC 9432 catalog zone instead of the
+snapshot; the catalog and its members are ordinary zones, managed through the zone routes. On a
+secondary with `cluster.secondary_read_only` (the default), mutating API calls return `409`
+except `/api/logout`, `/api/auth/token` and `/api/auth/password`.
 
 ### `GET /api/cluster/state`
 
@@ -857,7 +920,8 @@ primary: `409`.
   clients are blocked by the browser unless a reverse proxy adds CORS headers.
 - There is no TLS in-process on the API listener. Put a reverse proxy in front for HTTPS; DoH is
   served over plain HTTP there. DoH3 is the exception: when `transports.doh3_enabled` is set it
-  serves `/dns-query` over HTTP/3 with in-process TLS on `transports.doh3_listen` (default 443).
+  serves `/dns-query` over HTTP/3 with in-process TLS on `transports.doh3_listen` (default
+  443/udp), sharing the DoT/DoQ certificate. Only `/dns-query` is exposed there.
 - Request bodies are bounded (8 MiB JSON, 4 KiB login, 65,535 bytes DoH).
 - Zone import only creates non-existing zones, and `$INCLUDE` is rejected in all zone/record text
   received over the API, so API input cannot read arbitrary files.

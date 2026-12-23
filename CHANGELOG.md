@@ -6,6 +6,35 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- DNSSEC NSEC3 signing (RFC 5155) for primary zones: per-zone proof mode
+  (NSEC by default or NSEC3) with parameters persisted in the DNSSEC key
+  metadata (`<zones.dir>/dnssec/<zone>/meta.json`, not `tdns.toml`),
+  Opt-Out support (off by default), signing caps (iterations at most 50,
+  salt at most 32 bytes) and glue below delegations excluded from the chain.
+  `POST
+  /api/zones/{zone}/dnssec/sign` accepts `nx_proof`, `iterations`,
+  `salt_length`, `salt` (hex) and `opt_out`; new `.../dnssec/nsec3` and
+  `.../dnssec/nsec` endpoints convert the proof mode. `GET
+  /api/zones/{zone}/dnssec` reports `signed-nsec3` plus the parameters.
+- DNSSEC validation: full RFC 5155 section 8.3 closest-encloser proof for
+  NSEC3 NXDOMAIN and section 8.7 wildcard NODATA; Opt-Out proofs never yield
+  Secure/AD.
+- DNS-over-HTTPS/3 serving (RFC 8484 over HTTP/3, RFC 9114) on
+  `transports.doh3_listen` (default 443/udp), sharing the DoT/DoQ PEM
+  certificate and the DoH request path (recursion ACL, QPM, global query
+  bound), with bounds on connections, streams, headers and bodies. The h3
+  stack is still pre-1.0 (documented risk).
+- Catalog-zone clustering (RFC 9432): `[cluster] zone_sync` (`"snapshot"`
+  default or `"catalog"`), `catalog_zone`, `catalog_include_all`,
+  `primary_dns`, `secondary_dns`, `transfer_tsig_key` and
+  `secondary_read_only`. The primary maintains the catalog as an ordinary
+  primary zone; secondaries transfer it and reconcile member zones
+  (provision, adopt legacy zones, honour coo, remove departed members,
+  never remove on parse failure). Snapshot sync skips catalog-managed
+  zones. Mutating API calls on a read-only secondary return 409.
+
 ## [0.2.0] - 2026-12-23
 
 Technitium parity release: this closes most of the 0.1.0 roadmap against

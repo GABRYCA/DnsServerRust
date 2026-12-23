@@ -142,6 +142,25 @@ primary_url = "https://dns-primary.example:5380"
 poll_interval_secs = 900
 heartbeat_interval_secs = 30
 api_token = "change-me"
+# Zone replication: "snapshot" pulls zones over the HTTP API, "catalog"
+# replicates them through an RFC 9432 catalog zone (an ordinary primary zone
+# on the primary, an ordinary secondary zone on consumers).
+zone_sync = "snapshot"
+# Catalog zone name; defaults to cluster-catalog.<cluster_domain>.
+# catalog_zone = "cluster-catalog.example.com"
+# Primary only: publish every zone in the catalog (false: only zones assigned
+# to it through their metadata).
+catalog_include_all = true
+# Secondary only: the primary's DNS address for catalog/member transfers.
+# primary_dns = "192.0.2.53:53"
+# Primary only: DNS addresses of secondaries (NOTIFY targets for catalog and
+# member changes; any port).
+secondary_dns = []
+# Shared TSIG key name (from [zones].tsig_keys) for catalog/member transfers.
+# transfer_tsig_key = "xfr-key."
+# Reject mutating API calls on a cluster secondary (409), except node-local
+# auth operations (/api/logout, /api/auth/token, /api/auth/password).
+secondary_read_only = true
 
 [api]
 enabled = true

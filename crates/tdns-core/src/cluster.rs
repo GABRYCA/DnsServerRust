@@ -1,11 +1,18 @@
 //! Minimal Technitium-style clustering: one primary, N secondaries.
 //!
-//! The primary serves a configuration snapshot over the authenticated HTTP
-//! API; a secondary polls it and imports the zones it contains. Upstream
-//! Technitium (see `.upstream/DnsServer/DnsServerCore/Cluster/`) ships the
-//! whole configuration as a zip and also replicates zones through catalog
-//! zones. This v1 replicates zone files directly (catalog zones are out of
-//! scope) and pulls the snapshot as JSON.
+//! Two replication mechanisms exist:
+//!
+//! - this module: the primary serves a configuration snapshot over the
+//!   authenticated HTTP API and a secondary polls it and imports the zones it
+//!   contains;
+//! - [`crate::catalog`] (RFC 9432): the primary maintains a catalog zone that
+//!   secondaries transfer and reconcile into member zones, selected with
+//!   `cluster.zone_sync = "catalog"`.
+//!
+//! Upstream Technitium (see `.upstream/DnsServer/DnsServerCore/Cluster/`)
+//! ships the whole configuration as a zip and replicates zones through
+//! catalog zones; here the snapshot travels as JSON and catalog zones and
+//! their members are excluded from it.
 //!
 //! What is synced:
 //! - zone files (BIND text) and their metadata, including role and TSIG ACLs,
@@ -29,10 +36,9 @@
 //! edit plus a restart, because [`Config`](crate::config::Config) is immutable
 //! once the server is running.
 //!
-//! The secondary's API is not locked read-only in v1 (upstream rejects
-//! configuration changes on secondaries). Local edits are allowed, but a zone
-//! that also exists on the primary is replaced by the next sync, and zones
-//! imported by the sync are removed when the primary drops them.
+//! With `cluster.secondary_read_only` (default true) the secondary's API
+//! rejects mutating calls with 409; upstream instead proxies primary-only
+//! calls to the primary. Node-local auth operations stay allowed.
 //!
 //! Push notifications: the secondary exposes `POST /api/cluster/notify` and
 //! honours it by polling immediately, but this v1 primary does not send one
@@ -135,6 +141,12 @@ pub fn build_snapshot(control: &ServerControl) -> Result<ClusterSnapshot> {
     let store = control.zones();
     let mut zones = Vec::new();
     for zone in store.zones_snapshot() {
+        // Catalog zones and their members are replicated by the catalog
+        // machinery (RFC 9432), never by the snapshot: managing them twice
+        // would make the two loops fight.
+        if zone.meta().is_catalog || zone.meta().catalog_zone.is_some() {
+            continue;
+        }
         let origin = zone.name().canonical();
         let zone_text = store.export(&origin)?;
         // Runtime freshness is node-local; carrying it over would make the
@@ -230,6 +242,12 @@ pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Re
     for zone in &snapshot.zones {
         let origin = parse_origin(&zone.origin)?;
         wanted.insert(origin.canonical());
+        if let Some(existing) = store.find_zone(&origin)
+            && (existing.meta().is_catalog || existing.meta().catalog_zone.is_some())
+        {
+            // Catalog-managed locally: the snapshot must not touch it.
+            continue;
+        }
         let desired = desired_meta(zone.meta.as_ref())?;
         if let Some(existing) = store.find_zone(&origin) {
             let text_matches = store
@@ -253,7 +271,10 @@ pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Re
         }
         let managed = store
             .find_zone(&info.name)
-            .map(|zone| zone.meta().cluster_managed)
+            .map(|zone| {
+                let meta = zone.meta();
+                meta.cluster_managed && !meta.is_catalog && meta.catalog_zone.is_none()
+            })
             .unwrap_or(false);
         if managed && store.delete(&info.name)? {
             removed += 1;

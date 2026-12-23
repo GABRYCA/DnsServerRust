@@ -5,6 +5,7 @@ pub mod apps;
 pub mod auth;
 pub mod blocklist;
 pub mod cache;
+pub mod catalog;
 pub mod client;
 pub mod cluster;
 pub mod config;

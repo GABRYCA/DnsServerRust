@@ -1100,6 +1100,179 @@ async fn secondary_zone_transfers_and_accepts_notify() {
 }
 
 #[tokio::test]
+async fn catalog_zone_provisions_and_removes_secondary_member_zones() {
+    use tdns_core::{
+        catalog,
+        config::{ClusterRole, ClusterZoneSync},
+        zone::ZoneKind,
+    };
+    use tdns_proto::dns::OpCode;
+
+    let catalog_name = name("cluster-catalog.example.");
+
+    // Provider: a primary that publishes every zone in its catalog.
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    config.cluster.enabled = true;
+    config.cluster.role = ClusterRole::Primary;
+    config.cluster.zone_sync = ClusterZoneSync::Catalog;
+    config.cluster.catalog_zone = Some(catalog_name.to_ascii());
+    let primary = start(config).await;
+    let origin = name("example.com.");
+    primary.control.zones().create(&origin).unwrap();
+    primary
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.5".parse().unwrap()),
+        )
+        .unwrap();
+    let member_serial = primary
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+    catalog::reconcile_provider(&primary.control, &catalog_name)
+        .await
+        .expect("provider reconcile");
+    let catalog_zone = primary.control.zones().find_zone(&catalog_name).unwrap();
+    assert!(catalog_zone.meta().is_catalog);
+    assert!(
+        catalog_zone
+            .records()
+            .iter()
+            .any(|record| record.record_type() == RecordType::PTR),
+        "member PTR written"
+    );
+    // A no-op reconcile must not bump the serial (no NOTIFY/AXFR churn).
+    let serial_after_first = catalog_zone.local_serial();
+    catalog::reconcile_provider(&primary.control, &catalog_name)
+        .await
+        .expect("provider reconcile");
+    assert_eq!(
+        primary
+            .control
+            .zones()
+            .find_zone(&catalog_name)
+            .unwrap()
+            .local_serial(),
+        serial_after_first,
+        "unchanged catalog keeps its serial"
+    );
+
+    // Consumer: a secondary that transfers the catalog and provisions the
+    // member zone from it.
+    let mut config = Config::default();
+    config.cluster.enabled = true;
+    config.cluster.role = ClusterRole::Secondary;
+    config.cluster.zone_sync = ClusterZoneSync::Catalog;
+    config.cluster.catalog_zone = Some(catalog_name.to_ascii());
+    config.cluster.primary_dns = Some(primary.tcp);
+    let secondary = start(config).await;
+    let refresher = tokio::spawn({
+        let control = Arc::clone(&secondary.control);
+        async move { control.run_zone_refreshers().await }
+    });
+    secondary.control.trigger_zone_refresh(&catalog_name);
+
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&catalog_name)
+                .map(|zone| zone.secondary_active())
+                .unwrap_or(false)
+        },
+        "catalog AXFR",
+    )
+    .await;
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| {
+                    zone.meta().catalog_zone.as_deref() == Some(catalog_name.to_ascii().as_str())
+                        && matches!(zone.kind(), ZoneKind::Secondary { .. })
+                })
+                .unwrap_or(false)
+        },
+        "member zone provisioned",
+    )
+    .await;
+    secondary.control.trigger_zone_refresh(&origin);
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.secondary_active() && zone.local_serial() == member_serial)
+                .unwrap_or(false)
+        },
+        "member AXFR",
+    )
+    .await;
+    let response = udp_query(secondary.udp, &query("www.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+
+    // Removing the member on the provider removes it on the consumer after
+    // the next catalog transfer. The catalog refresher is asleep until its
+    // SOA refresh timer, so push a NOTIFY like a cluster peer would.
+    let serial_before = primary
+        .control
+        .zones()
+        .find_zone(&catalog_name)
+        .unwrap()
+        .local_serial();
+    primary.control.zones().delete(&origin).unwrap();
+    catalog::reconcile_provider(&primary.control, &catalog_name)
+        .await
+        .expect("provider reconcile");
+    let serial_after = primary
+        .control
+        .zones()
+        .find_zone(&catalog_name)
+        .unwrap()
+        .local_serial();
+    assert_ne!(
+        serial_before, serial_after,
+        "member removal must bump the catalog serial"
+    );
+    let mut notify = Message::query();
+    notify.metadata.op_code = OpCode::Notify;
+    notify.metadata.authoritative = true;
+    notify.add_query(Query::query(catalog_name.clone(), RecordType::SOA));
+    notify.add_answer(apex_soa(&primary.control, &catalog_name));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&wire::encode(&notify).unwrap(), secondary.udp)
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 4096];
+    let (received, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))
+        .await
+        .expect("NOTIFY response timeout")
+        .unwrap();
+    let response = wire::decode(&buffer[..received]).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    wait_for(
+        || secondary.control.zones().find_zone(&origin).is_none(),
+        "member zone removed",
+    )
+    .await;
+
+    refresher.abort();
+    secondary.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test]
 async fn ixfr_serves_deltas_over_tcp() {
     let mut config = Config::default();
     config.zones.allow_axfr_from = vec!["127.0.0.1".into()];

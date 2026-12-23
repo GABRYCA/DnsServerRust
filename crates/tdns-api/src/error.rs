@@ -14,6 +14,7 @@ pub enum ApiError {
     BadRequest(String),
     Unauthorized(String),
     Forbidden(String),
+    Conflict(String),
     NotFound(String),
     PayloadTooLarge(String),
     ServiceUnavailable(String),
@@ -31,6 +32,10 @@ impl ApiError {
 
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::Forbidden(message.into())
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -54,6 +59,7 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -66,6 +72,7 @@ impl ApiError {
             Self::BadRequest(message)
             | Self::Unauthorized(message)
             | Self::Forbidden(message)
+            | Self::Conflict(message)
             | Self::NotFound(message)
             | Self::PayloadTooLarge(message)
             | Self::ServiceUnavailable(message)

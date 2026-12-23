@@ -1,28 +1,30 @@
-//! DNS app plugin system: the hook trait, the in-process registry and the
-//! built-in example apps.
+//! DNS app plugin system: the hook trait, the in-process registry, the
+//! built-in example apps, the APP record codec and the dynamic loader.
 //!
 //! Upstream Technitium loads DNS apps as .NET assemblies from
 //! `<config>/apps/<Name>/`, each optionally implementing a set of hook
 //! interfaces, ordered by preference and initialized with a configuration
-//! string. The Rust ABI is unstable, so dynamic .NET-style loading is not
-//! possible here: v1 is an in-process trait registry where built-in apps are
-//! enabled from `[apps]` in the configuration file. The `folder` setting is
-//! reserved for a future cdylib/WASM loader; the trait surface already
-//! mirrors upstream's six hooks so adding a loader later does not change the
-//! pipeline.
+//! string. The Rust ABI is unstable, so this implementation defines its own
+//! stable C ABI in the `tdns-app-abi` crate: native plugins (`cdylib`) are
+//! loaded with `libloading` from `apps.folder`, validated, and wrapped as
+//! [`DnsApp`] instances. Built-in apps are still enabled from `[apps]`.
 //!
 //! Hooks (in pipeline order):
 //!
 //! 1. [`DnsApp::request_controller`] - allow, refuse or silently drop a query.
 //! 2. [`DnsApp::blocking`] - force-block or bypass the block list.
 //! 3. [`DnsApp::authoritative`] - synthesize an authoritative answer.
-//! 4. [`DnsApp::post_process`] - inspect or drop the completed response.
-//! 5. [`DnsApp::log_query`] - observe the completed response.
+//! 4. [`DnsApp::app_record`] - handle a query that matched an APP record.
+//! 5. [`DnsApp::post_process`] - inspect or drop the completed response.
+//! 6. [`DnsApp::log_query`] - observe the completed response.
 //!
 //! [`DnsApp::initialize`] runs once at registry build time.
+//!
+//! The registry can be swapped atomically at runtime ([`AppRegistry::replace`]),
+//! so an app reload never changes the app set in the middle of a query.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -32,6 +34,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub mod abi;
+pub mod loader;
+pub mod record;
+
+use arc_swap::ArcSwap;
 use serde::Deserialize;
 use tdns_proto::{
     dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
@@ -132,15 +139,50 @@ pub enum PostAction {
     Drop,
 }
 
+/// Context passed to a DNS app that handles an APP record.
+#[derive(Debug, Clone)]
+pub struct AppRecordContext<'a> {
+    /// Zone the APP record belongs to.
+    pub zone: &'a Name,
+    /// Owner of the APP record (may be an ancestor of the question or a
+    /// wildcard).
+    pub owner: &'a Name,
+    pub ttl: u32,
+    /// Decoded APP record data (app name, class path, app data).
+    pub data: &'a record::AppRecordData,
+}
+
 /// One DNS app. Every method has an abstaining default, so an app implements
 /// only the hooks it needs - mirroring upstream's optional hook interfaces.
 pub trait DnsApp: Send + Sync {
     /// Unique name, e.g. `"synthesizer"`.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// Execution order: lower runs first. Upstream's default is 100.
     fn preference(&self) -> u32 {
         100
+    }
+
+    /// Class path handled for APP records, if this app processes them. The
+    /// registry keys APP dispatch on the exact `(name, class path)` pair.
+    fn app_class_path(&self) -> Option<&str> {
+        None
+    }
+
+    /// Human readable description (shown by the apps API).
+    fn description(&self) -> Option<&str> {
+        None
+    }
+
+    /// App version (shown by the apps API).
+    fn version(&self) -> Option<&str> {
+        None
+    }
+
+    /// Installation folder name for dynamically loaded apps (shown by the
+    /// apps API).
+    fn folder(&self) -> Option<&str> {
+        None
     }
 
     /// Parse the app's configuration string (JSON for the built-ins).
@@ -168,6 +210,21 @@ pub trait DnsApp: Send + Sync {
         None
     }
 
+    /// Handle a query that matched an APP record owned by this app.
+    ///
+    /// `None` (or an answer without records) asks the pipeline for the default
+    /// negative answer: NODATA when the question equals the APP owner (or the
+    /// owner is a wildcard), NXDOMAIN otherwise, with the zone SOA. Forwarder
+    /// zones fall through to forwarding instead.
+    fn app_record(
+        &self,
+        request: &RequestInfo,
+        context: &AppRecordContext<'_>,
+    ) -> Option<AppResponse> {
+        let _ = (request, context);
+        None
+    }
+
     /// Last hook before the response is sent: inspect, modify or drop it.
     fn post_process(&self, request: &RequestInfo, response: &mut AppResponse) -> PostAction {
         let _ = (request, response);
@@ -180,13 +237,18 @@ pub trait DnsApp: Send + Sync {
     }
 }
 
-/// The enabled apps, sorted by preference (then name).
+/// Immutable snapshot of the enabled apps, in execution order, plus the APP
+/// handler index. The registry swaps whole snapshots so a query always sees
+/// one consistent set of apps.
 #[derive(Default)]
-pub struct AppRegistry {
+pub struct AppSnapshot {
     apps: Vec<Arc<dyn DnsApp>>,
+    /// `(app name, class path)` -> handler. Built from the apps that declare
+    /// an APP class path, first app in preference order wins.
+    app_handlers: HashMap<(String, String), Arc<dyn DnsApp>>,
 }
 
-impl std::fmt::Debug for AppRegistry {
+impl std::fmt::Debug for AppSnapshot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_list()
@@ -195,13 +257,9 @@ impl std::fmt::Debug for AppRegistry {
     }
 }
 
-impl AppRegistry {
-    /// No apps: every hook is skipped on the hot path.
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Sort `apps` by preference (ascending), then name.
+impl AppSnapshot {
+    /// Sort `apps` by preference (ascending), then name, and index the APP
+    /// handlers.
     pub fn new(apps: Vec<Arc<dyn DnsApp>>) -> Self {
         let mut apps = apps;
         apps.sort_by(|a, b| {
@@ -209,50 +267,20 @@ impl AppRegistry {
                 .cmp(&b.preference())
                 .then_with(|| a.name().cmp(b.name()))
         });
-        Self { apps }
+        let mut app_handlers = HashMap::new();
+        for app in &apps {
+            if let Some(class_path) = app.app_class_path() {
+                app_handlers
+                    .entry((app.name().to_owned(), class_path.to_owned()))
+                    .or_insert_with(|| Arc::clone(app));
+            }
+        }
+        Self { apps, app_handlers }
     }
 
-    /// Build the registry described by `[apps]`.
-    ///
-    /// Unknown names and initialization failures are collected as warnings
-    /// (and logged) and the app is skipped: a bad app config must not stop the
-    /// server from booting.
-    pub fn from_config(config: &AppsConfig) -> (Self, Vec<String>) {
-        let mut warnings = Vec::new();
-        let mut apps: Vec<Arc<dyn DnsApp>> = Vec::new();
-        let mut seen = HashSet::new();
-        for name in &config.enabled {
-            if !seen.insert(name.as_str()) {
-                let warning =
-                    format!("app {name:?} is enabled more than once; ignoring the duplicate");
-                warn!(%warning, "app skipped");
-                warnings.push(warning);
-                continue;
-            }
-            let mut app: Box<dyn DnsApp> = match name.as_str() {
-                "synthesizer" => Box::new(SynthesizerApp::default()),
-                "refuse-list" => Box::new(RefuseListApp::default()),
-                "query-logger" => Box::new(QueryLoggerApp::default()),
-                other => {
-                    let warning = format!(
-                        "unknown app {other:?}; built-in apps are {:?}",
-                        builtin_names()
-                    );
-                    warn!(%warning, "app skipped");
-                    warnings.push(warning);
-                    continue;
-                }
-            };
-            let app_config = config.configs.get(name).map(String::as_str).unwrap_or("");
-            if let Err(error) = app.initialize(app_config) {
-                let warning = format!("app {name:?} failed to initialize: {error}");
-                warn!(%warning, "app skipped");
-                warnings.push(warning);
-                continue;
-            }
-            apps.push(Arc::from(app));
-        }
-        (Self::new(apps), warnings)
+    /// The enabled apps in execution order.
+    pub fn apps(&self) -> &[Arc<dyn DnsApp>] {
+        &self.apps
     }
 
     pub fn is_empty(&self) -> bool {
@@ -263,20 +291,175 @@ impl AppRegistry {
         self.apps.len()
     }
 
-    /// The enabled apps in execution order.
-    pub fn apps(&self) -> &[Arc<dyn DnsApp>] {
-        &self.apps
+    /// Exact `(app name, class path)` handler for an APP record.
+    pub fn app_handler(&self, app_name: &str, class_path: &str) -> Option<Arc<dyn DnsApp>> {
+        self.app_handlers
+            .get(&(app_name.to_owned(), class_path.to_owned()))
+            .cloned()
+    }
+}
+
+/// Description of one app for the management API.
+#[derive(Debug, Clone, Default)]
+pub struct AppInfo {
+    pub name: String,
+    pub preference: u32,
+    pub class_path: Option<String>,
+    pub description: Option<String>,
+    pub version: Option<String>,
+    /// Installation folder of a dynamically loaded app.
+    pub folder: Option<String>,
+    /// Compiled into this build rather than loaded from `apps.folder`.
+    pub builtin: bool,
+}
+
+impl AppInfo {
+    fn from_app(app: &dyn DnsApp) -> Self {
+        Self {
+            name: app.name().to_owned(),
+            preference: app.preference(),
+            class_path: app.app_class_path().map(str::to_owned),
+            description: app.description().map(str::to_owned),
+            version: app.version().map(str::to_owned),
+            folder: app.folder().map(str::to_owned),
+            builtin: builtin_names().contains(&app.name()),
+        }
+    }
+}
+
+/// The enabled apps. The contents can be swapped at runtime (app reload) while
+/// queries hold a snapshot of the old set.
+pub struct AppRegistry {
+    current: ArcSwap<AppSnapshot>,
+}
+
+impl Default for AppRegistry {
+    fn default() -> Self {
+        Self {
+            current: ArcSwap::from_pointee(AppSnapshot::default()),
+        }
+    }
+}
+
+impl std::fmt::Debug for AppRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.current.load().fmt(formatter)
+    }
+}
+
+impl AppRegistry {
+    /// No apps: every hook is skipped on the hot path.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn new(apps: Vec<Arc<dyn DnsApp>>) -> Self {
+        Self {
+            current: ArcSwap::from_pointee(AppSnapshot::new(apps)),
+        }
+    }
+
+    /// Build the registry described by `[apps]`.
+    ///
+    /// Unknown names and initialization failures are collected as warnings
+    /// (and logged) and the app is skipped: a bad app config must not stop the
+    /// server from booting.
+    pub fn from_config(config: &AppsConfig) -> (Self, Vec<String>) {
+        let (apps, warnings) = build_apps(config);
+        (Self::new(apps), warnings)
+    }
+
+    /// The current snapshot. Cheap (one atomic load plus an `Arc` clone); hold
+    /// it for the duration of one query so every hook sees the same apps.
+    pub fn snapshot(&self) -> Arc<AppSnapshot> {
+        self.current.load_full()
+    }
+
+    /// Atomically replace every app. Queries already running keep their old
+    /// snapshot until they finish.
+    pub fn replace(&self, apps: Vec<Arc<dyn DnsApp>>) {
+        self.current.store(Arc::new(AppSnapshot::new(apps)));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.snapshot().is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.snapshot().len()
     }
 
     /// Find an app by name.
-    pub fn find(&self, name: &str) -> Option<&Arc<dyn DnsApp>> {
-        self.apps.iter().find(|app| app.name() == name)
+    pub fn find(&self, name: &str) -> Option<Arc<dyn DnsApp>> {
+        self.snapshot()
+            .apps()
+            .iter()
+            .find(|app| app.name() == name)
+            .cloned()
+    }
+
+    /// Exact `(app name, class path)` handler for an APP record.
+    pub fn app_handler(&self, app_name: &str, class_path: &str) -> Option<Arc<dyn DnsApp>> {
+        self.snapshot().app_handler(app_name, class_path)
+    }
+
+    /// Metadata of the enabled apps, in execution order.
+    pub fn infos(&self) -> Vec<AppInfo> {
+        let snapshot = self.snapshot();
+        snapshot
+            .apps()
+            .iter()
+            .map(|app| AppInfo::from_app(app.as_ref()))
+            .collect()
     }
 }
 
 /// Names of the apps compiled into this build.
 pub fn builtin_names() -> &'static [&'static str] {
     &["synthesizer", "refuse-list", "query-logger"]
+}
+
+/// Build the complete app list described by `[apps]`: the enabled built-ins
+/// first, then the dynamically loaded apps installed in `apps.folder`.
+///
+/// Never fails: every problem is a warning, so a broken app cannot stop the
+/// server (or a reload) from working.
+pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut apps: Vec<Arc<dyn DnsApp>> = Vec::new();
+    let mut seen = HashSet::new();
+    for name in &config.enabled {
+        if !seen.insert(name.as_str()) {
+            let warning = format!("app {name:?} is enabled more than once; ignoring the duplicate");
+            warn!(%warning, "app skipped");
+            warnings.push(warning);
+            continue;
+        }
+        let mut app: Box<dyn DnsApp> = match name.as_str() {
+            "synthesizer" => Box::new(SynthesizerApp::default()),
+            "refuse-list" => Box::new(RefuseListApp::default()),
+            "query-logger" => Box::new(QueryLoggerApp::default()),
+            other => {
+                let warning = format!(
+                    "unknown app {other:?}; built-in apps are {:?}",
+                    builtin_names()
+                );
+                warn!(%warning, "app skipped");
+                warnings.push(warning);
+                continue;
+            }
+        };
+        let app_config = config.configs.get(name).map(String::as_str).unwrap_or("");
+        if let Err(error) = app.initialize(app_config) {
+            let warning = format!("app {name:?} failed to initialize: {error}");
+            warn!(%warning, "app skipped");
+            warnings.push(warning);
+            continue;
+        }
+        apps.push(Arc::from(app));
+    }
+    loader::load_dynamic_apps(config, &mut apps, &mut warnings);
+    (apps, warnings)
 }
 
 // ---- Panic isolation ------------------------------------------------------
@@ -300,6 +483,17 @@ pub(crate) fn call_controller(app: &dyn DnsApp, request: &RequestInfo) -> Contro
 pub(crate) fn call_authoritative(app: &dyn DnsApp, request: &RequestInfo) -> Option<AppResponse> {
     catch_unwind(AssertUnwindSafe(|| app.authoritative(request))).unwrap_or_else(|_| {
         error!(app = app.name(), "app panicked in authoritative; ignoring");
+        None
+    })
+}
+
+pub(crate) fn call_app_record(
+    app: &dyn DnsApp,
+    request: &RequestInfo,
+    context: &AppRecordContext<'_>,
+) -> Option<AppResponse> {
+    catch_unwind(AssertUnwindSafe(|| app.app_record(request, context))).unwrap_or_else(|_| {
+        error!(app = app.name(), "app panicked in app_record; ignoring");
         None
     })
 }
@@ -606,7 +800,8 @@ mod tests {
     #[test]
     fn registry_sorts_by_preference_then_name() {
         let registry = registry_sorted();
-        let names: Vec<_> = registry.apps().iter().map(|app| app.name()).collect();
+        let snapshot = registry.snapshot();
+        let names: Vec<_> = snapshot.apps().iter().map(|app| app.name()).collect();
         assert_eq!(names, ["early", "aaa", "zzz", "late"]);
         assert_eq!(registry.len(), 4);
         assert!(!registry.is_empty());
@@ -656,7 +851,8 @@ mod tests {
         let (registry, warnings) = AppRegistry::from_config(&config);
         assert!(warnings.is_empty());
         // Same default preference: ordered by name.
-        let names: Vec<_> = registry.apps().iter().map(|app| app.name()).collect();
+        let snapshot = registry.snapshot();
+        let names: Vec<_> = snapshot.apps().iter().map(|app| app.name()).collect();
         assert_eq!(names, ["query-logger", "synthesizer"]);
     }
 

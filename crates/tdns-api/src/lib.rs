@@ -112,6 +112,13 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))
         .route("/api/apps", get(apps::list))
+        .route("/api/apps/reload", post(apps::reload))
+        .route("/api/apps/install", post(apps::install))
+        .route("/api/apps/{name}", delete(apps::delete))
+        .route(
+            "/api/apps/{name}/config",
+            get(apps::get_config).put(apps::put_config),
+        )
         .route("/api/dhcp/scopes", get(dhcp::list_scopes))
         .route("/api/dhcp/leases", get(dhcp::list_leases))
         .route("/api/dhcp/leases/release", post(dhcp::release_lease))
@@ -142,10 +149,15 @@ pub fn router(state: ApiState) -> Router {
         protected = protected.merge(cluster::routes());
         cluster_notify = cluster_notify.merge(cluster::notify_routes());
     }
-    let protected = protected.route_layer(middleware::from_fn_with_state(
-        state.clone(),
-        request::require_auth,
-    ));
+    let protected = protected
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            request::require_auth,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            request::enforce_secondary_read_only,
+        ));
 
     Router::new()
         .route("/", get(public::index))

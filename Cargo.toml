@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/tdns",
     "crates/tdns-api",
+    "crates/tdns-app-abi",
+    "crates/tdns-app-example",
     "crates/tdns-core",
     "crates/tdns-proto",
     "xtask",
@@ -19,6 +21,7 @@ repository = "https://github.com/GABRYCA/DnsServerRust"
 [workspace.dependencies]
 # Internal crates
 tdns-api = { path = "crates/tdns-api" }
+tdns-app-abi = { path = "crates/tdns-app-abi" }
 tdns-core = { path = "crates/tdns-core" }
 tdns-proto = { path = "crates/tdns-proto" }
 # Shared QUIC/TLS stack: one definition keeps the crypto provider and

@@ -109,6 +109,31 @@ impl<'a> RequestView<'a> {
             _ => None,
         }
     }
+
+    /// EDNS EXPIRE option (RFC 7314) sent by the client, if any.
+    pub fn edns_expire(&self) -> Option<u32> {
+        self.edns().and_then(expire_option)
+    }
+}
+
+/// The EDNS EXPIRE value (RFC 7314, option code 9) carried by `edns`.
+///
+/// hickory has no typed variant for EXPIRE, so it travels as an unknown
+/// option with a four-byte big-endian value; anything else is ignored.
+pub fn expire_option(edns: &Edns) -> Option<u32> {
+    match edns.option(EdnsCode::Expire)? {
+        EdnsOption::Unknown(code, bytes) if *code == 9 => {
+            let bytes: [u8; 4] = bytes.as_slice().try_into().ok()?;
+            Some(u32::from_be_bytes(bytes))
+        }
+        _ => None,
+    }
+}
+
+/// Insert (or replace) the EDNS EXPIRE option in `edns`.
+pub fn set_expire_option(edns: &mut Edns, expire: u32) {
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(9, expire.to_be_bytes().to_vec()));
 }
 
 /// Builds a DNS response based on an incoming request.
@@ -436,6 +461,27 @@ mod tests {
         edns.set_max_payload(600);
         message.set_edns(edns);
         assert_eq!(RequestView::new(&message).unwrap().max_payload(1232), 600);
+    }
+
+    #[test]
+    fn reads_and_writes_edns_expire() {
+        let mut message = request();
+        assert!(RequestView::new(&message).unwrap().edns_expire().is_none());
+
+        let mut edns = Edns::new();
+        set_expire_option(&mut edns, 604_800);
+        message.set_edns(edns);
+        assert_eq!(
+            RequestView::new(&message).unwrap().edns_expire(),
+            Some(604_800)
+        );
+
+        // Wrong length is ignored, never panics.
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(9, vec![1, 2, 3]));
+        message.set_edns(edns);
+        assert!(RequestView::new(&message).unwrap().edns_expire().is_none());
     }
 
     #[test]

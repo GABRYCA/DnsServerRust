@@ -1,0 +1,13 @@
+[package]
+name = "tdns-app-abi"
+description = "Stable C ABI for TechnitiumDNSRust DNS app plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Deliberately dependency-free and no_std: plugins and the host share only
+# this crate's plain C types.
+[dependencies]

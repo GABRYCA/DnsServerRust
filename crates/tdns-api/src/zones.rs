@@ -16,6 +16,7 @@ use tdns_core::{
     zone::{self, FwdProtocol, FwdTarget, ZoneCreateOptions, ZoneInfo, ZoneKind},
 };
 use tdns_proto::dns::Name;
+use tdns_proto::name::NameExt;
 
 use crate::{
     ApiState,
@@ -283,7 +284,7 @@ pub async fn detail(
         .find_zone(&name)
         .ok_or_else(|| ApiError::not_found(format!("zone {name} not found")))?;
     let info = zone.info();
-    let records: Vec<String> = zone.records().iter().map(ToString::to_string).collect();
+    let records: Vec<String> = zone.records().iter().map(zone::record_text).collect();
     Ok(Json(json!({
         "name": info.name.to_string(),
         "kind": info.kind.as_str(),
@@ -317,12 +318,56 @@ pub async fn records(
     let name = parse_name(&zone)?;
     require_zone_exists(&state, &name)?;
     let records = state.control().zones().records(&name)?;
-    Ok(Json(records.iter().map(ToString::to_string).collect()))
+    Ok(Json(records.iter().map(zone::record_text).collect()))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RecordBody {
-    record: String,
+    /// Zone-file text of one or more records.
+    #[serde(default)]
+    record: Option<String>,
+    /// Structured APP record fields (alternative to the zone-file text):
+    /// owner name, TTL, app name, class path and app data. `appName` and
+    /// `classPath` are required, `data` defaults to empty.
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    ttl: Option<u32>,
+    #[serde(default, rename = "appName")]
+    app_name: Option<String>,
+    #[serde(default, rename = "classPath")]
+    class_path: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+impl RecordBody {
+    /// The records described by this body, in wire form.
+    fn records(&self, zone: &Name) -> Result<Vec<tdns_proto::dns::Record>, ApiError> {
+        if let Some(app_name) = &self.app_name {
+            let owner = self.owner.as_deref().ok_or_else(|| {
+                ApiError::bad_request("owner is required for a structured APP record")
+            })?;
+            let class_path = self.class_path.as_deref().ok_or_else(|| {
+                ApiError::bad_request("classPath is required for a structured APP record")
+            })?;
+            let owner = parse_name(owner)?;
+            let data = tdns_core::apps::record::AppRecordData::new(
+                app_name,
+                class_path,
+                self.data.clone().unwrap_or_default(),
+            )
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            return Ok(vec![
+                data.to_record(owner, self.ttl.unwrap_or(300))
+                    .map_err(|error| ApiError::bad_request(error.to_string()))?,
+            ]);
+        }
+        let record = self.record.as_deref().ok_or_else(|| {
+            ApiError::bad_request("record is required (or appName with owner/classPath)")
+        })?;
+        zone::parse_records(zone, record).map_err(Into::into)
+    }
 }
 
 /// `POST /api/zones/{zone}/records`
@@ -335,12 +380,15 @@ pub async fn add_record(
     require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
     let name = parse_name(&zone)?;
     require_zone_exists(&state, &name)?;
-    let records = zone::parse_records(&name, &body.record)?;
+    let records = body.records(&name)?;
     let added = state.control().zones().add_records(&name, &records)?;
     Ok(Json(json!({ "added": added })))
 }
 
 /// `DELETE /api/zones/{zone}/records`
+///
+/// Two forms: an explicit record in `record`, or `owner` (with an optional
+/// `appName` filter) to delete whole APP RRsets at that owner.
 pub async fn remove_record(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
@@ -350,7 +398,37 @@ pub async fn remove_record(
     require_zone(&principal, Section::Zones, Permissions::DELETE, &zone)?;
     let name = parse_name(&zone)?;
     require_zone_exists(&state, &name)?;
-    let records = zone::parse_records(&name, &body.record)?;
+
+    if body.record.is_none() && (body.owner.is_some() || body.app_name.is_some()) {
+        let owner = body
+            .owner
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("owner is required to delete APP records"))?;
+        let owner = parse_name(owner)?;
+        let existing = state.control().zones().records(&name)?;
+        let matching: Vec<_> = existing
+            .into_iter()
+            .filter(|record| {
+                if record.name.canonical() != owner.canonical()
+                    || !tdns_core::apps::record::is_app_type(record.record_type())
+                {
+                    return false;
+                }
+                match (
+                    &body.app_name,
+                    tdns_core::apps::record::AppRecordData::from_record(record),
+                ) {
+                    (Some(filter), Some(app)) => app.app_name() == filter,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+            })
+            .collect();
+        let removed = state.control().zones().remove_records(&name, &matching)?;
+        return Ok(Json(json!({ "removed": removed })));
+    }
+
+    let records = body.records(&name)?;
     let removed = state.control().zones().remove_records(&name, &records)?;
     Ok(Json(json!({ "removed": removed })))
 }

@@ -205,6 +205,24 @@ impl Config {
         if let Some(value) = env_str("TDNS_CLUSTER_API_TOKEN") {
             self.cluster.api_token = Some(value);
         }
+        if let Some(value) = env_str("TDNS_CLUSTER_ZONE_SYNC") {
+            self.cluster.zone_sync = value
+                .trim()
+                .parse()
+                .map_err(|err| Error::Config(format!("TDNS_CLUSTER_ZONE_SYNC: {err}")))?;
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_CATALOG_ZONE") {
+            self.cluster.catalog_zone = Some(value);
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_PRIMARY_DNS") {
+            self.cluster.primary_dns = Some(parse_value(&value, "TDNS_CLUSTER_PRIMARY_DNS")?);
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_SECONDARY_DNS") {
+            self.cluster.secondary_dns = parse_csv(&value)?;
+        }
+        if let Some(value) = env_str("TDNS_CLUSTER_TRANSFER_TSIG_KEY") {
+            self.cluster.transfer_tsig_key = Some(value);
+        }
         Ok(())
     }
 
@@ -952,19 +970,21 @@ impl Default for TransportsConfig {
 /// DNS app settings (`[apps]` in the configuration file).
 ///
 /// Upstream Technitium loads apps as .NET assemblies from
-/// `<config>/apps/<Name>/`. The Rust ABI is unstable, so this v1 uses an
-/// in-process registry of built-in apps (documented deviation): `enabled`
-/// names them and `configs` carries each app's configuration string.
+/// `<config>/apps/<Name>/`. This implementation keeps the same folder layout
+/// and loads native plugins through the stable C ABI of `tdns-app-abi`
+/// (`app.toml` per folder), alongside the built-in apps named by `enabled`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppsConfig {
     /// Built-in app names to enable, e.g. `["synthesizer", "query-logger"]`.
     pub enabled: Vec<String>,
-    /// Directory reserved for future dynamic (cdylib/WASM) app loading. It is
-    /// not read in v1 and only validated to be non-empty.
+    /// Directory containing installed app folders. Each subdirectory has an
+    /// `app.toml` manifest (see `crate::apps::loader`); a missing directory
+    /// simply means no dynamic apps.
     pub folder: PathBuf,
-    /// Per-app configuration string, keyed by app name. Built-in apps parse
-    /// it as JSON (see each app's documentation).
+    /// Per-app configuration string, keyed by app name (built-ins) or folder
+    /// name (dynamic apps). Highest precedence over `dnsApp.config` and the
+    /// manifest's `config` field.
     pub configs: BTreeMap<String, String>,
 }
 
@@ -1027,11 +1047,36 @@ impl FromStr for ClusterRole {
     }
 }
 
+/// How cluster nodes replicate zones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterZoneSync {
+    /// The secondary pulls a whole configuration snapshot over the HTTP API.
+    #[default]
+    Snapshot,
+    /// The primary maintains an RFC 9432 catalog zone that secondaries
+    /// transfer as a secondary zone and reconcile into member zones.
+    Catalog,
+}
+
+impl FromStr for ClusterZoneSync {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "snapshot" => Ok(Self::Snapshot),
+            "catalog" => Ok(Self::Catalog),
+            other => Err(format!("unknown cluster zone sync {other:?}")),
+        }
+    }
+}
+
 /// Cluster settings (`[cluster]` in the configuration file).
 ///
 /// A cluster is exactly one primary plus any number of secondaries. The
 /// secondary pulls the primary's configuration snapshot over the HTTP API,
-/// authenticating with `api_token`.
+/// authenticating with `api_token`, and/or replicates zones through an
+/// RFC 9432 catalog zone (`zone_sync = "catalog"`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClusterConfig {
@@ -1058,6 +1103,27 @@ pub struct ClusterConfig {
     /// token directly (documented deviation).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_token: Option<String>,
+    /// Zone replication mechanism: direct snapshot (default) or catalog.
+    pub zone_sync: ClusterZoneSync,
+    /// Catalog zone name; defaults to `cluster-catalog.<cluster_domain>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_zone: Option<String>,
+    /// On the primary, list every zone in the catalog (default) instead of
+    /// only zones explicitly assigned to it.
+    pub catalog_include_all: bool,
+    /// On a secondary, DNS address (`ip:port`) of the primary for
+    /// catalog/member transfers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_dns: Option<SocketAddr>,
+    /// On the primary, DNS addresses of the secondaries: NOTIFY targets for
+    /// catalog and member changes.
+    pub secondary_dns: Vec<SocketAddr>,
+    /// TSIG key name (from `[zones].tsig_keys`) shared by all nodes for
+    /// catalog and member transfers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_tsig_key: Option<String>,
+    /// Reject mutating API calls on a cluster secondary.
+    pub secondary_read_only: bool,
 }
 
 impl Default for ClusterConfig {
@@ -1070,7 +1136,27 @@ impl Default for ClusterConfig {
             poll_interval_secs: 900,
             heartbeat_interval_secs: 30,
             api_token: None,
+            zone_sync: ClusterZoneSync::Snapshot,
+            catalog_zone: None,
+            catalog_include_all: true,
+            primary_dns: None,
+            secondary_dns: Vec::new(),
+            transfer_tsig_key: None,
+            secondary_read_only: true,
         }
+    }
+}
+
+impl ClusterConfig {
+    /// The effective catalog zone name, from `catalog_zone` or
+    /// `cluster-catalog.<cluster_domain>`.
+    pub fn catalog_zone_name(&self) -> Option<hickory_proto::rr::Name> {
+        let text = match (&self.catalog_zone, &self.cluster_domain) {
+            (Some(name), _) => name.clone(),
+            (None, Some(domain)) => format!("cluster-catalog.{domain}"),
+            (None, None) => return None,
+        };
+        hickory_proto::rr::Name::from_ascii(text).ok()
     }
 }
 
@@ -1091,6 +1177,20 @@ impl ClusterConfig {
         if !self.enabled {
             // A dormant secondary may keep an incomplete or stale URL.
             return Ok(());
+        }
+        if self.zone_sync == ClusterZoneSync::Catalog {
+            if self.catalog_zone_name().is_none() {
+                return Err(Error::Config(
+                    "cluster.zone_sync = \"catalog\" requires cluster.catalog_zone or \
+                     cluster.cluster_domain"
+                        .into(),
+                ));
+            }
+            if self.role == ClusterRole::Secondary && self.primary_dns.is_none() {
+                return Err(Error::Config(
+                    "cluster.primary_dns is required for a catalog secondary".into(),
+                ));
+            }
         }
         match (self.role, self.primary_url.as_deref()) {
             (ClusterRole::Secondary, None) => Err(Error::Config(
