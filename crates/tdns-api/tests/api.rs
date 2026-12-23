@@ -1028,7 +1028,7 @@ async fn dhcp_lease_release_lifecycle_and_rbac() {
 // -- Cluster API ------------------------------------------------------------
 
 use tdns_core::{
-    cluster::sync_once,
+    cluster::{ClusterState, sync_once},
     config::{ClusterConfig, ClusterRole},
 };
 
@@ -1071,6 +1071,20 @@ async fn send_app(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMa
         .expect("body")
         .to_bytes();
     (status, headers, body)
+}
+
+/// Serve `control`'s API on an ephemeral loopback port. Returns the base URL
+/// and the server task (abort it when done).
+async fn serve_router(control: Arc<ServerControl>) -> (String, tokio::task::JoinHandle<()>) {
+    let app = router(ApiState::new(control));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    (format!("http://{address}"), server)
 }
 
 #[tokio::test]
@@ -1273,4 +1287,193 @@ async fn cluster_runtime_role_change_flips_the_read_only_middleware() {
     assert_eq!(value["role"], "primary");
     assert_eq!(value["generation"], 1);
     assert_eq!(value["primary_url"], Value::Null);
+}
+
+#[tokio::test]
+async fn cluster_promote_steps_down_the_former_primary() {
+    // -- A real primary server with one zone.
+    let primary_dir = tempfile::tempdir().expect("tempdir");
+    let primary = cluster_node(
+        &primary_dir,
+        cluster_config(ClusterRole::Primary, None, None),
+    );
+    let origin = Name::from_ascii("example.com.").expect("origin");
+    primary.zones().create(&origin).expect("zone");
+    let cluster_token = primary.auth().rotate_api_token().expect("api token");
+    let (primary_url, primary_server) = serve_router(Arc::clone(&primary)).await;
+
+    // -- A secondary that knows the primary and shares its token.
+    let secondary_dir = tempfile::tempdir().expect("tempdir");
+    let mut cluster = cluster_config(
+        ClusterRole::Secondary,
+        Some(primary_url),
+        Some(cluster_token),
+    );
+    cluster.self_url = Some("http://127.0.0.1:5381".into());
+    let secondary = cluster_node(&secondary_dir, cluster);
+    let secondary_token = secondary
+        .auth()
+        .rotate_api_token()
+        .expect("secondary token");
+    let secondary_app = router(ApiState::new(Arc::clone(&secondary)));
+
+    // The final sync imports the zone, then the role flips.
+    let (status, _, body) = send_app(
+        &secondary_app,
+        with_token(
+            json_request(Method::POST, "/api/cluster/promote", json!({})),
+            &secondary_token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let value = body_json(&body);
+    assert_eq!(value["role"], "primary");
+    assert_eq!(secondary.cluster_role(), ClusterRole::Primary);
+    assert_eq!(secondary.cluster_primary_url(), None);
+    assert!(
+        secondary.zones().find_zone(&origin).is_some(),
+        "final sync ran"
+    );
+    let persisted = ClusterState::load(&secondary_dir.path().join("cluster-state.json"))
+        .expect("state")
+        .expect("state file");
+    assert_eq!(persisted.role, ClusterRole::Primary);
+
+    // The former primary was told to step down and point at the new one.
+    assert_eq!(primary.cluster_role(), ClusterRole::Secondary);
+    assert_eq!(
+        primary.cluster_primary_url().as_deref(),
+        Some("http://127.0.0.1:5381")
+    );
+
+    primary_server.abort();
+    let _ = primary_server.await;
+}
+
+#[tokio::test]
+async fn cluster_promote_force_skips_the_final_sync() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let control = cluster_node(
+        &dir,
+        cluster_config(
+            ClusterRole::Secondary,
+            Some("http://127.0.0.1:1".into()),
+            None,
+        ),
+    );
+    let token = control.auth().rotate_api_token().expect("api token");
+    let app = router(ApiState::new(Arc::clone(&control)));
+
+    // Nothing listens on the primary URL: the promotion is refused...
+    let (status, _, body) = send_app(
+        &app,
+        with_token(
+            json_request(Method::POST, "/api/cluster/promote", json!({})),
+            &token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+    assert_eq!(control.cluster_role(), ClusterRole::Secondary);
+
+    // ...unless forced. self_url is unset, so no peer call is attempted.
+    let (status, _, body) = send_app(
+        &app,
+        with_token(
+            json_request(
+                Method::POST,
+                "/api/cluster/promote",
+                json!({ "force": true }),
+            ),
+            &token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(control.cluster_role(), ClusterRole::Primary);
+}
+
+#[tokio::test]
+async fn cluster_step_down_points_the_secondaries_at_the_new_primary() {
+    const SHARED_TOKEN: &str = "shared-cluster-token";
+
+    // A secondary reachable over real HTTP.
+    let secondary_dir = tempfile::tempdir().expect("tempdir");
+    let secondary = cluster_node(
+        &secondary_dir,
+        cluster_config(
+            ClusterRole::Secondary,
+            Some("http://127.0.0.1:1".into()),
+            Some(SHARED_TOKEN.into()),
+        ),
+    );
+    let (secondary_url, secondary_server) = serve_router(Arc::clone(&secondary)).await;
+
+    // A primary that knows the secondary's API URL.
+    let primary_dir = tempfile::tempdir().expect("tempdir");
+    let mut primary_cluster = cluster_config(ClusterRole::Primary, None, Some(SHARED_TOKEN.into()));
+    primary_cluster.secondary_urls = vec![secondary_url];
+    let primary = cluster_node(&primary_dir, primary_cluster);
+    let primary_app = router(ApiState::new(Arc::clone(&primary)));
+
+    // Without a credential the endpoint refuses the call.
+    let (status, _, _) = send_app(
+        &primary_app,
+        json_request(
+            Method::POST,
+            "/api/cluster/stepDown",
+            json!({ "primary_url": "http://127.0.0.1:5399" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // An invalid URL is rejected before anything changes.
+    let (status, _, body) = send_app(
+        &primary_app,
+        with_token(
+            json_request(
+                Method::POST,
+                "/api/cluster/stepDown",
+                json!({ "primary_url": "not a url" }),
+            ),
+            SHARED_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(primary.cluster_role(), ClusterRole::Primary);
+
+    // The step-down is accepted with the shared cluster token.
+    let new_primary = "http://127.0.0.1:5399";
+    let (status, _, body) = send_app(
+        &primary_app,
+        with_token(
+            json_request(
+                Method::POST,
+                "/api/cluster/stepDown",
+                json!({ "primary_url": new_primary }),
+            ),
+            SHARED_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(primary.cluster_role(), ClusterRole::Secondary);
+    assert_eq!(primary.cluster_primary_url().as_deref(), Some(new_primary));
+
+    // The secondary was told the new primary and its sync loop was woken.
+    assert_eq!(
+        secondary.cluster_primary_url().as_deref(),
+        Some(new_primary)
+    );
+    assert_eq!(secondary.cluster_role(), ClusterRole::Secondary);
+    let wake = secondary.cluster_wake();
+    tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified())
+        .await
+        .expect("wake permit");
+
+    secondary_server.abort();
+    let _ = secondary_server.await;
 }

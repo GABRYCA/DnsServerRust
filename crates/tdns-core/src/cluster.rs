@@ -73,11 +73,12 @@ use tracing::{info, warn};
 use crate::{
     auth::UserRecord,
     config::{
-        BlocklistConfig, CacheConfig, ClusterConfig, ClusterRole, RecursionConfig, TsigKeyConfig,
+        BlocklistConfig, CacheConfig, ClusterConfig, ClusterRole, ClusterZoneSync, RecursionConfig,
+        TsigKeyConfig,
     },
     control::{RuntimeSettingsUpdate, ServerControl},
     error::{Error, Result},
-    zone::ZoneMeta,
+    zone::{ZoneKind, ZoneMeta},
 };
 
 /// Version of the snapshot format served by `/api/cluster/transferConfig`.
@@ -795,25 +796,97 @@ async fn send_heartbeat(client: &reqwest::Client, control: &ServerControl) -> Cl
     Ok(())
 }
 
+/// Errors from a cluster role transition (`promote`, `stepDown`,
+/// `updatePrimary`).
+#[derive(Debug, thiserror::Error)]
+pub enum ClusterActionError {
+    /// The node is not in a state where the transition makes sense, or the
+    /// final sync before a promotion failed and `force` was not set.
+    #[error("{0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Core(#[from] Error),
+}
+
+type ActionResult<T> = std::result::Result<T, ClusterActionError>;
+
+/// HTTP client for short control calls between cluster peers.
+fn peer_client() -> ClusterResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(ClusterError::Client)
+}
+
+/// POST a JSON body to a peer's API, authenticating with the shared cluster
+/// token when one is configured.
+async fn post_peer(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> ClusterResult<()> {
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    // reqwest is built without its `json` feature: encode by hand.
+    let payload = serde_json::to_vec(&body).unwrap_or_default();
+    let mut request = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload);
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|source| ClusterError::Request {
+            url: url.clone(),
+            source,
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ClusterError::Http { status, url });
+    }
+    Ok(())
+}
+
 impl ServerControl {
-    /// Secondary-side cluster loop: poll the primary for configuration and
-    /// send heartbeats until shutdown.
+    /// Cluster supervisor, spawned once at startup whenever clustering is
+    /// enabled: runs the secondary sync and heartbeat loop while this node is
+    /// a secondary and idles while it is a primary, following runtime role
+    /// changes (promotion, step-down) until shutdown.
+    pub async fn run_cluster_sync(self: Arc<Self>) {
+        if !self.config().cluster.enabled {
+            return;
+        }
+        let wake = self.cluster_wake();
+        loop {
+            if self.is_shutting_down() {
+                return;
+            }
+            match self.cluster_role() {
+                ClusterRole::Primary => {
+                    tokio::select! {
+                        _ = self.shutdown().cancelled() => return,
+                        // A role change or a peer request: re-evaluate.
+                        _ = wake.notified() => {}
+                    }
+                }
+                ClusterRole::Secondary => self.run_secondary_sync().await,
+            }
+        }
+    }
+
+    /// The secondary half of the supervisor: poll the primary for
+    /// configuration and send heartbeats, until the role changes or the node
+    /// shuts down.
     ///
     /// Polling starts immediately, then repeats every `poll_interval_secs`
     /// (60 s after an error). `trigger_cluster_sync` wakes it early.
-    /// Heartbeats run every `heartbeat_interval_secs`. Spawn this only when
-    /// the cluster is enabled with the secondary role.
-    pub async fn run_cluster_sync(self: Arc<Self>) {
+    /// Heartbeats run every `heartbeat_interval_secs`.
+    async fn run_secondary_sync(&self) {
         let cfg = self.config().cluster.clone();
-        if !cfg.enabled || self.cluster_role() != ClusterRole::Secondary {
-            return;
-        }
-        if self.cluster_primary_url().is_none() {
-            warn!(
-                "cluster is enabled as secondary but cluster.primary_url is missing; not syncing"
-            );
-            return;
-        }
         let client = match http_client() {
             Ok(client) => client,
             Err(error) => {
@@ -826,6 +899,7 @@ impl ServerControl {
         let poll_interval = Duration::from_secs(cfg.poll_interval_secs.max(10));
         let heartbeat_interval = Duration::from_secs(cfg.heartbeat_interval_secs.max(5));
         let mut last_hash: Option<String> = None;
+        let mut last_primary = self.cluster_primary_url();
         let mut next_poll = Instant::now();
         let mut next_heartbeat = Instant::now() + heartbeat_interval;
         info!(
@@ -837,11 +911,29 @@ impl ServerControl {
             tokio::select! {
                 _ = self.shutdown().cancelled() => return,
                 _ = tokio::time::sleep_until(next_poll) => {
-                    let retry = match sync_once(&self, &cfg, last_hash.as_deref()).await {
+                    if self.cluster_role() != ClusterRole::Secondary {
+                        return;
+                    }
+                    let primary = self.cluster_primary_url();
+                    if primary.is_none() {
+                        warn!(
+                            "cluster is enabled as secondary but cluster.primary_url is missing; \
+                             waiting for updatePrimary"
+                        );
+                        next_poll = Instant::now() + Duration::from_secs(60);
+                        continue;
+                    }
+                    // A different primary invalidates the cached snapshot hash.
+                    if primary != last_primary {
+                        last_hash = None;
+                        last_primary = primary;
+                    }
+                    let retry = match sync_once(self, &cfg, last_hash.as_deref()).await {
                         Ok((outcome, hash)) => {
                             if hash.is_some() {
                                 last_hash = hash;
                             }
+                            self.record_cluster_sync(None);
                             if !outcome.unchanged
                                 || outcome.settings_changed
                                 || outcome.users_replaced > 0
@@ -857,6 +949,7 @@ impl ServerControl {
                             false
                         }
                         Err(error) => {
+                            self.record_cluster_sync(Some(&error.to_string()));
                             warn!(%error, "cluster configuration sync failed; retrying in 60s");
                             true
                         }
@@ -865,7 +958,10 @@ impl ServerControl {
                         + if retry { Duration::from_secs(60) } else { poll_interval };
                 }
                 _ = tokio::time::sleep_until(next_heartbeat) => {
-                    if let Err(error) = send_heartbeat(&client, &self).await {
+                    if self.cluster_role() != ClusterRole::Secondary {
+                        return;
+                    }
+                    if let Err(error) = send_heartbeat(&client, self).await {
                         warn!(%error, "cluster heartbeat failed");
                     }
                     next_heartbeat = Instant::now() + heartbeat_interval;
@@ -873,10 +969,191 @@ impl ServerControl {
                 _ = wake.notified() => {
                     // A notify from the primary (or an operator) means
                     // "check now"; the permit survives a busy sync.
+                    if self.cluster_role() != ClusterRole::Secondary {
+                        return;
+                    }
                     next_poll = Instant::now();
                 }
             }
         }
+    }
+
+    /// Promote this secondary to primary (the reverse of
+    /// [`step_down`](Self::step_down)).
+    ///
+    /// Unless `force`, a final [`sync_once`] pulls any pending configuration;
+    /// its failure aborts the promotion with [`ClusterActionError::Conflict`].
+    /// The new state is persisted and the supervisor woken. In catalog mode
+    /// the catalog zone and its members are converted to primary zones so the
+    /// provider reconciler can publish them; if that fails the previous state
+    /// is restored and the error returned. Finally the former primary is told
+    /// to step down (best effort: an unreachable peer never fails the
+    /// promotion).
+    pub async fn promote_to_primary(&self, force: bool) -> ActionResult<ClusterState> {
+        let current = self.cluster_state();
+        if current.role != ClusterRole::Secondary {
+            return Err(ClusterActionError::Conflict(
+                "this node is not a cluster secondary".into(),
+            ));
+        }
+        if !force {
+            sync_once(self, &self.config().cluster, None)
+                .await
+                .map_err(|error| {
+                    ClusterActionError::Conflict(format!("final sync failed: {error}"))
+                })?;
+        }
+        let next = current.transition(ClusterRole::Primary, None);
+        self.set_cluster_state(next.clone())?;
+        if let Err(error) = self.convert_catalog_to_primary() {
+            warn!(%error, "catalog conversion failed; rolling the promotion back");
+            let _ = self.set_cluster_state(current.clone());
+            return Err(ClusterActionError::Core(error));
+        }
+        if let Some(former) = current.primary_url {
+            self.announce_promotion(&former).await;
+        }
+        info!(
+            generation = next.generation,
+            "cluster node promoted to primary"
+        );
+        Ok(next)
+    }
+
+    /// Tell the former primary to step down and point at this node. Logged,
+    /// never propagated: the promotion stands even when the peer is gone.
+    async fn announce_promotion(&self, former_primary: &str) {
+        let Some(self_url) = self.config().cluster.self_url.clone() else {
+            warn!(
+                primary = former_primary,
+                "cluster.self_url is not configured; cannot ask the former primary to step down"
+            );
+            return;
+        };
+        let client = match peer_client() {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(%error, "cannot announce the promotion");
+                return;
+            }
+        };
+        let body = serde_json::json!({ "primary_url": self_url });
+        match post_peer(
+            &client,
+            former_primary,
+            "/api/cluster/stepDown",
+            self.config().cluster.api_token.as_deref(),
+            body,
+        )
+        .await
+        {
+            Ok(()) => info!(
+                primary = former_primary,
+                "former primary asked to step down"
+            ),
+            Err(error) => warn!(
+                %error,
+                primary = former_primary,
+                "cannot reach the former primary to step it down"
+            ),
+        }
+    }
+
+    /// Catalog-mode promotion: the local catalog zone and its members become
+    /// primary zones so the provider reconciler publishes them. Member zones
+    /// keep their `catalog_zone` metadata: the catalog still owns them.
+    fn convert_catalog_to_primary(&self) -> Result<()> {
+        let cfg = &self.config().cluster;
+        if cfg.zone_sync != ClusterZoneSync::Catalog {
+            return Ok(());
+        }
+        let Some(catalog) = cfg.catalog_zone_name() else {
+            return Ok(());
+        };
+        let catalog = catalog.canonical();
+        let zones = self.zones();
+        if zones.find_zone(&catalog).is_some() {
+            zones.update_meta(&catalog, |meta| {
+                meta.kind = ZoneKind::Primary;
+                meta.is_catalog = true;
+                meta.notify = true;
+            })?;
+        }
+        let catalog_text = catalog.to_ascii();
+        for info in zones.list() {
+            let Some(zone) = zones.find_zone(&info.name) else {
+                continue;
+            };
+            if zone.meta().catalog_zone.as_deref() != Some(catalog_text.as_str()) {
+                continue;
+            }
+            zones.update_meta(&info.name, |meta| {
+                meta.kind = ZoneKind::Primary;
+                meta.notify = true;
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Demote this primary to secondary, pointing at `primary_url`.
+    ///
+    /// Every URL in `cluster.secondary_urls` is told the new primary (best
+    /// effort: unreachable peers are logged, not returned).
+    pub async fn step_down(&self, primary_url: String) -> ActionResult<ClusterState> {
+        let current = self.cluster_state();
+        if current.role != ClusterRole::Primary {
+            return Err(ClusterActionError::Conflict(
+                "this node is not a cluster primary".into(),
+            ));
+        }
+        let next = current.transition(ClusterRole::Secondary, Some(primary_url.clone()));
+        self.set_cluster_state(next.clone())?;
+        match peer_client() {
+            Ok(client) => {
+                for base in &self.config().cluster.secondary_urls {
+                    let body = serde_json::json!({ "primary_url": primary_url });
+                    match post_peer(
+                        &client,
+                        base,
+                        "/api/cluster/updatePrimary",
+                        self.config().cluster.api_token.as_deref(),
+                        body,
+                    )
+                    .await
+                    {
+                        Ok(()) => info!(secondary = %base, "secondary told about the new primary"),
+                        Err(error) => warn!(
+                            %error,
+                            secondary = %base,
+                            "cannot reach a secondary to announce the new primary"
+                        ),
+                    }
+                }
+            }
+            Err(error) => warn!(%error, "cannot announce the step-down to the secondaries"),
+        }
+        info!(primary = %primary_url, "cluster node stepped down to secondary");
+        Ok(next)
+    }
+
+    /// Point this secondary at another primary URL (a step-down announcement
+    /// or an operator call) and wake the sync loop.
+    pub fn update_primary(&self, primary_url: String) -> ActionResult<ClusterState> {
+        let current = self.cluster_state();
+        if current.role != ClusterRole::Secondary {
+            return Err(ClusterActionError::Conflict(
+                "updatePrimary is only meaningful on a secondary node".into(),
+            ));
+        }
+        if current.primary_url.as_deref() == Some(primary_url.as_str()) {
+            // Nothing to persist, but the caller meant "sync now".
+            self.trigger_cluster_sync();
+            return Ok(current);
+        }
+        let next = current.transition(ClusterRole::Secondary, Some(primary_url.clone()));
+        self.set_cluster_state(next.clone())?;
+        info!(primary = %primary_url, "cluster primary URL updated");
+        Ok(next)
     }
 }
 
@@ -885,7 +1162,7 @@ mod tests {
     use super::*;
     use crate::{
         auth::AuthService,
-        config::{Config, RecursionMode},
+        config::{ClusterZoneSync, Config, RecursionMode},
         zone::{ZoneCreateOptions, ZoneKind, ZoneStore},
     };
 
@@ -1276,5 +1553,113 @@ mod tests {
             ClusterState::load(&ClusterState::path(&control.config().cluster)).unwrap(),
             Some(next)
         );
+    }
+
+    fn catalog_control(dir: &tempfile::TempDir, catalog: &Name) -> Arc<ServerControl> {
+        let cluster = ClusterConfig {
+            enabled: true,
+            role: ClusterRole::Secondary,
+            // Nothing listens there: the forced promotion must not need it.
+            primary_url: Some("http://127.0.0.1:1".into()),
+            state_file: Some(dir.path().join("cluster-state.json")),
+            zone_sync: ClusterZoneSync::Catalog,
+            catalog_zone: Some(catalog.to_ascii()),
+            primary_dns: Some("127.0.0.1:53".parse().unwrap()),
+            ..ClusterConfig::default()
+        };
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.recursion.mode = RecursionMode::Deny;
+        config.cluster = cluster;
+        let auth = Arc::new(AuthService::load(&config.api).unwrap().service);
+        ServerControl::new(config, auth).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cluster_promote_converts_catalog_and_member_zones_to_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Name::from_ascii("cluster-catalog.example.").unwrap();
+        let member = Name::from_ascii("example.com.").unwrap();
+        let control = catalog_control(&dir, &catalog);
+
+        let secondary = ZoneKind::Secondary {
+            primaries: vec!["127.0.0.1:53".parse().unwrap()],
+            tsig_key: None,
+        };
+        control
+            .zones()
+            .create_with_options(
+                &catalog,
+                ZoneCreateOptions {
+                    kind: secondary.clone(),
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        control
+            .zones()
+            .update_meta(&catalog, |meta| {
+                meta.is_catalog = true;
+                meta.notify = false;
+            })
+            .unwrap();
+        control
+            .zones()
+            .create_with_options(
+                &member,
+                ZoneCreateOptions {
+                    kind: secondary,
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        control
+            .zones()
+            .update_meta(&member, |meta| {
+                meta.catalog_zone = Some(catalog.to_ascii());
+                meta.cluster_managed = true;
+                meta.notify = false;
+            })
+            .unwrap();
+
+        // `force`: skip the final sync, no primary is reachable.
+        let state = control.promote_to_primary(true).await.unwrap();
+        assert_eq!(state.role, ClusterRole::Primary);
+        assert_eq!(control.cluster_role(), ClusterRole::Primary);
+        assert!(
+            control
+                .zones()
+                .find_zone(&catalog)
+                .unwrap()
+                .kind()
+                .is_primary()
+        );
+        let member_zone = control.zones().find_zone(&member).unwrap();
+        assert!(member_zone.kind().is_primary());
+        assert_eq!(
+            member_zone.meta().catalog_zone.as_deref(),
+            Some(catalog.to_ascii().as_str()),
+            "the catalog keeps owning its members"
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_promote_without_force_fails_when_the_primary_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Name::from_ascii("cluster-catalog.example.").unwrap();
+        let control = catalog_control(&dir, &catalog);
+
+        let error = control.promote_to_primary(false).await.unwrap_err();
+        assert!(
+            matches!(error, ClusterActionError::Conflict(_)),
+            "unexpected error: {error}"
+        );
+        // Nothing changed.
+        assert_eq!(control.cluster_role(), ClusterRole::Secondary);
+
+        // With force it goes through.
+        let state = control.promote_to_primary(true).await.unwrap();
+        assert_eq!(state.role, ClusterRole::Primary);
     }
 }

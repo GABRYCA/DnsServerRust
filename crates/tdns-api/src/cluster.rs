@@ -1,39 +1,52 @@
 //! Cluster configuration endpoints.
 //!
-//! Mounted only when `[cluster] enabled = true` (see [`routes`]). They are
-//! part of the authenticated API: a session with Administration access or the
-//! API token principal may use them.
+//! Mounted only when `[cluster] enabled = true` (see [`routes`]). The read
+//! endpoints and the role transitions are part of the authenticated API: a
+//! session with Administration access or the API token principal may use
+//! them. The peer endpoints ([`notify_routes`]) authenticate themselves
+//! because the configured cluster token is shared between nodes and is not
+//! part of the local auth file.
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Extension, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tdns_core::{
     auth::{Permissions, Principal, Section},
-    cluster::{ClusterSnapshot, build_snapshot, snapshot_hash},
-    config::ClusterRole,
+    cluster::{ClusterActionError, ClusterSnapshot, build_snapshot, snapshot_hash},
+    config::{ClusterRole, validate_api_url},
     control::ServerControl,
 };
 
-use crate::{ApiState, error::ApiError, request::require};
+use crate::{
+    ApiState,
+    error::ApiError,
+    request::{ApiJson, require},
+};
 
 /// The cluster routes that use the normal API authentication middleware.
 pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
         .route("/api/cluster/state", get(state))
         .route("/api/cluster/status", get(status))
+        .route("/api/cluster/promote", post(promote))
         .route("/api/cluster/transferConfig", get(transfer_config))
 }
 
-/// The notify receiver. It authenticates itself instead of going through
-/// [`crate::request::require_auth`] because the configured cluster token is
-/// shared between nodes and is not part of the local auth file.
+/// The peer endpoints: they accept the shared cluster token, so they
+/// authenticate themselves instead of going through
+/// [`crate::request::require_auth`].
 pub(crate) fn notify_routes() -> Router<ApiState> {
-    Router::new().route("/api/cluster/notify", post(notify))
+    Router::new()
+        .route("/api/cluster/notify", post(notify))
+        .route("/api/cluster/stepDown", post(step_down))
+        .route("/api/cluster/updatePrimary", post(update_primary))
 }
 
 /// `GET /api/cluster/state`
@@ -106,34 +119,73 @@ pub async fn transfer_config(
     Ok(Json(build_snapshot(state.control())?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PromoteBody {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NotifyBody {
+    #[serde(default)]
+    primary_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PrimaryUrlBody {
+    primary_url: String,
+}
+
+/// `POST /api/cluster/promote`
+///
+/// Promotes this secondary to primary: a final sync (unless `force`), a
+/// persisted role change and a best-effort step-down of the former primary.
+/// Administration modify access is required.
+pub async fn promote(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let body: PromoteBody = if body.is_empty() {
+        PromoteBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?
+    };
+    let control = state.control();
+    control
+        .promote_to_primary(body.force)
+        .await
+        .map_err(action_error)?;
+    Ok(Json(cluster_status(control)))
+}
+
 /// `POST /api/cluster/notify`
 ///
 /// Asks a secondary to poll the primary immediately. Accepted with either the
 /// configured cluster token (the one the primary uses to talk to its
 /// secondaries) or a normal API credential holding Administration modify
-/// access. A primary has nothing to poll, so it answers `409 Conflict`.
+/// access. An optional `{ "primary_url": ... }` body is applied like
+/// [`update_primary`] first (a promoted primary announces itself that way).
+/// A primary with nothing to poll answers `409 Conflict`.
 pub async fn notify(
     State(state): State<ApiState>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
     let control = state.control();
-    let token =
-        bearer_token(&headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
-    let cluster_token = control
-        .config()
-        .cluster
-        .api_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty());
-    let is_cluster_token = cluster_token
-        .is_some_and(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()));
-    if !is_cluster_token {
-        let principal = control
-            .auth()
-            .authenticate(token)
-            .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
-        require(&principal, Section::Administration, Permissions::MODIFY)?;
+    authorize_peer(control, &headers)?;
+    let body: NotifyBody = if body.is_empty() {
+        NotifyBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?
+    };
+    if let Some(primary_url) = body.primary_url {
+        let primary_url = validate_url_param(&primary_url)?;
+        control.update_primary(primary_url).map_err(action_error)?;
+        return Ok(Json(cluster_status(control)).into_response());
     }
     if control.cluster_role() == ClusterRole::Primary {
         return Ok((
@@ -144,6 +196,94 @@ pub async fn notify(
     }
     control.trigger_cluster_sync();
     Ok(Json(json!({ "notified": true })).into_response())
+}
+
+/// `POST /api/cluster/stepDown`
+///
+/// Demotes this primary to secondary and points it at `primary_url`. Every
+/// configured secondary URL is told the new primary. Accepted with the
+/// cluster token or Administration modify access.
+pub async fn step_down(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PrimaryUrlBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = state.control();
+    authorize_peer(control, &headers)?;
+    let primary_url = validate_url_param(&body.primary_url)?;
+    control.step_down(primary_url).await.map_err(action_error)?;
+    Ok(Json(cluster_status(control)))
+}
+
+/// `POST /api/cluster/updatePrimary`
+///
+/// Points this secondary at another primary URL and triggers a sync.
+/// Accepted with the cluster token or Administration modify access.
+pub async fn update_primary(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PrimaryUrlBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = state.control();
+    authorize_peer(control, &headers)?;
+    let primary_url = validate_url_param(&body.primary_url)?;
+    control.update_primary(primary_url).map_err(action_error)?;
+    Ok(Json(cluster_status(control)))
+}
+
+/// A peer credential: the shared cluster token or a local API principal.
+enum Caller {
+    ClusterToken,
+    Principal(Principal),
+}
+
+/// Authenticate a cluster endpoint that accepts the shared cluster token (not
+/// in the local auth file) or a normal API credential. A principal must still
+/// hold Administration modify access; the cluster token is accepted as is.
+fn authorize_peer(control: &ServerControl, headers: &HeaderMap) -> Result<(), ApiError> {
+    let caller = authenticate_peer(control, headers)?;
+    if let Caller::Principal(principal) = caller {
+        require(&principal, Section::Administration, Permissions::MODIFY)?;
+    }
+    Ok(())
+}
+
+fn authenticate_peer(control: &ServerControl, headers: &HeaderMap) -> Result<Caller, ApiError> {
+    let token =
+        bearer_token(headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+    let cluster_token = control
+        .config()
+        .cluster
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    if cluster_token.is_some_and(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+    {
+        return Ok(Caller::ClusterToken);
+    }
+    let principal = control
+        .auth()
+        .authenticate(token)
+        .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    Ok(Caller::Principal(principal))
+}
+
+/// Validate and normalize a `primary_url` request field.
+fn validate_url_param(value: &str) -> Result<String, ApiError> {
+    validate_api_url("primary_url", value)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(value.trim().trim_end_matches('/').to_owned())
+}
+
+/// Map a failed cluster transition to its HTTP status: a role/sync conflict
+/// is 409, a failure while applying it (catalog conversion, state file) is
+/// 500.
+fn action_error(error: ClusterActionError) -> ApiError {
+    match error {
+        ClusterActionError::Conflict(message) => ApiError::conflict(message),
+        ClusterActionError::Core(error) => ApiError::internal(error.to_string()),
+    }
 }
 
 /// Whether an `If-None-Match` header lists `config_hash` (quoted or not).

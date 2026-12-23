@@ -1569,7 +1569,7 @@ impl ClusterConfig {
 /// Validate a peer API base URL and refuse plain HTTP to a non-local host,
 /// which would leak the API token and zone data over the network in clear
 /// text. `key` names the configuration field in errors.
-pub(crate) fn validate_api_url(key: &str, value: &str) -> Result<()> {
+pub fn validate_api_url(key: &str, value: &str) -> Result<()> {
     let url = reqwest::Url::parse(value.trim())
         .map_err(|error| Error::Config(format!("invalid {key} {value:?}: {error}")))?;
     match url.scheme() {
