@@ -1754,8 +1754,11 @@ impl Zone {
             dirty = true;
         }
         let before = sequences.len();
-        let kept = chain_ending_at(sequences, self.local_serial());
+        let mut kept = chain_ending_at(sequences, self.local_serial());
         if kept.len() != before {
+            dirty = true;
+        }
+        if trim_to_size_cap(&mut kept) {
             dirty = true;
         }
         if dirty {
@@ -1797,15 +1800,7 @@ impl Zone {
     /// whole file compacted. Enforces [`MAX_JOURNAL_BYTES`] by dropping the
     /// oldest sequences first.
     fn persist_history(&self, history: &mut Vec<DiffSeq>, append_newest: bool) {
-        let lines = journal_lines(history);
-        let mut total: u64 = lines.iter().map(|line| line.len() as u64 + 1).sum();
-        let mut drop = 0usize;
-        while total > MAX_JOURNAL_BYTES && drop < history.len() {
-            total = total.saturating_sub(lines[drop].len() as u64 + 1);
-            drop += 1;
-        }
-        if drop > 0 {
-            history.drain(..drop);
+        if trim_to_size_cap(history) {
             self.write_history_journal(history);
         } else if append_newest {
             if let Some(sequence) = history.last() {
@@ -3031,6 +3026,22 @@ fn journal_lines(history: &[DiffSeq]) -> Vec<String> {
         .iter()
         .filter_map(|sequence| serde_json::to_string(&JournalSeq::from_diff(sequence)).ok())
         .collect()
+}
+
+/// Drop the oldest sequences until the serialized journal fits in
+/// [`MAX_JOURNAL_BYTES`]. Returns whether anything was dropped.
+fn trim_to_size_cap(history: &mut Vec<DiffSeq>) -> bool {
+    let lines = journal_lines(history);
+    let mut total: u64 = lines.iter().map(|line| line.len() as u64 + 1).sum();
+    let mut drop = 0usize;
+    while total > MAX_JOURNAL_BYTES && drop < history.len() {
+        total = total.saturating_sub(lines[drop].len() as u64 + 1);
+        drop += 1;
+    }
+    if drop > 0 {
+        history.drain(..drop);
+    }
+    drop > 0
 }
 
 /// Marker prefix for DNSSEC records embedded in a zone file.
