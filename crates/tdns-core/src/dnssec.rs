@@ -719,7 +719,7 @@ fn signer_from_pkcs8(
 }
 
 /// Write a file atomically (temp file + rename), mode 0600 on Unix.
-fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

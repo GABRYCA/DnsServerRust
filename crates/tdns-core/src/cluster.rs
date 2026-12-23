@@ -24,12 +24,18 @@
 //! - the API user table (snapshot v2): usernames, password hashes, groups,
 //!   permissions and TOTP secrets, applied with
 //!   [`AuthService::replace_users`](crate::auth::AuthService::replace_users).
-//!   Sessions and the API token of the secondary are kept.
+//!   Sessions and the API token of the secondary are kept,
+//! - the DNSSEC key files of each zone (snapshot v3): everything under
+//!   `<zones.dir>/dnssec/<zone>/` including `meta.json`, base64-encoded. On
+//!   apply a replaced zone gets the primary's key set; an unchanged zone only
+//!   gets missing files, so a local key set is never clobbered by an older
+//!   snapshot.
 //!
-//! SECURITY: a v2 snapshot carries credential material (password hashes and
-//! TOTP secrets of every API user, plus TSIG secrets). It must only travel
-//! over an authenticated cluster link, and ideally over TLS: the cluster token
-//! authenticates the peers but does not encrypt the transfer.
+//! SECURITY: a v3 snapshot carries credential material (password hashes and
+//! TOTP secrets of every API user, TSIG secrets and the DNSSEC private keys).
+//! It must only travel over an authenticated cluster link, and ideally over
+//! TLS: the cluster token authenticates the peers but does not encrypt the
+//! transfer.
 //!
 //! What is excluded (documented deviations from the upstream zip):
 //! - the `[cluster]` section itself, the API listener and web-service
@@ -38,10 +44,7 @@
 //! - API sessions and API tokens: a user-table sync keeps both on the
 //!   secondary,
 //! - runtime zone freshness (`last_success_unix`/`last_serial`), which
-//!   belongs to the node that transferred a zone,
-//! - DNSSEC signing keys: transferred DNSSEC records travel inside the zone
-//!   text, but locally generated keys are not in the snapshot (and a replaced
-//!   zone loses its old key directory, as with a local delete).
+//!   belongs to the node that transferred a zone.
 //!
 //! With `cluster.secondary_read_only` (default true) the secondary's API
 //! rejects mutating calls with 409; upstream instead proxies primary-only
@@ -62,6 +65,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hickory_proto::rr::Name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,8 +89,10 @@ use crate::{
 ///
 /// Version 2 added the top-level `users` table and the UPDATE ACL in the
 /// settings; a version 1 snapshot still decodes (missing fields default) and
-/// is applied without touching users.
-pub const SNAPSHOT_VERSION: u32 = 2;
+/// is applied without touching users. Version 3 added the DNSSEC key files of
+/// each zone; a version 1 or 2 snapshot has no `keys` and applies without
+/// touching the local key directories.
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Result of applying one snapshot (or of a sync that found nothing new).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -116,6 +122,20 @@ pub struct SnapshotZone {
     /// Serialized [`ZoneMeta`], minus runtime freshness fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    /// DNSSEC key files of the zone (snapshot v3). Skipped when empty so the
+    /// hash of a v2 snapshot does not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<SnapshotKeyFile>,
+}
+
+/// One DNSSEC key file: the file name inside the zone's key directory
+/// (`<zones.dir>/dnssec/<zone>/`) and its raw content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotKeyFile {
+    /// Plain file name (`meta.json`, `ksk-<tag>.pk8`, ...); never a path.
+    pub name: String,
+    /// Standard base64 of the file bytes (the key files are DER, not text).
+    pub data: String,
 }
 
 /// Full configuration snapshot transferred from a primary to a secondary.
@@ -357,6 +377,7 @@ pub fn build_snapshot(control: &ServerControl) -> Result<ClusterSnapshot> {
             origin: origin.to_ascii(),
             zone_text,
             meta: Some(meta),
+            keys: read_key_files(store.dir(), &origin)?,
         });
     }
     zones.sort_by(|a, b| a.origin.cmp(&b.origin));
@@ -456,6 +477,10 @@ fn canonical_value(value: &Value) -> Value {
 /// (an empty list would wipe every account of the node) and only when they
 /// differ from the local table, so an unchanged snapshot causes no auth-file
 /// churn. The same applies to the settings.
+///
+/// DNSSEC key files (snapshot v3) travel with their zone: a zone that is
+/// imported or replaced gets the snapshot's key set (its old key directory
+/// was removed with the zone), an unchanged zone only receives missing files.
 pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Result<SyncOutcome> {
     if snapshot.version > SNAPSHOT_VERSION {
         return Err(Error::Config(format!(
@@ -466,6 +491,13 @@ pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Re
     // Decode before changing anything: a payload from a newer/unknown
     // producer must not leave the node half-updated.
     let settings = decode_settings(&snapshot.settings)?;
+    // Key files are validated the same way: a hostile file name or a corrupt
+    // payload must be rejected before a zone is imported without its keys.
+    for zone in &snapshot.zones {
+        for key in &zone.keys {
+            decode_key_file(&zone.origin, key)?;
+        }
+    }
 
     let mut users_replaced = 0usize;
     if snapshot.version >= 2 && !snapshot.users.is_empty() {
@@ -497,11 +529,20 @@ pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Re
                 .map(|text| text == zone.zone_text)
                 .unwrap_or(false);
             if text_matches && meta_matches(existing.meta(), &desired) {
+                // Unchanged zone: only fill in missing key files, never
+                // overwrite a local key set with an older snapshot.
+                if apply_key_files(store.dir(), &origin, &zone.keys, false)? > 0 {
+                    changed = true;
+                }
                 continue;
             }
             store.delete(&origin)?;
         }
         store.import_with_meta(&origin, &zone.zone_text, desired)?;
+        // The zone was just (re)created: its key directory was removed by
+        // `delete` (or never existed), so the snapshot's keys are the ones
+        // matching the transferred DNSSEC records.
+        apply_key_files(store.dir(), &origin, &zone.keys, true)?;
         imported += 1;
         changed = true;
     }
@@ -581,6 +622,108 @@ fn meta_matches(existing: &ZoneMeta, desired: &ZoneMeta) -> bool {
     existing.last_success_unix = None;
     existing.last_serial = None;
     existing == *desired
+}
+
+/// Largest DNSSEC key file accepted from a snapshot. Real key files are a few
+/// hundred bytes; the cap keeps a hostile primary from filling the disk.
+const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+
+/// Whether `name` is a plain file name that can be joined to a key directory
+/// without escaping it.
+fn valid_key_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
+/// Read the DNSSEC key files of `origin` for a snapshot.
+fn read_key_files(zone_dir: &Path, origin: &Name) -> Result<Vec<SnapshotKeyFile>> {
+    let dir = crate::dnssec::key_dir(zone_dir, origin);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !valid_key_file_name(&name) {
+            warn!(path = %entry.path().display(), "skipping unexpected DNSSEC key file");
+            continue;
+        }
+        let bytes = std::fs::read(entry.path())?;
+        if bytes.len() > MAX_KEY_FILE_BYTES {
+            warn!(path = %entry.path().display(), "skipping oversized DNSSEC key file");
+            continue;
+        }
+        files.push(SnapshotKeyFile {
+            name,
+            data: BASE64.encode(bytes),
+        });
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// Decode and validate one key file from a snapshot: a plain name that stays
+/// inside the key directory, valid base64 and a bounded size.
+fn decode_key_file(origin: &str, key: &SnapshotKeyFile) -> Result<Vec<u8>> {
+    if !valid_key_file_name(&key.name) {
+        return Err(Error::zone(format!(
+            "invalid DNSSEC key file name {:?} for zone {origin}",
+            key.name
+        )));
+    }
+    let bytes = BASE64.decode(&key.data).map_err(|error| {
+        Error::zone(format!(
+            "invalid DNSSEC key data for zone {origin} file {:?}: {error}",
+            key.name
+        ))
+    })?;
+    if bytes.len() > MAX_KEY_FILE_BYTES {
+        return Err(Error::zone(format!(
+            "DNSSEC key file {:?} of zone {origin} is too large",
+            key.name
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Write a snapshot's DNSSEC key files into the local key directory.
+///
+/// `replace` is set when the zone was just imported or replaced: the keys then
+/// match the transferred DNSSEC records and are written over whatever was
+/// there. Otherwise (unchanged zone) only missing files are written, so a
+/// local key set is never clobbered by an older snapshot.
+fn apply_key_files(
+    zone_dir: &Path,
+    origin: &Name,
+    keys: &[SnapshotKeyFile],
+    replace: bool,
+) -> Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let dir = crate::dnssec::key_dir(zone_dir, origin);
+    let mut written = 0;
+    for key in keys {
+        let path = dir.join(&key.name);
+        if !replace && path.exists() {
+            continue;
+        }
+        let bytes = decode_key_file(&origin.to_ascii(), key)?;
+        crate::dnssec::write_secret(&path, &bytes)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// Errors from the cluster sync client.
@@ -1185,11 +1328,13 @@ mod tests {
                     origin: "b.example.".into(),
                     zone_text: "$ORIGIN b.example.\n".into(),
                     meta: None,
+                    keys: Vec::new(),
                 },
                 SnapshotZone {
                     origin: "a.example.".into(),
                     zone_text: "$ORIGIN a.example.\n".into(),
                     meta: None,
+                    keys: Vec::new(),
                 },
             ],
             settings: serde_json::json!({
@@ -1661,5 +1806,126 @@ mod tests {
         // With force it goes through.
         let state = control.promote_to_primary(true).await.unwrap();
         assert_eq!(state.role, ClusterRole::Primary);
+    }
+
+    #[test]
+    fn cluster_snapshot_v3_carries_dnssec_keys() {
+        use crate::dnssec::{DnssecAlgorithm, key_dir, load_keys};
+
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let origin = Name::from_ascii("signed.example.").unwrap();
+        primary.zones().create(&origin).unwrap();
+        primary
+            .zones()
+            .sign_zone(&origin, DnssecAlgorithm::Ed25519)
+            .unwrap();
+        let source_dir = key_dir(primary.zones().dir(), &origin);
+        let mut source_files: Vec<String> = std::fs::read_dir(&source_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        source_files.sort();
+        assert!(source_files.iter().any(|name| name == "meta.json"));
+        assert!(source_files.len() >= 3, "meta plus a KSK and a ZSK");
+
+        let snapshot = build_snapshot(&primary).unwrap();
+        let zone = snapshot
+            .zones
+            .iter()
+            .find(|zone| zone.origin == "signed.example.")
+            .unwrap();
+        let names: Vec<&str> = zone.keys.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(
+            names,
+            source_files.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        // The keys survive a JSON roundtrip and are covered by the hash.
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: ClusterSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(snapshot_hash(&decoded), snapshot_hash(&snapshot));
+        let mut changed = snapshot.clone();
+        changed.zones[0].keys[0].data.push('A');
+        assert_ne!(snapshot_hash(&changed), snapshot_hash(&snapshot));
+
+        // A secondary applies the snapshot: the key directory is recreated
+        // and the keys load.
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        let outcome = apply_snapshot(&secondary, &decoded).unwrap();
+        assert_eq!(outcome.imported, 1);
+        let local_dir = key_dir(secondary.zones().dir(), &origin);
+        for name in &source_files {
+            assert!(local_dir.join(name).exists(), "missing key file {name}");
+        }
+        let keys = load_keys(&local_dir, &origin).unwrap();
+        assert!(keys.is_some(), "the transferred key set must load");
+    }
+
+    #[test]
+    fn cluster_v2_snapshot_still_applies_without_keys() {
+        use crate::dnssec::{DnssecAlgorithm, key_dir};
+
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let origin = Name::from_ascii("signed.example.").unwrap();
+        primary.zones().create(&origin).unwrap();
+        primary
+            .zones()
+            .sign_zone(&origin, DnssecAlgorithm::Ed25519)
+            .unwrap();
+
+        // Downgrade the produced snapshot to v2: no keys field.
+        let mut value = serde_json::to_value(build_snapshot(&primary).unwrap()).unwrap();
+        value["version"] = serde_json::json!(2);
+        for zone in value["zones"].as_array_mut().unwrap() {
+            zone.as_object_mut().unwrap().remove("keys");
+        }
+        let v2: ClusterSnapshot = serde_json::from_value(value).unwrap();
+        assert!(v2.zones.iter().all(|zone| zone.keys.is_empty()));
+
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        let outcome = apply_snapshot(&secondary, &v2).unwrap();
+        assert_eq!(outcome.imported, 1);
+        assert!(
+            !key_dir(secondary.zones().dir(), &origin).exists(),
+            "a v2 snapshot must not create key files"
+        );
+    }
+
+    #[test]
+    fn cluster_snapshot_rejects_hostile_key_file_names() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let origin = Name::from_ascii("example.com.").unwrap();
+        primary.zones().create(&origin).unwrap();
+
+        let mut snapshot = build_snapshot(&primary).unwrap();
+        snapshot.zones[0].keys.push(SnapshotKeyFile {
+            name: "../escaped.pem".into(),
+            data: BASE64.encode(b"secret"),
+        });
+
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        let error = apply_snapshot(&secondary, &snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("key file name"),
+            "unexpected error: {error}"
+        );
+        // Nothing was imported and nothing escaped the zones directory.
+        assert!(secondary.zones().find_zone(&origin).is_none());
+        assert!(!secondary.zones().dir().join("escaped.pem").exists());
+        assert!(
+            !secondary
+                .zones()
+                .dir()
+                .parent()
+                .unwrap()
+                .join("escaped.pem")
+                .exists()
+        );
     }
 }
