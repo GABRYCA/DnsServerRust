@@ -328,17 +328,27 @@ fn bind_std_udp(address: SocketAddr) -> io::Result<std::net::UdpSocket> {
         // Always bind v6-only; add an explicit IPv4 listener for dual stack.
         socket.set_only_v6(true)?;
     }
-    // Mirror upstream Technitium's 2 MiB datagram buffers: the OS defaults
-    // (64 KiB on Windows) drop bursts under load. Best effort: the OS may
-    // clamp the value, and a failure here must not prevent serving.
-    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
-    let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
+    // Datagram buffers: the OS default (64 KiB on Windows) drops bursts under
+    // load, but a DNS server does not need the 2 MiB Technitium requests for
+    // both directions. The receive buffer absorbs bursts, so it gets the bulk;
+    // responses are small and drain fast, so the send side stays modest.
+    // Best effort: the OS may clamp the value, and a failure here must not
+    // prevent serving.
+    let _ = socket.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_SEND_BUFFER_BYTES);
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
+
+/// Receive buffer requested for every UDP socket: ~850 full-size queries of
+/// burst absorption at a fraction of upstream's 2 MiB.
+const UDP_RECV_BUFFER_BYTES: usize = 1024 * 1024;
+/// Send buffer requested for every UDP socket: DNS responses are small and
+/// the kernel drains them quickly, so this is generous without being wasteful.
+const UDP_SEND_BUFFER_BYTES: usize = 256 * 1024;
 
 fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(bind_std_udp(address)?)

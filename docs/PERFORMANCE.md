@@ -46,7 +46,8 @@ rigorous; run without it for confidence intervals and outlier analysis.
 - The UDP receive loop drains a batch of datagrams per wakeup and answers a
   query that never waits inline: only genuinely pending work is spawned, so
   the common authoritative or cache-hit query avoids a task allocation and a
-  scheduler round trip. Sockets use the upstream 2 MiB datagram buffers.
+  scheduler round trip. Sockets use larger datagram buffers (1 MiB receive,
+  256 KiB send) instead of the 64 KiB OS default.
 
 ## In-process UDP benchmark
 
