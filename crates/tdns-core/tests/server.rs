@@ -871,6 +871,13 @@ fn soa_serial(record: &tdns_proto::dns::Record) -> Option<u32> {
     }
 }
 
+fn soa_expire(record: &tdns_proto::dns::Record) -> u32 {
+    match &record.data {
+        tdns_proto::dns::RData::SOA(soa) => u32::try_from(soa.expire).unwrap(),
+        _ => panic!("not a SOA record"),
+    }
+}
+
 fn apex_soa(control: &ServerControl, origin: &Name) -> tdns_proto::dns::Record {
     use tdns_proto::name::NameExt;
     control
@@ -1347,6 +1354,150 @@ async fn ixfr_serves_deltas_over_tcp() {
         "IXFR must not resend the whole zone"
     );
     running.stop().await;
+}
+
+#[tokio::test]
+async fn soa_answer_carries_edns_expire_when_requested() {
+    use tdns_proto::{
+        dns::Edns,
+        message::{expire_option, set_expire_request},
+    };
+
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    let expire = soa_expire(&apex_soa(&running.control, &origin));
+
+    // A plain SOA query gets no OPT record at all.
+    let response = udp_query(running.udp, &query("example.com.", RecordType::SOA)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(response.edns.is_none());
+
+    // The empty EXPIRE option asks for the value: it is the SOA expire timer.
+    let mut message = query("example.com.", RecordType::SOA);
+    let mut edns = Edns::new();
+    set_expire_request(&mut edns);
+    message.set_edns(edns);
+    let response = udp_query(running.udp, &message).await;
+    assert_eq!(response.edns.as_ref().and_then(expire_option), Some(expire));
+
+    // Only SOA answers carry it, even when the option is requested.
+    let mut message = query("example.com.", RecordType::NS);
+    let mut edns = Edns::new();
+    set_expire_request(&mut edns);
+    message.set_edns(edns);
+    let response = udp_query(running.udp, &message).await;
+    assert!(response.edns.is_some());
+    assert!(response.edns.as_ref().and_then(expire_option).is_none());
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn transfer_responses_carry_edns_expire_when_requested() {
+    use tdns_proto::{
+        dns::Edns,
+        message::{expire_option, set_expire_request},
+    };
+
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    let expire = soa_expire(&apex_soa(&running.control, &origin));
+
+    // Without the option, transfer messages have no OPT record.
+    let responses = tcp_query(running.tcp, &query("example.com.", RecordType::AXFR)).await;
+    assert!(!responses.is_empty());
+    assert!(responses.iter().all(|message| message.edns.is_none()));
+
+    // With it, every response message advertises the zone's EXPIRE value.
+    let mut request = query("example.com.", RecordType::AXFR);
+    let mut edns = Edns::new();
+    set_expire_request(&mut edns);
+    request.set_edns(edns);
+    let responses = tcp_query(running.tcp, &request).await;
+    assert!(!responses.is_empty());
+    for message in &responses {
+        assert_eq!(message.edns.as_ref().and_then(expire_option), Some(expire));
+    }
+
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn secondary_probe_records_an_expire_deadline() {
+    use tdns_core::{
+        config::ForwarderProtocol,
+        zone::{ZoneCreateOptions, ZoneKind},
+    };
+
+    let mut config = Config::default();
+    config.zones.allow_axfr_from = vec!["127.0.0.1".into()];
+    let primary = start(config).await;
+    let origin = name("example.com.");
+    primary.control.zones().create(&origin).unwrap();
+
+    // The SOA probe carries the EXPIRE request and reads the value back.
+    let probe = tdns_core::xfr::soa_info_at(primary.udp, &origin, ForwarderProtocol::Udp)
+        .await
+        .expect("primary answers the SOA probe");
+    assert_eq!(
+        probe.expire_option,
+        Some(soa_expire(&apex_soa(&primary.control, &origin)))
+    );
+
+    let secondary = start(Config::default()).await;
+    secondary
+        .control
+        .zones()
+        .create_with_options(
+            &origin,
+            ZoneCreateOptions {
+                kind: ZoneKind::Secondary {
+                    primaries: vec![primary.tcp],
+                    tsig_key: None,
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+    let refresher = tokio::spawn({
+        let control = Arc::clone(&secondary.control);
+        async move { control.run_zone_refreshers().await }
+    });
+    secondary.control.trigger_zone_refresh(&origin);
+    let serial = primary
+        .control
+        .zones()
+        .find_zone(&origin)
+        .unwrap()
+        .local_serial();
+    wait_for(
+        || {
+            secondary
+                .control
+                .zones()
+                .find_zone(&origin)
+                .map(|zone| zone.secondary_active() && zone.local_serial() == serial)
+                .unwrap_or(false)
+        },
+        "secondary transfer with EXPIRE",
+    )
+    .await;
+
+    let zone = secondary.control.zones().find_zone(&origin).unwrap();
+    assert!(zone.secondary_expire_deadline().is_some());
+    let remaining = zone.current_expire_value();
+    assert!(
+        remaining > 0 && remaining <= 604_800,
+        "remaining {remaining}"
+    );
+
+    refresher.abort();
+    secondary.stop().await;
+    primary.stop().await;
 }
 
 #[tokio::test]

@@ -114,6 +114,12 @@ impl<'a> RequestView<'a> {
     pub fn edns_expire(&self) -> Option<u32> {
         self.edns().and_then(expire_option)
     }
+
+    /// Whether the client asked for the server's EXPIRE value: the empty
+    /// EXPIRE option in the request (RFC 7314).
+    pub fn expire_requested(&self) -> bool {
+        self.edns().is_some_and(expire_requested)
+    }
 }
 
 /// The EDNS EXPIRE value (RFC 7314, option code 9) carried by `edns`.
@@ -132,8 +138,23 @@ pub fn expire_option(edns: &Edns) -> Option<u32> {
 
 /// Insert (or replace) the EDNS EXPIRE option in `edns`.
 pub fn set_expire_option(edns: &mut Edns, expire: u32) {
+    // hickory's OPT::insert appends, so drop any existing EXPIRE first.
+    edns.options_mut().remove(EdnsCode::Expire);
     edns.options_mut()
         .insert(EdnsOption::Unknown(9, expire.to_be_bytes().to_vec()));
+}
+
+/// Whether `edns` carries the empty EXPIRE option: a request asking for the
+/// server's EXPIRE value (RFC 7314 section 3).
+pub fn expire_requested(edns: &Edns) -> bool {
+    matches!(edns.option(EdnsCode::Expire), Some(EdnsOption::Unknown(9, data)) if data.is_empty())
+}
+
+/// Insert (or replace) the empty EXPIRE option in a request `edns`.
+pub fn set_expire_request(edns: &mut Edns) {
+    edns.options_mut().remove(EdnsCode::Expire);
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(9, Vec::new()));
 }
 
 /// Builds a DNS response based on an incoming request.
@@ -149,6 +170,8 @@ pub struct ResponseBuilder {
     max_payload: u16,
     /// EDNS Client Subnet echoed back to the client (RFC 7871), scope 0.
     client_subnet: Option<ClientSubnet>,
+    /// EDNS EXPIRE value to advertise (RFC 7314), when one was requested.
+    expire: Option<u32>,
     rcode: ResponseCode,
     authoritative: bool,
     recursion_available: bool,
@@ -171,6 +194,7 @@ impl ResponseBuilder {
             dnssec_ok: request.dnssec_ok(),
             max_payload: request.max_payload(4096),
             client_subnet: None,
+            expire: None,
             rcode: ResponseCode::NoError,
             authoritative: false,
             recursion_available,
@@ -203,6 +227,7 @@ impl ResponseBuilder {
                 .unwrap_or(512)
                 .max(512),
             client_subnet: None,
+            expire: None,
             rcode,
             authoritative: false,
             recursion_available: false,
@@ -245,6 +270,12 @@ impl ResponseBuilder {
     /// carried EDNS.
     pub fn set_client_subnet_echo(&mut self, subnet: Option<ClientSubnet>) {
         self.client_subnet = subnet;
+    }
+
+    /// Advertise `expire` in the response's EDNS EXPIRE option (RFC 7314).
+    /// Ignored unless the request carried EDNS.
+    pub fn set_expire_option(&mut self, expire: u32) {
+        self.expire = Some(expire);
     }
 
     pub fn add_answer(&mut self, record: Record) -> &mut Self {
@@ -296,6 +327,9 @@ impl ResponseBuilder {
             edns.set_rcode_high(self.rcode.high());
             if let Some(subnet) = self.client_subnet {
                 edns.options_mut().insert(EdnsOption::Subnet(subnet));
+            }
+            if let Some(expire) = self.expire {
+                set_expire_option(&mut edns, expire);
             }
             message.edns = Some(edns);
         }
@@ -486,6 +520,63 @@ mod tests {
             .insert(EdnsOption::Unknown(9, vec![1, 2, 3]));
         message.set_edns(edns);
         assert!(RequestView::new(&message).unwrap().edns_expire().is_none());
+    }
+
+    #[test]
+    fn roundtrips_both_edns_expire_forms() {
+        let mut edns = Edns::new();
+        assert!(!expire_requested(&edns));
+        assert!(expire_option(&edns).is_none());
+
+        // Response form: a four-byte value.
+        set_expire_option(&mut edns, 604_800);
+        assert!(!expire_requested(&edns));
+        assert_eq!(expire_option(&edns), Some(604_800));
+
+        // Request form: the same option code with no data.
+        set_expire_request(&mut edns);
+        assert!(expire_requested(&edns));
+        assert!(expire_option(&edns).is_none());
+
+        // Both forms survive a wire roundtrip.
+        let mut message = request();
+        message.set_edns(edns);
+        let decoded = crate::wire::decode(&crate::wire::encode(&message).unwrap()).unwrap();
+        let edns = decoded.edns.as_ref().unwrap();
+        assert!(expire_requested(edns));
+        assert!(expire_option(edns).is_none());
+
+        let mut edns = Edns::new();
+        set_expire_option(&mut edns, 42);
+        message.set_edns(edns);
+        let decoded = crate::wire::decode(&crate::wire::encode(&message).unwrap()).unwrap();
+        assert_eq!(expire_option(decoded.edns.as_ref().unwrap()), Some(42));
+        assert!(!expire_requested(decoded.edns.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn response_builder_carries_edns_expire_when_requested() {
+        let mut message = request();
+        let mut edns = Edns::new();
+        set_expire_request(&mut edns);
+        message.set_edns(edns);
+        let view = RequestView::new(&message).unwrap();
+        assert!(view.expire_requested());
+
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.set_expire_option(604_800);
+        let response = builder.into_message();
+        assert_eq!(
+            response.edns.as_ref().and_then(expire_option),
+            Some(604_800)
+        );
+
+        // Without EDNS in the request there is no OPT to carry the option.
+        let plain = request();
+        let view = RequestView::new(&plain).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.set_expire_option(604_800);
+        assert!(builder.into_message().edns.is_none());
     }
 
     #[test]

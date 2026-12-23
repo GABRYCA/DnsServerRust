@@ -213,6 +213,17 @@ async fn resolve_after_builtin(
         let mut builder = builder
             .rcode(answer.rcode)
             .authoritative(answer.authoritative);
+        // RFC 7314: an authoritative SOA answer advertises our EXPIRE value
+        // when the request asked for it with the empty EXPIRE option.
+        if qtype == RecordType::SOA
+            && request.expire_requested()
+            && let Some(expire) = control
+                .zones()
+                .find_kind_zone(&qname)
+                .and_then(|(zone, _)| zone.expire_value())
+        {
+            builder.set_expire_option(expire);
+        }
         for record in answer.answers {
             builder.add_answer(record);
         }
@@ -376,6 +387,15 @@ async fn resolve_after_builtin(
                             .cache()
                             .insert(key.clone(), &upstream, SecurityStatus::Insecure)
                             .await;
+                        // RFC 7314: a forwarder zone answers SOA EXPIRE
+                        // requests with its own SOA expire timer.
+                        let mut builder = builder;
+                        if qtype == RecordType::SOA
+                            && request.expire_requested()
+                            && let Some(expire) = zone.expire_value()
+                        {
+                            builder.set_expire_option(expire);
+                        }
                         let message = from_records(
                             request,
                             builder,

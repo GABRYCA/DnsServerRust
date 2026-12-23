@@ -1102,30 +1102,40 @@ async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
         };
         let local_serial = zone.local_serial();
         if zone.secondary_active() && !xfr::serial_is_newer(remote.serial, local_serial) {
-            zone.mark_secondary_success(local_serial);
+            // RFC 7314: the primary's EXPIRE option bounds our authority,
+            // but an up-to-date answer must never shrink the lifetime we
+            // already have (upstream's CurrentExpireValue floor).
+            let effective = match remote.expire_option {
+                Some(edns) => edns.min(remote.expire).max(zone.current_expire_value()),
+                None => remote.expire,
+            };
+            zone.mark_secondary_success(local_serial, effective);
             persist_secondary_freshness(control, &origin, local_serial);
             return Duration::from_secs(u64::from(remote.refresh.max(300)));
         }
 
-        let applied: std::result::Result<u32, String> = if zone.secondary_active()
+        let applied: std::result::Result<(u32, Option<u32>), String> = if zone.secondary_active()
             && let Some(client_soa) = local_soa.clone()
         {
             match xfr::fetch_ixfr(*server, &origin, client_soa, tsig_key.as_deref()).await {
-                Ok(IxfrOutcome::UpToDate) => Ok(local_serial),
-                Ok(IxfrOutcome::Delta(steps)) => xfr::apply_delta(zone.records(), &steps)
+                Ok((IxfrOutcome::UpToDate, expire)) => Ok((local_serial, expire)),
+                Ok((IxfrOutcome::Delta(steps), expire)) => xfr::apply_delta(zone.records(), &steps)
                     .map_err(|error| error.to_string())
                     .and_then(|records| {
                         zone.replace_transferred(records)
+                            .map(|serial| (serial, expire))
                             .map_err(|error| error.to_string())
                     }),
-                Ok(IxfrOutcome::Full(records)) => zone
+                Ok((IxfrOutcome::Full(records), expire)) => zone
                     .replace_transferred(records)
+                    .map(|serial| (serial, expire))
                     .map_err(|error| error.to_string()),
                 Err(error) => {
                     debug!(zone = %origin, %error, "IXFR failed; falling back to AXFR");
                     match xfr::fetch_axfr(*server, &origin, tsig_key.as_deref()).await {
-                        Ok(records) => zone
+                        Ok((records, expire)) => zone
                             .replace_transferred(records)
+                            .map(|serial| (serial, expire))
                             .map_err(|error| error.to_string()),
                         Err(error) => Err(error.to_string()),
                     }
@@ -1133,16 +1143,29 @@ async fn check_secondary(control: &ServerControl, zone: &Zone) -> Duration {
             }
         } else {
             match xfr::fetch_axfr(*server, &origin, tsig_key.as_deref()).await {
-                Ok(records) => zone
+                Ok((records, expire)) => zone
                     .replace_transferred(records)
+                    .map(|serial| (serial, expire))
                     .map_err(|error| error.to_string()),
                 Err(error) => Err(error.to_string()),
             }
         };
 
         match applied {
-            Ok(serial) => {
-                zone.mark_secondary_success(serial);
+            Ok((serial, edns_expire)) => {
+                // RFC 7314: after a transfer the primary's EXPIRE value can
+                // only shorten the SOA expire timer of the zone we received.
+                let soa_expire = zone
+                    .local_soa()
+                    .as_ref()
+                    .and_then(xfr::soa_info)
+                    .map(|soa| soa.expire)
+                    .unwrap_or(expire);
+                let effective = match edns_expire {
+                    Some(edns) => edns.min(soa_expire),
+                    None => soa_expire,
+                };
+                zone.mark_secondary_success(serial, effective);
                 persist_secondary_freshness(control, &origin, serial);
                 info!(zone = %origin, serial, server = %server, "secondary zone transferred");
                 // A freshly transferred catalog provisions its members right

@@ -970,6 +970,9 @@ fn axfr_transfer(
     if !matches!(qtype, RecordType::AXFR | RecordType::IXFR) {
         return None;
     }
+    // RFC 7314: a transfer request may carry the empty EXPIRE option; the
+    // responses then advertise the zone's EXPIRE value.
+    let expire_requested = request.expire_requested();
 
     // Zone transfers take this fast path and skip handle_packet, so they are
     // rate-limited here, with the TCP class, before any TSIG/ACL work.
@@ -1107,10 +1110,27 @@ fn axfr_transfer(
     };
 
     // ---- Chunk into messages, TSIG-signing each when the request was signed ----
+    let expire = if expire_requested {
+        zone.expire_value()
+    } else {
+        None
+    };
+    // Every response message carries the EXPIRE option when it was requested
+    // (RFC 7314); without the request the OPT record is omitted entirely.
+    let transfer_message = || {
+        let mut message = Message::response(id, OpCode::Query);
+        message.metadata.authoritative = true;
+        if let Some(expire) = expire {
+            let mut edns = tdns_proto::dns::Edns::new();
+            edns.set_max_payload(control.config().server.max_udp_payload);
+            tdns_proto::message::set_expire_option(&mut edns, expire);
+            message.set_edns(edns);
+        }
+        message
+    };
     let mut messages: Vec<Vec<u8>> = Vec::new();
-    let mut current = Message::response(id, OpCode::Query);
+    let mut current = transfer_message();
     current.add_query(question.clone());
-    current.metadata.authoritative = true;
     let mut first = true;
 
     let push = |messages: &mut Vec<Vec<u8>>,
@@ -1143,8 +1163,7 @@ fn axfr_transfer(
             } else {
                 current.answers.pop();
                 push(&mut messages, current, &mut previous_mac, &mut first)?;
-                current = Message::response(id, OpCode::Query);
-                current.metadata.authoritative = true;
+                current = transfer_message();
                 current.add_answer(record.clone());
                 if wire::encode(&current).ok()?.len() > 65_000 {
                     warn!(%peer, %zone_name, "record too large for a DNS/TCP message");

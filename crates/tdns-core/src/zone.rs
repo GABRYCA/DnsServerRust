@@ -182,6 +182,25 @@ pub struct SecondaryRuntime {
     pub active: bool,
     pub last_success: Option<Instant>,
     pub last_serial: u32,
+    /// Absolute authority deadline derived from the primary's EDNS EXPIRE
+    /// value (RFC 7314). When set it is the authoritative remaining lifetime;
+    /// `last_success` plus the SOA expire timer is only the fallback.
+    pub expire_deadline: Option<Instant>,
+}
+
+impl SecondaryRuntime {
+    /// Whether the zone's authority has run out: the EDNS EXPIRE deadline
+    /// when one is known, otherwise the SOA expire timer since the last
+    /// successful refresh.
+    fn expired(&self, soa_expire: u32) -> bool {
+        match self.expire_deadline {
+            Some(deadline) => Instant::now() >= deadline,
+            None => match self.last_success {
+                Some(last) => last.elapsed() > Duration::from_secs(u64::from(soa_expire)),
+                None => true,
+            },
+        }
+    }
 }
 
 /// One serial-to-serial difference kept for IXFR answers.
@@ -578,6 +597,7 @@ impl Zone {
             active,
             last_success,
             last_serial: meta.last_serial.unwrap_or(data.serial),
+            expire_deadline: None,
         };
         let zone = Self {
             origin,
@@ -748,12 +768,7 @@ impl Zone {
         match &self.meta.kind {
             ZoneKind::Stub { .. } | ZoneKind::Forwarder { .. } => return None,
             ZoneKind::Secondary { .. } => {
-                let active = self
-                    .secondary_state
-                    .lock()
-                    .map(|state| state.active)
-                    .unwrap_or(false);
-                if !active {
+                if !self.secondary_active() {
                     return Some(ZoneAnswer {
                         rcode: ResponseCode::Refused,
                         inactive: true,
@@ -1925,12 +1940,21 @@ impl Zone {
         Ok(serial)
     }
 
-    /// Mark the last secondary refresh as successful.
-    pub fn mark_secondary_success(&self, serial: u32) {
+    /// Mark the last secondary refresh as successful and record how long the
+    /// zone stays authoritative: `expire` seconds from now (RFC 7314's
+    /// EXPIRE arithmetic is applied by the caller).
+    pub fn mark_secondary_success(&self, serial: u32, expire: u32) {
         if let Ok(mut state) = self.secondary_state.lock() {
             state.active = true;
             state.last_success = Some(Instant::now());
             state.last_serial = serial;
+            // Saturating: an absurd EXPIRE value must never panic, and on
+            // overflow the conservative choice is "no extension".
+            state.expire_deadline = Some(
+                Instant::now()
+                    .checked_add(Duration::from_secs(u64::from(expire)))
+                    .unwrap_or_else(Instant::now),
+            );
         }
     }
 
@@ -1943,24 +1967,76 @@ impl Zone {
         write_zone_meta(&self.file, &meta)
     }
 
-    /// Whether a secondary zone currently answers authoritatively.
+    /// Whether a secondary zone currently answers authoritatively: marked
+    /// active and not past its EXPIRE deadline.
     pub fn secondary_active(&self) -> bool {
+        let soa_expire = self.soa_expire().unwrap_or(0);
         self.secondary_state
             .lock()
-            .map(|state| state.active)
+            .map(|state| state.active && !state.expired(soa_expire))
             .unwrap_or(false)
     }
 
-    /// Deactivate a secondary zone when the SOA expire timer has run out.
+    /// Remaining seconds of authority of a secondary zone, for the RFC 7314
+    /// EXPIRE option: the deadline when one is known, otherwise the SOA
+    /// expire timer minus the time since the last successful refresh.
+    pub fn current_expire_value(&self) -> u32 {
+        let Ok(state) = self.secondary_state.lock() else {
+            return 0;
+        };
+        let remaining = match state.expire_deadline {
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+            None => {
+                let soa_expire = self.soa_expire().unwrap_or(0);
+                state
+                    .last_success
+                    .map(|last| {
+                        Duration::from_secs(u64::from(soa_expire)).saturating_sub(last.elapsed())
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        u32::try_from(remaining.as_secs()).unwrap_or(u32::MAX)
+    }
+
+    /// Absolute deadline of a secondary zone's authority when one is known
+    /// (from the primary's RFC 7314 EXPIRE option). `None` means the SOA
+    /// expire timer is the fallback.
+    pub fn secondary_expire_deadline(&self) -> Option<Instant> {
+        self.secondary_state
+            .lock()
+            .ok()
+            .and_then(|state| state.expire_deadline)
+    }
+
+    /// The EXPIRE value this zone advertises in an answer (RFC 7314): its
+    /// current remaining authority for a secondary, the SOA expire timer for
+    /// anything else that has a local SOA.
+    pub fn expire_value(&self) -> Option<u32> {
+        match &self.meta.kind {
+            ZoneKind::Secondary { .. } => Some(self.current_expire_value()),
+            ZoneKind::Primary | ZoneKind::Forwarder { .. } => self.soa_expire(),
+            ZoneKind::Stub { .. } => None,
+        }
+    }
+
+    /// SOA expire timer of the current zone data, if it has a SOA.
+    fn soa_expire(&self) -> Option<u32> {
+        self.data
+            .load()
+            .soa()
+            .and_then(|record| match &record.data {
+                RData::SOA(soa) => Some(u32::try_from(soa.expire).unwrap_or(0)),
+                _ => None,
+            })
+    }
+
+    /// Deactivate a secondary zone when its authority has run out.
     pub fn expire_if_needed(&self, expire: u32) {
         let Ok(mut state) = self.secondary_state.lock() else {
             return;
         };
-        let expired = match state.last_success {
-            Some(last) => last.elapsed() > Duration::from_secs(u64::from(expire)),
-            None => true,
-        };
-        if expired {
+        if state.expired(expire) {
             state.active = false;
         }
     }
@@ -3993,7 +4069,7 @@ b IN CNAME a
             .replace_transferred(transfer_records(&origin, 7))
             .unwrap();
         assert_eq!(serial, 7);
-        zone.mark_secondary_success(serial);
+        zone.mark_secondary_success(serial, 604_800);
         assert!(zone.secondary_active());
         let answer = zone
             .query(&name("www.example.com."), RecordType::A, false)
@@ -4001,6 +4077,80 @@ b IN CNAME a
         assert!(!answer.inactive);
         assert_eq!(answer.answers.len(), 1);
         assert_eq!(zone.local_serial(), 7);
+    }
+
+    fn past(seconds: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(seconds))
+            .expect("monotonic clock reaches back")
+    }
+
+    fn secondary_zone(store: &ZoneStore, origin: &Name) -> Arc<Zone> {
+        store
+            .create_with_options(
+                origin,
+                ZoneCreateOptions {
+                    kind: ZoneKind::Secondary {
+                        primaries: vec!["192.0.2.1:53".parse().unwrap()],
+                        tsig_key: None,
+                    },
+                    xfr_tsig_keys: Vec::new(),
+                },
+            )
+            .unwrap();
+        let zone = store.find_zone(origin).unwrap();
+        zone.replace_transferred(transfer_records(origin, 7))
+            .unwrap();
+        zone
+    }
+
+    #[test]
+    fn secondary_expire_deadline_governs_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let zone = secondary_zone(&store, &origin);
+
+        // A successful refresh with an EXPIRE value stores a deadline.
+        zone.mark_secondary_success(7, 600);
+        assert!(zone.secondary_active());
+        let remaining = zone.current_expire_value();
+        assert!(remaining > 500 && remaining <= 600, "remaining {remaining}");
+        assert!(zone.secondary_expire_deadline().is_some());
+
+        // Once the deadline passes the zone is inactive immediately, before
+        // the refresher gets to run expire_if_needed.
+        zone.secondary_state.lock().unwrap().expire_deadline = Some(Instant::now());
+        assert!(!zone.secondary_active());
+        assert_eq!(zone.current_expire_value(), 0);
+        assert!(
+            zone.query(&name("www.example.com."), RecordType::A, false)
+                .unwrap()
+                .inactive
+        );
+        zone.expire_if_needed(604_800);
+        assert!(!zone.secondary_state.lock().unwrap().active);
+    }
+
+    #[test]
+    fn secondary_expire_without_a_deadline_uses_the_soa_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        let zone = secondary_zone(&store, &origin);
+
+        {
+            let mut state = zone.secondary_state.lock().unwrap();
+            state.active = true;
+            state.expire_deadline = None;
+            state.last_success = Some(past(4000));
+        }
+        // The transferred SOA allows 604800 s: still active after 4000 s.
+        assert!(zone.secondary_active());
+        assert!(zone.current_expire_value() > 0);
+        // The refresher's SOA expire argument is the fallback authority.
+        zone.expire_if_needed(3600);
+        assert!(!zone.secondary_active());
     }
 
     #[test]

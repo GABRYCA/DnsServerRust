@@ -8,7 +8,8 @@ use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tdns_proto::{
-    dns::{Message, MessageType, OpCode, Query, ResponseCode},
+    dns::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
+    message::{expire_option, set_expire_request},
     name::NameExt,
     wire,
 };
@@ -84,6 +85,8 @@ pub struct SoaInfo {
     pub retry: u32,
     pub expire: u32,
     pub minimum: u32,
+    /// EXPIRE option carried by the response EDNS (RFC 7314), if any.
+    pub expire_option: Option<u32>,
     pub record: Record,
 }
 
@@ -106,8 +109,18 @@ pub fn soa_info(record: &Record) -> Option<SoaInfo> {
         retry: u32::try_from(soa.retry).unwrap_or(600),
         expire: u32::try_from(soa.expire).unwrap_or(604_800),
         minimum: soa.minimum,
+        expire_option: None,
         record: record.clone(),
     })
+}
+
+/// EDNS carrying the empty EXPIRE option: ask the server for its RFC 7314
+/// EXPIRE value in the response.
+fn expire_request_edns() -> Edns {
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    set_expire_request(&mut edns);
+    edns
 }
 
 /// Query `name`/`qtype` at `server` over UDP (falling back to TCP when
@@ -139,7 +152,10 @@ pub async fn soa_info_at(
     zone: &Name,
     protocol: ForwarderProtocol,
 ) -> Option<SoaInfo> {
-    let query = probe_query(zone, RecordType::SOA);
+    let mut query = probe_query(zone, RecordType::SOA);
+    // RFC 7314: the EXPIRE request asks the primary how long it allows us to
+    // keep serving the zone without a refresh.
+    query.set_edns(expire_request_edns());
     let exchange = async {
         match protocol {
             ForwarderProtocol::Udp => client::exchange_udp(&query, server, PROBE_TIMEOUT).await,
@@ -160,7 +176,9 @@ pub async fn soa_info_at(
     let record = response.answers.iter().find(|record| {
         record.record_type() == RecordType::SOA && record.name.canonical() == apex
     })?;
-    soa_info(record)
+    let mut info = soa_info(record)?;
+    info.expire_option = response.edns.as_ref().and_then(expire_option);
+    Some(info)
 }
 
 /// Serial of the SOA served by `server` for `zone`.
@@ -176,13 +194,14 @@ pub async fn soa_serial_at(
 
 /// Run one TCP transfer: send `query` (TSIG-signed when a key is given), read
 /// framed responses until `done` returns true, the server closes the
-/// connection, or the transfer budget runs out.
+/// connection, or the transfer budget runs out. Returns the transferred
+/// records and the EXPIRE option of the response EDNS, if the server sent one.
 async fn transfer_records(
     server: SocketAddr,
     query: &Message,
     tsig_key: Option<&TsigKey>,
     done: impl Fn(&[Record]) -> bool,
-) -> Result<Vec<Record>, XfrError> {
+) -> Result<(Vec<Record>, Option<u32>), XfrError> {
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
 
     let (query_bytes, mut previous_mac) = match tsig_key {
@@ -201,6 +220,7 @@ async fn transfer_records(
     timeout_until(deadline, stream.flush()).await?;
 
     let mut records: Vec<Record> = Vec::new();
+    let mut expire: Option<u32> = None;
     let mut verified_any = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -254,11 +274,14 @@ async fn transfer_records(
             }
         }
         records.extend(message.answers.iter().cloned());
+        if expire.is_none() {
+            expire = message.edns.as_ref().and_then(expire_option);
+        }
         if done(&records) {
             break;
         }
     }
-    Ok(records)
+    Ok((records, expire))
 }
 
 async fn timeout_until<F, T>(deadline: Instant, future: F) -> Result<T, XfrError>
@@ -275,18 +298,20 @@ where
     }
 }
 
-/// Fetch the complete zone from `server` with AXFR (RFC 5936).
+/// Fetch the complete zone from `server` with AXFR (RFC 5936). Returns the
+/// records and the EXPIRE option of the response EDNS, if any (RFC 7314).
 pub async fn fetch_axfr(
     server: SocketAddr,
     zone: &Name,
     tsig_key: Option<&TsigKey>,
-) -> Result<Vec<Record>, XfrError> {
+) -> Result<(Vec<Record>, Option<u32>), XfrError> {
     let mut query = Message::query();
     query.metadata.id = rand::random::<u16>();
     query.metadata.recursion_desired = false;
     query.add_query(Query::query(zone.clone(), RecordType::AXFR));
+    query.set_edns(expire_request_edns());
 
-    let records = transfer_records(server, &query, tsig_key, |records| {
+    let (records, expire) = transfer_records(server, &query, tsig_key, |records| {
         let soa_count = records
             .iter()
             .filter(|record| record.record_type() == RecordType::SOA)
@@ -316,7 +341,7 @@ pub async fn fetch_axfr(
             "AXFR starts and ends with different SOA records".into(),
         ));
     }
-    Ok(records)
+    Ok((records, expire))
 }
 
 /// One IXFR difference step: `from` -> `to`.
@@ -342,13 +367,14 @@ pub enum IxfrOutcome {
 }
 
 /// Fetch differences from `server` with IXFR (RFC 1995). `client_soa` is the
-/// apex SOA currently served locally.
+/// apex SOA currently served locally. Returns the outcome and the EXPIRE
+/// option of the response EDNS, if any (RFC 7314).
 pub async fn fetch_ixfr(
     server: SocketAddr,
     zone: &Name,
     client_soa: Record,
     tsig_key: Option<&TsigKey>,
-) -> Result<IxfrOutcome, XfrError> {
+) -> Result<(IxfrOutcome, Option<u32>), XfrError> {
     let client_serial = soa_serial(&client_soa)
         .ok_or_else(|| XfrError::Malformed("client SOA is not a SOA record".into()))?;
     let mut query = Message::query();
@@ -356,8 +382,9 @@ pub async fn fetch_ixfr(
     query.metadata.recursion_desired = false;
     query.add_query(Query::query(zone.clone(), RecordType::IXFR));
     query.add_authority(client_soa);
+    query.set_edns(expire_request_edns());
 
-    let records = transfer_records(server, &query, tsig_key, |records| {
+    let (records, expire) = transfer_records(server, &query, tsig_key, |records| {
         if records.len() == 1 {
             return records[0].record_type() == RecordType::SOA;
         }
@@ -373,7 +400,7 @@ pub async fn fetch_ixfr(
     })
     .await?;
 
-    parse_ixfr(&records, client_serial)
+    Ok((parse_ixfr(&records, client_serial)?, expire))
 }
 
 /// Parse an IXFR answer list.
@@ -695,6 +722,7 @@ mod tests {
         assert_eq!(info.refresh, 3600);
         assert_eq!(info.retry, 600);
         assert_eq!(info.expire, 604_800);
+        assert!(info.expire_option.is_none());
         assert!(soa_info(&a("example.com.", "192.0.2.1")).is_none());
     }
 }
