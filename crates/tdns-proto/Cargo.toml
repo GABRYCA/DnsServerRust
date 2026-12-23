@@ -9,7 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-hickory-proto = "0.26.4"
+hickory-proto = { version = "0.26.4", features = ["dnssec-aws-lc-rs"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]

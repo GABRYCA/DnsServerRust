@@ -5,12 +5,12 @@ use std::net::IpAddr;
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::Engine;
 use serde::Deserialize;
-use tdns_core::server::handle_packet;
+use tdns_core::server::{PacketOutcome, handle_packet};
 use tdns_proto::message::Transport;
 
 use crate::{ApiState, error::ApiError, request::ClientIp};
@@ -58,10 +58,14 @@ async fn answer(state: &ApiState, packet: &[u8], ip: IpAddr) -> Result<Response,
         .acquire_owned()
         .await
         .map_err(|_| ApiError::internal("query limiter closed"))?;
-    let response = handle_packet(state.control(), packet, ip, Transport::Doh)
-        .await
-        .ok_or_else(|| ApiError::bad_request("invalid DNS query"))?;
-    Ok(([(header::CONTENT_TYPE, DNS_MESSAGE)], response).into_response())
+    match handle_packet(state.control(), packet, ip, Transport::Doh).await {
+        Some(PacketOutcome::Response(response)) => {
+            Ok(([(header::CONTENT_TYPE, DNS_MESSAGE)], response).into_response())
+        }
+        // The client exceeded its query-per-minute budget.
+        Some(PacketOutcome::RateLimited) => Ok(StatusCode::TOO_MANY_REQUESTS.into_response()),
+        None => Err(ApiError::bad_request("invalid DNS query")),
+    }
 }
 
 /// Decode the base64url `dns` parameter, tolerating optional padding.

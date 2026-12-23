@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 arc-swap = "1.9.5"
 argon2 = "0.6.0"
+aws-lc-rs = "1.20"
 base64 = "0.23.1"
 hex = "0.4.3"
 hickory-proto = "0.26.4"

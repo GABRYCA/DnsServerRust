@@ -1,17 +1,30 @@
 //! Server status, settings and metrics.
 
-use axum::{Json, extract::State, http::header, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{Extension, State},
+    http::header,
+    response::IntoResponse,
+};
 use serde_json::{Value, json};
-use tdns_core::{config::Config, stats::StatsSnapshot};
+use tdns_core::{
+    auth::{Permissions, Principal, Section},
+    config::Config,
+    stats::StatsSnapshot,
+};
 
-use crate::ApiState;
+use crate::{ApiState, error::ApiError, request::require};
 
 /// `GET /api/status`
-pub async fn status(State(state): State<ApiState>) -> Json<Value> {
+pub async fn status(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Dashboard, Permissions::VIEW)?;
     let control = state.control();
     let config = control.config();
     let cache = control.cache().stats();
-    Json(json!({
+    Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "domain": config.server.domain,
         "started_at_unix": control.unix_started_at(),
@@ -24,29 +37,41 @@ pub async fn status(State(state): State<ApiState>) -> Json<Value> {
         "cache": cache,
         "blocklist": control.blocklist().stats(),
         "stats": control.stats().snapshot(cache),
-    }))
+    })))
 }
 
 /// `GET /api/dashboard/stats`
-pub async fn dashboard_stats(State(state): State<ApiState>) -> Json<StatsSnapshot> {
+pub async fn dashboard_stats(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<StatsSnapshot>, ApiError> {
+    require(&principal, Section::Dashboard, Permissions::VIEW)?;
     let control = state.control();
-    Json(control.stats().snapshot(control.cache().stats()))
+    Ok(Json(control.stats().snapshot(control.cache().stats())))
 }
 
 /// `GET /api/settings` - the full configuration; it holds no secrets.
-pub async fn settings(State(state): State<ApiState>) -> Json<Config> {
-    Json(state.control().config().clone())
+pub async fn settings(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Config>, ApiError> {
+    require(&principal, Section::Settings, Permissions::VIEW)?;
+    Ok(Json(state.control().config().clone()))
 }
 
 /// `GET /metrics` - Prometheus text exposition.
-pub async fn metrics(State(state): State<ApiState>) -> impl IntoResponse {
+pub async fn metrics(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<impl IntoResponse, ApiError> {
+    require(&principal, Section::Dashboard, Permissions::VIEW)?;
     let control = state.control();
     let text = control.stats().prometheus(control.cache().stats());
-    (
+    Ok((
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         text,
-    )
+    ))
 }

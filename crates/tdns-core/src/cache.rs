@@ -35,6 +35,25 @@ struct CacheEntry {
     message: Message,
     inserted: Instant,
     expires: Instant,
+    /// End of the serve-stale window; equal to `expires` when disabled.
+    stale_until: Instant,
+    /// TTL the entry was stored with, before any aging. Used to decide
+    /// whether an entry is worth prefetching.
+    original_ttl_secs: u64,
+}
+
+/// A cached response returned by [`DnsCache::get_stale`], possibly expired.
+#[derive(Debug, Clone)]
+pub struct StaleHit {
+    /// The cached response with record TTLs aged by the elapsed time.
+    pub message: Message,
+    /// `true` when the entry is past its TTL but still inside the
+    /// serve-stale window.
+    pub is_stale: bool,
+    /// Seconds until `expires`; negative once the entry is stale.
+    pub remaining_secs: i64,
+    /// TTL the entry was stored with.
+    pub original_ttl_secs: u64,
 }
 
 /// Cache counters exposed to the dashboard and Prometheus.
@@ -116,7 +135,11 @@ impl DnsCache {
         };
         let now = Instant::now();
         if entry.expires <= now {
-            self.inner.invalidate(key).await;
+            // Expired entries stay resident while inside the serve-stale
+            // window so `get_stale` can still use them.
+            if entry.stale_until <= now {
+                self.inner.invalidate(key).await;
+            }
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -127,6 +150,93 @@ impl DnsCache {
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(message)
+    }
+
+    /// Look an entry up without enforcing its TTL, as long as it is still
+    /// inside the serve-stale window. Counters are not touched: this is a
+    /// side channel used for serve-stale and prefetch decisions.
+    pub async fn get_stale(&self, key: &CacheKey) -> Option<StaleHit> {
+        if !self.config.enabled {
+            return None;
+        }
+        let entry = self.inner.get(key).await?;
+        let now = Instant::now();
+        if entry.stale_until <= now {
+            self.inner.invalidate(key).await;
+            return None;
+        }
+        let mut message = entry.message.clone();
+        let elapsed = now.duration_since(entry.inserted).as_secs();
+        if elapsed > 0 {
+            age_message(&mut message, u32::try_from(elapsed).unwrap_or(u32::MAX));
+        }
+        Some(StaleHit {
+            message,
+            is_stale: entry.expires <= now,
+            remaining_secs: remaining_secs(entry.expires, now),
+            original_ttl_secs: entry.original_ttl_secs,
+        })
+    }
+
+    /// Remaining lifetime of `key` without cloning the response:
+    /// `(remaining_secs, original_ttl_secs, is_stale)`.
+    pub(crate) async fn lifetime(&self, key: &CacheKey) -> Option<(i64, u64, bool)> {
+        if !self.config.enabled {
+            return None;
+        }
+        let entry = self.inner.get(key).await?;
+        let now = Instant::now();
+        if entry.stale_until <= now {
+            return None;
+        }
+        Some((
+            remaining_secs(entry.expires, now),
+            entry.original_ttl_secs,
+            entry.expires <= now,
+        ))
+    }
+
+    /// Give an expired entry a fresh TTL, rewriting record TTLs with it.
+    ///
+    /// Used when a background refresh fails, so the stale answer does not
+    /// keep being served with zeroed TTLs. Returns `false` when the entry is
+    /// gone, already fresh again or past the serve-stale window.
+    pub async fn reset_ttl(&self, key: &CacheKey, secs: u64) -> bool {
+        if !self.config.enabled || secs == 0 {
+            return false;
+        }
+        let Some(entry) = self.inner.get(key).await else {
+            return false;
+        };
+        let now = Instant::now();
+        if entry.expires > now || entry.stale_until <= now {
+            return false;
+        }
+        let ttl = u32::try_from(secs).unwrap_or(u32::MAX);
+        let mut message = entry.message.clone();
+        for record in message
+            .answers
+            .iter_mut()
+            .chain(message.authorities.iter_mut())
+            .chain(message.additionals.iter_mut())
+        {
+            record.ttl = ttl;
+        }
+        let expires = now + Duration::from_secs(secs);
+        let stale_until = if self.config.serve_stale {
+            expires + Duration::from_secs(self.config.serve_stale_ttl_secs)
+        } else {
+            expires
+        };
+        let updated = CacheEntry {
+            message,
+            inserted: now,
+            expires,
+            stale_until,
+            original_ttl_secs: secs,
+        };
+        self.inner.insert(key.clone(), Arc::new(updated)).await;
+        true
     }
 
     pub async fn insert(&self, key: CacheKey, message: &Message) {
@@ -161,10 +271,18 @@ impl DnsCache {
         }
 
         let now = Instant::now();
+        let expires = now + Duration::from_secs(u64::from(ttl));
+        let stale_until = if self.config.serve_stale {
+            expires + Duration::from_secs(self.config.serve_stale_ttl_secs)
+        } else {
+            expires
+        };
         let entry = CacheEntry {
             message: stored,
             inserted: now,
-            expires: now + Duration::from_secs(u64::from(ttl)),
+            expires,
+            stale_until,
+            original_ttl_secs: u64::from(ttl),
         };
         if self.inner.entry_count() >= self.config.max_entries {
             return;
@@ -216,6 +334,15 @@ impl DnsCache {
             soa_ttl.min(self.config.negative_ttl)
         };
         Some(raw.clamp(self.config.min_ttl, self.config.max_ttl))
+    }
+}
+
+/// Seconds until `expires`, negative once it is in the past.
+fn remaining_secs(expires: Instant, now: Instant) -> i64 {
+    if expires >= now {
+        i64::try_from(expires.duration_since(now).as_secs()).unwrap_or(i64::MAX)
+    } else {
+        -i64::try_from(now.duration_since(expires).as_secs()).unwrap_or(i64::MAX)
     }
 }
 
@@ -278,6 +405,8 @@ mod tests {
             min_ttl: 0,
             max_ttl: 3600,
             negative_ttl: 300,
+            serve_stale_ttl_secs: 3600,
+            ..CacheConfig::default()
         }
     }
 
@@ -439,6 +568,71 @@ mod tests {
         assert!(cache.get(&key).await.is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn keeps_serving_stale_after_expiry() {
+        let cache = DnsCache::new(config());
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
+        cache
+            .insert(key.clone(), &positive("example.com.", 60))
+            .await;
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(cache.get(&key).await.is_none(), "fresh lookup must miss");
+        let hit = cache.get_stale(&key).await.expect("stale entry retained");
+        assert!(hit.is_stale);
+        assert!(hit.remaining_secs < 0);
+        assert_eq!(hit.original_ttl_secs, 60);
+        assert_eq!(hit.message.answers[0].ttl, 0, "aged before serving");
+
+        // Past the serve-stale window the entry is finally dropped.
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(cache.get_stale(&key).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_serve_stale_expires_entries() {
+        let cache = DnsCache::new(CacheConfig {
+            serve_stale: false,
+            ..config()
+        });
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
+        cache
+            .insert(key.clone(), &positive("example.com.", 60))
+            .await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(cache.get_stale(&key).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_ttl_makes_a_stale_entry_fresh() {
+        let cache = DnsCache::new(config());
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
+        cache
+            .insert(key.clone(), &positive("example.com.", 60))
+            .await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(cache.reset_ttl(&key, 30).await);
+        let cached = cache.get(&key).await.expect("fresh again");
+        assert_eq!(cached.answers[0].ttl, 30);
+        // An entry that is already fresh is not reset a second time.
+        assert!(!cache.reset_ttl(&key, 30).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_stale_reports_fresh_entries() {
+        let cache = DnsCache::new(config());
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
+        cache
+            .insert(key.clone(), &positive("example.com.", 60))
+            .await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let hit = cache.get_stale(&key).await.unwrap();
+        assert!(!hit.is_stale);
+        assert!(hit.remaining_secs > 0);
+        assert_eq!(hit.original_ttl_secs, 60);
+        assert_eq!(hit.message.answers[0].ttl, 50);
+    }
+
     #[test]
     fn weigher_grows_with_message_size() {
         let small_key = CacheKey {
@@ -453,6 +647,8 @@ mod tests {
             message: positive("example.com.", 60),
             inserted: now,
             expires: now + Duration::from_secs(60),
+            stale_until: now + Duration::from_secs(3660),
+            original_ttl_secs: 60,
         });
         let mut large_message = positive("example.com.", 60);
         for index in 0..20 {
@@ -466,6 +662,8 @@ mod tests {
             message: large_message,
             inserted: now,
             expires: now + Duration::from_secs(60),
+            stale_until: now + Duration::from_secs(3660),
+            original_ttl_secs: 60,
         });
         assert!(weigh(&small_key, &large) > weigh(&small_key, &small));
     }

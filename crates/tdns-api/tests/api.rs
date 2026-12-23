@@ -63,15 +63,32 @@ impl TestServer {
     }
 
     async fn login(&self) -> String {
-        let request = with_connect_info(json_request(
-            Method::POST,
-            "/api/login",
-            json!({ "password": PASSWORD }),
-        ));
+        self.login_as(None, PASSWORD).await
+    }
+
+    async fn login_as(&self, username: Option<&str>, password: &str) -> String {
+        let mut body = json!({ "password": password });
+        if let Some(username) = username {
+            body["username"] = json!(username);
+        }
+        let request = with_connect_info(json_request(Method::POST, "/api/login", body));
         let (status, _, body) = self.send(request).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{body:?}");
         let value: Value = serde_json::from_slice(&body).expect("login json");
         value["token"].as_str().expect("token").to_owned()
+    }
+
+    async fn create_user(&self, token: &str, username: &str, password: &str, groups: Value) {
+        let request = with_token(
+            json_request(
+                Method::POST,
+                "/api/users",
+                json!({ "username": username, "password": password, "groups": groups }),
+            ),
+            token,
+        );
+        let (status, _, body) = self.send(request).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
     }
 }
 
@@ -592,6 +609,70 @@ async fn password_can_be_changed() {
     ));
     let (status, _, _) = server.send(new).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn viewer_can_read_dashboard_but_not_modify_zones() {
+    let server = TestServer::new();
+    let admin = server.login().await;
+    server
+        .create_user(&admin, "viewer", "viewer password", json!(["Everyone"]))
+        .await;
+    let viewer = server.login_as(Some("viewer"), "viewer password").await;
+
+    let (status, _, _) = server
+        .send(with_token(
+            request(Method::GET, "/api/dashboard/stats"),
+            &viewer,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(
+                Method::POST,
+                "/api/zones",
+                json!({ "name": "blocked.example" }),
+            ),
+            &viewer,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert!(body_json(&body)["error"].is_string());
+
+    // The administrator is not affected by the viewer's denial.
+    create_zone(&server, &admin, "blocked.example").await;
+}
+
+#[tokio::test]
+async fn user_management_requires_administration() {
+    let server = TestServer::new();
+    let admin = server.login().await;
+    server
+        .create_user(&admin, "viewer", "viewer password", json!(["Everyone"]))
+        .await;
+    let viewer = server.login_as(Some("viewer"), "viewer password").await;
+
+    let (status, _, body) = server
+        .send(with_token(request(Method::GET, "/api/users"), &admin))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body.to_vec()).expect("utf8");
+    // Hashes must never leave the server.
+    assert!(!text.contains("password_hash"));
+    assert!(!text.contains("argon2"));
+    let users = body_json(&body)["users"]
+        .as_array()
+        .cloned()
+        .expect("users");
+    assert!(users.iter().any(|user| user["username"] == "admin"));
+    assert!(users.iter().any(|user| user["username"] == "viewer"));
+
+    let (status, _, _) = server
+        .send(with_token(request(Method::GET, "/api/users"), &viewer))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

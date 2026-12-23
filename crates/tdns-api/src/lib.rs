@@ -27,7 +27,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
     serve::ListenerExt,
 };
 use tdns_core::control::ServerControl;
@@ -89,6 +89,12 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/zones/{zone}/export", get(zones::export))
         .route("/api/zones/{zone}/import", post(zones::import))
+        .route("/api/zones/{zone}/dnssec", get(zones::dnssec_status))
+        .route("/api/zones/{zone}/dnssec/sign", post(zones::dnssec_sign))
+        .route(
+            "/api/zones/{zone}/dnssec/unsigned",
+            post(zones::dnssec_unsigned),
+        )
         .route("/api/cache/flush", post(admin::flush_cache))
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))
@@ -97,6 +103,16 @@ pub fn router(state: ApiState) -> Router {
             post(admin::create_token).delete(admin::revoke_token),
         )
         .route("/api/auth/password", post(admin::change_password))
+        .route(
+            "/api/users",
+            get(admin::list_users).post(admin::create_user),
+        )
+        .route("/api/users/{username}", delete(admin::delete_user))
+        .route(
+            "/api/users/{username}/password",
+            post(admin::set_user_password),
+        )
+        .route("/api/users/{username}/groups", post(admin::set_user_groups))
         .route("/api/dnsClient/resolve", get(admin::resolve))
         .route("/metrics", get(status::metrics))
         .route_layer(middleware::from_fn_with_state(

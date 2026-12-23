@@ -1,25 +1,44 @@
 //! Query resolution pipeline: built-ins, blocking, authoritative zones,
-//! cache and upstream forwarding.
+//! cache (with serve-stale and prefetch) and upstream forwarding.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use tdns_proto::{
     dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
-    message::{RequestView, ResponseBuilder},
+    message::{RequestView, ResponseBuilder, Transport},
     name::NameExt,
     record as rr,
 };
-use tracing::warn;
+use tracing::{trace, warn};
 
 use crate::{
-    blocklist::BlockMatch, cache::DnsCache, config::BlockingMode, control::ServerControl,
+    blocklist::BlockMatch,
+    cache::{CacheKey, DnsCache, StaleHit},
+    config::BlockingMode,
+    control::{RefreshReason, ServerControl},
+    forwarder::Forwarder,
+    recursor::Recursor,
     stats::QuerySource,
 };
 
 const BUILTIN_TTL: u32 = 300;
 
 /// Resolve one validated request into a complete response message.
-pub async fn resolve(control: &ServerControl, request: &RequestView<'_>, peer: IpAddr) -> Message {
+pub async fn resolve(
+    control: &ServerControl,
+    request: &RequestView<'_>,
+    peer: IpAddr,
+    transport: Transport,
+) -> Message {
+    trace!(
+        ?transport,
+        client = %peer,
+        qname = %request.question().name(),
+        "resolving query"
+    );
     let recursion = control.recursion_allowed(peer);
     let builder = ResponseBuilder::from_request(request, recursion)
         .with_max_payload(control.config().server.max_udp_payload);
@@ -120,7 +139,11 @@ async fn resolve_after_builtin(
     }
 
     let key = DnsCache::key_for(request);
+
+    // Fresh cache hit: answer immediately and refresh in the background when
+    // the entry is close to expiry.
     if let Some(cached) = control.cache().get(&key).await {
+        maybe_prefetch(control, request, &key).await;
         let message = from_records(
             request,
             builder,
@@ -132,68 +155,196 @@ async fn resolve_after_builtin(
         return finish(control, request, peer, message, QuerySource::Cache);
     }
 
-    if control.forwarder().is_configured() {
-        match control.forwarder().resolve(request.message()).await {
-            Ok(mut upstream) => {
-                crate::util::sanitize_forwarded_response(&qname, &mut upstream);
-                control.cache().insert(key, &upstream).await;
-                let message = from_records(
-                    request,
-                    builder,
-                    upstream.metadata.response_code,
-                    upstream.answers,
-                    upstream.authorities,
-                    upstream.additionals,
-                );
-                return finish(control, request, peer, message, QuerySource::Forwarder);
-            }
-            Err(error) => {
-                warn!(%error, qname = %qname, "upstream resolution failed");
-                return finish(
-                    control,
-                    request,
-                    peer,
-                    builder.rcode(ResponseCode::ServFail).message(),
-                    QuerySource::Error,
-                );
-            }
-        }
+    // Expired entry still inside the serve-stale window: try a singleflight
+    // refresh and serve the stale answer if it does not arrive in time.
+    if let Some(stale) = control.cache().get_stale(&key).await {
+        let message = serve_stale(control, request, builder, &key, stale).await;
+        return finish(control, request, peer, message, QuerySource::Cache);
     }
 
-    if let Some(recursor) = control.recursor() {
-        match recursor.resolve(request.message()).await {
-            Ok(upstream) => {
-                control.cache().insert(key, &upstream).await;
-                let message = from_records(
-                    request,
-                    builder,
-                    upstream.metadata.response_code,
-                    upstream.answers,
-                    upstream.authorities,
-                    upstream.additionals,
-                );
-                return finish(control, request, peer, message, QuerySource::Recursor);
-            }
-            Err(error) => {
-                warn!(%error, qname = %qname, "recursive resolution failed");
-                return finish(
-                    control,
-                    request,
-                    peer,
-                    builder.rcode(ResponseCode::ServFail).message(),
-                    QuerySource::Error,
-                );
-            }
-        }
-    }
-
-    warn!(qname = %qname, "no resolver available");
-    finish(
-        control,
+    let upstream = fetch_upstream(
+        control.cache(),
+        control.forwarder(),
+        control.recursor().map(AsRef::as_ref),
         request,
-        peer,
-        builder.rcode(ResponseCode::ServFail).message(),
-        QuerySource::Error,
+    )
+    .await;
+    match upstream {
+        Ok((upstream, source)) => {
+            let message = from_records(
+                request,
+                builder,
+                upstream.metadata.response_code,
+                upstream.answers,
+                upstream.authorities,
+                upstream.additionals,
+            );
+            finish(control, request, peer, message, source)
+        }
+        Err(error) => {
+            warn!(%error, qname = %qname, "upstream resolution failed");
+            finish(
+                control,
+                request,
+                peer,
+                builder.rcode(ResponseCode::ServFail).message(),
+                QuerySource::Error,
+            )
+        }
+    }
+}
+
+/// Resolve through the configured upstream (forwarder first, then recursor),
+/// sanitize the response and cache it.
+///
+/// Shared by the client path and background refreshes; deliberately does not
+/// touch built-ins, block lists, recursion policy or client statistics.
+async fn fetch_upstream(
+    cache: &DnsCache,
+    forwarder: &Forwarder,
+    recursor: Option<&Recursor>,
+    request: &RequestView<'_>,
+) -> crate::Result<(Message, QuerySource)> {
+    let qname = request.question().name().canonical();
+    let key = DnsCache::key_for(request);
+    if forwarder.is_configured() {
+        let mut upstream = forwarder.resolve(request.message()).await?;
+        crate::util::sanitize_forwarded_response(&qname, &mut upstream);
+        cache.insert(key, &upstream).await;
+        return Ok((upstream, QuerySource::Forwarder));
+    }
+    if let Some(recursor) = recursor {
+        let upstream = recursor.resolve(request.message()).await?;
+        cache.insert(key, &upstream).await;
+        return Ok((upstream, QuerySource::Recursor));
+    }
+    Err(crate::Error::Upstream("no resolver available".into()))
+}
+
+/// Start a singleflight background refresh for `key` when one is not
+/// already running.
+fn spawn_refresh(control: &ServerControl, query: Message, key: CacheKey, reason: RefreshReason) {
+    if !control.forwarder().is_configured() && control.recursor().is_none() {
+        return;
+    }
+    let Some(guard) = control.refresh().start(key.clone()) else {
+        return;
+    };
+    let cache = control.cache_handle();
+    let forwarder = control.forwarder_handle();
+    let recursor = control.recursor_handle();
+    let reset_secs = control.config().cache.serve_stale_reset_ttl_secs;
+    tokio::spawn(async move {
+        // Held until the refresh finishes so waiters are woken afterwards.
+        let _guard = guard;
+        let Ok(request) = RequestView::new(&query) else {
+            return;
+        };
+        match fetch_upstream(&cache, &forwarder, recursor.as_deref(), &request).await {
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    %error,
+                    qname = %request.question().name(),
+                    "background cache refresh failed"
+                );
+                if reason == RefreshReason::Stale {
+                    cache.reset_ttl(&key, reset_secs).await;
+                }
+            }
+        }
+    });
+}
+
+/// Prefetch a fresh entry that is about to expire.
+async fn maybe_prefetch(control: &ServerControl, request: &RequestView<'_>, key: &CacheKey) {
+    let config = &control.config().cache;
+    if !config.prefetch_enabled || config.prefetch_trigger_secs == 0 {
+        return;
+    }
+    let Some((remaining_secs, original_ttl_secs, is_stale)) = control.cache().lifetime(key).await
+    else {
+        return;
+    };
+    if is_stale {
+        // Expired between the two lookups; the next query takes the stale
+        // path.
+        return;
+    }
+    let remaining = u64::try_from(remaining_secs.max(0)).unwrap_or(0);
+    if remaining > config.prefetch_trigger_secs
+        || original_ttl_secs < config.prefetch_eligibility_secs
+    {
+        return;
+    }
+    spawn_refresh(
+        control,
+        request.message().clone(),
+        key.clone(),
+        RefreshReason::Prefetch,
+    );
+}
+
+/// Serve an expired entry, waiting briefly for a singleflight refresh.
+async fn serve_stale(
+    control: &ServerControl,
+    request: &RequestView<'_>,
+    builder: ResponseBuilder,
+    key: &CacheKey,
+    stale: StaleHit,
+) -> Message {
+    if !stale.is_stale {
+        // A refresh completed between the two lookups; serve it as fresh.
+        return from_records(
+            request,
+            builder,
+            stale.message.metadata.response_code,
+            stale.message.answers,
+            stale.message.authorities,
+            stale.message.additionals,
+        );
+    }
+    spawn_refresh(
+        control,
+        request.message().clone(),
+        key.clone(),
+        RefreshReason::Stale,
+    );
+    let max_wait = Duration::from_millis(control.config().cache.serve_stale_max_wait_ms);
+    control.refresh().wait(key, max_wait).await;
+
+    // The refresh may have produced a fresh entry in the meantime.
+    if let Some(hit) = control.cache().get_stale(key).await
+        && !hit.is_stale
+    {
+        return from_records(
+            request,
+            builder,
+            hit.message.metadata.response_code,
+            hit.message.answers,
+            hit.message.authorities,
+            hit.message.additionals,
+        );
+    }
+
+    control.stats().record_stale_served();
+    let answer_ttl = control.config().cache.serve_stale_answer_ttl_secs;
+    let mut message = stale.message;
+    for record in message
+        .answers
+        .iter_mut()
+        .chain(message.authorities.iter_mut())
+        .chain(message.additionals.iter_mut())
+    {
+        record.ttl = answer_ttl;
+    }
+    from_records(
+        request,
+        builder,
+        message.metadata.response_code,
+        message.answers,
+        message.authorities,
+        message.additionals,
     )
 }
 

@@ -151,6 +151,8 @@ pub struct Stats {
     sources: Vec<AtomicU64>,
     qtypes: Vec<AtomicU64>,
     blocked: AtomicU64,
+    stale_served: AtomicU64,
+    qpm_limited: AtomicU64,
     ring: QpsRing,
 }
 
@@ -166,8 +168,20 @@ impl Stats {
                 .collect(),
             qtypes: (0..QTYPE_LABELS.len()).map(|_| AtomicU64::new(0)).collect(),
             blocked: AtomicU64::new(0),
+            stale_served: AtomicU64::new(0),
+            qpm_limited: AtomicU64::new(0),
             ring: QpsRing::new(),
         }
+    }
+
+    /// Count one answer served from an expired cache entry (RFC 8767).
+    pub fn record_stale_served(&self) {
+        self.stale_served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one query rejected by the QPM limiter.
+    pub fn record_qpm_limited(&self) {
+        self.qpm_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one answered query. This is the only hot-path method.
@@ -214,6 +228,8 @@ impl Stats {
             uptime_secs: self.started_at.elapsed().as_secs(),
             total_queries: self.total.load(Ordering::Relaxed),
             blocked_queries: self.blocked.load(Ordering::Relaxed),
+            stale_served: self.stale_served.load(Ordering::Relaxed),
+            qpm_limited: self.qpm_limited.load(Ordering::Relaxed),
             qps_1m: self.ring.sum(now, 60) as f64 / 60.0,
             qps_5m: self.ring.sum(now, 300) as f64 / 300.0,
             by_source: QuerySource::ALL
@@ -282,6 +298,22 @@ impl Stats {
         let _ = writeln!(out, "# HELP tdns_cache_entries Cached responses.");
         let _ = writeln!(out, "# TYPE tdns_cache_entries gauge");
         let _ = writeln!(out, "tdns_cache_entries {}", snapshot.cache.entries);
+        let _ = writeln!(
+            out,
+            "# HELP tdns_cache_stale_served_total Expired cache entries served (RFC 8767)."
+        );
+        let _ = writeln!(out, "# TYPE tdns_cache_stale_served_total counter");
+        let _ = writeln!(
+            out,
+            "tdns_cache_stale_served_total {}",
+            snapshot.stale_served
+        );
+        let _ = writeln!(
+            out,
+            "# HELP tdns_qpm_limited_total Queries rejected by the QPM limiter."
+        );
+        let _ = writeln!(out, "# TYPE tdns_qpm_limited_total counter");
+        let _ = writeln!(out, "tdns_qpm_limited_total {}", snapshot.qpm_limited);
         out
     }
 }
@@ -320,6 +352,8 @@ pub struct StatsSnapshot {
     pub uptime_secs: u64,
     pub total_queries: u64,
     pub blocked_queries: u64,
+    pub stale_served: u64,
+    pub qpm_limited: u64,
     pub qps_1m: f64,
     pub qps_5m: f64,
     pub by_source: Vec<(String, u64)>,
@@ -376,10 +410,14 @@ mod tests {
     fn prometheus_output_is_well_formed() {
         let stats = Stats::new();
         stats.record(QuerySource::Forwarder, ResponseCode::NoError, RecordType::A);
+        stats.record_stale_served();
+        stats.record_qpm_limited();
         let text = stats.prometheus(crate::cache::CacheStats::default());
         assert!(text.contains("tdns_queries_total 1"));
         assert!(text.contains("tdns_queries_by_source_total{source=\"forwarder\"} 1"));
         assert!(text.contains("tdns_queries_by_rcode_total{rcode=\"NOERROR\"} 1"));
+        assert!(text.contains("tdns_cache_stale_served_total 1"));
+        assert!(text.contains("tdns_qpm_limited_total 1"));
         assert!(text.lines().all(|line| !line.ends_with(' ')));
     }
 }

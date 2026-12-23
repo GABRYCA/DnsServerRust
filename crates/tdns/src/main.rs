@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use tdns_core::{
     auth::AuthService,
     config::{Config, LogFormat, LoggingConfig},
+    dhcp::DhcpServer,
     server::DnsServer,
 };
 use tokio::{
@@ -218,6 +219,12 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
             }
             Ok(())
         });
+    }
+
+    if control.config().dhcp.enabled {
+        let dhcp = DhcpServer::new(control.config().dhcp.clone(), Some(Arc::clone(&control)))?;
+        let shutdown = control.shutdown().clone();
+        tasks.spawn(async move { dhcp.run(shutdown).await.map_err(anyhow::Error::from) });
     }
 
     tokio::select! {

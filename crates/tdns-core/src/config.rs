@@ -26,6 +26,7 @@ pub struct Config {
     pub blocklist: BlocklistConfig,
     pub api: ApiConfig,
     pub logging: LoggingConfig,
+    pub dhcp: DhcpConfig,
 }
 
 impl Config {
@@ -81,6 +82,21 @@ impl Config {
         }
         if let Some(value) = env_str("TDNS_CACHE_ENABLED") {
             self.cache.enabled = parse_value(&value, "TDNS_CACHE_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_CACHE_SERVE_STALE") {
+            self.cache.serve_stale = parse_value(&value, "TDNS_CACHE_SERVE_STALE")?;
+        }
+        if let Some(value) = env_str("TDNS_CACHE_PREFETCH") {
+            self.cache.prefetch_enabled = parse_value(&value, "TDNS_CACHE_PREFETCH")?;
+        }
+        if let Some(value) = env_str("TDNS_QPM_ENABLED") {
+            self.server.qpm_enabled = parse_value(&value, "TDNS_QPM_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_QPM_BYPASS") {
+            self.server.qpm_bypass = split_csv(&value);
+        }
+        if let Some(value) = env_str("TDNS_QPM_SAMPLE_MINUTES") {
+            self.server.qpm_sample_minutes = parse_value(&value, "TDNS_QPM_SAMPLE_MINUTES")?;
         }
         if let Some(value) = env_str("TDNS_ZONES_DIR") {
             self.zones.dir = PathBuf::from(value);
@@ -149,6 +165,28 @@ impl Config {
                 "cache.min_ttl must not exceed cache.max_ttl".into(),
             ));
         }
+        if self.cache.serve_stale_ttl_secs > 604_800 {
+            return Err(Error::Config(
+                "cache.serve_stale_ttl_secs must not exceed 604800 (7 days)".into(),
+            ));
+        }
+        if !(10..=900).contains(&self.cache.serve_stale_reset_ttl_secs) {
+            return Err(Error::Config(
+                "cache.serve_stale_reset_ttl_secs must be between 10 and 900".into(),
+            ));
+        }
+        if self.cache.serve_stale_max_wait_ms > 10_000 {
+            return Err(Error::Config(
+                "cache.serve_stale_max_wait_ms must not exceed 10000".into(),
+            ));
+        }
+        if !(1..=60).contains(&self.server.qpm_sample_minutes) {
+            return Err(Error::Config(
+                "server.qpm_sample_minutes must be between 1 and 60".into(),
+            ));
+        }
+        // Parses every QPM CIDR, so a typo is reported at startup.
+        crate::ratelimit::RateLimiter::new(&self.server)?;
         if self.api.enabled && self.api.session_ttl_secs == 0 {
             return Err(Error::Config(
                 "api.session_ttl_secs must be greater than zero".into(),
@@ -157,6 +195,7 @@ impl Config {
         if self.server.domain.trim().is_empty() {
             return Err(Error::Config("server.domain must not be empty".into()));
         }
+        self.dhcp.validate()?;
         Ok(())
     }
 
@@ -187,6 +226,30 @@ pub struct ServerConfig {
     pub max_concurrent_queries: usize,
     /// Overall time budget for resolving one client query.
     pub query_timeout_ms: u64,
+    /// Enforce the per-client query-per-minute limits.
+    pub qpm_enabled: bool,
+    /// QPM limit tuples. Empty selects the built-in Technitium-style
+    /// defaults (see `ratelimit`).
+    pub qpm_limits: Vec<QpmLimitConfig>,
+    /// Client networks exempt from QPM limiting.
+    pub qpm_bypass: Vec<String>,
+    /// Averaging window for QPM limits, in minutes.
+    pub qpm_sample_minutes: u32,
+}
+
+/// One query-per-minute limit tuple.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QpmLimitConfig {
+    /// Client network in CIDR form. An unspecified address (`0.0.0.0`,
+    /// `::`) matches the whole address family and buckets clients by the
+    /// prefix length.
+    pub network: String,
+    /// Queries per minute allowed for UDP clients of this network. `0` is
+    /// unlimited.
+    pub udp_per_min: u64,
+    /// Queries per minute allowed for TCP and DoH clients. `0` is unlimited.
+    pub tcp_per_min: u64,
 }
 
 impl Default for ServerConfig {
@@ -204,6 +267,10 @@ impl Default for ServerConfig {
             max_udp_payload: 1232,
             max_concurrent_queries: 4096,
             query_timeout_ms: 10_000,
+            qpm_enabled: true,
+            qpm_limits: Vec::new(),
+            qpm_bypass: Vec::new(),
+            qpm_sample_minutes: 5,
         }
     }
 }
@@ -302,6 +369,23 @@ pub struct CacheConfig {
     pub max_ttl: u32,
     /// Cap for negative answers, in addition to the SOA minimum.
     pub negative_ttl: u32,
+    /// Keep expired answers for a while and serve them when upstreams fail
+    /// (RFC 8767).
+    pub serve_stale: bool,
+    /// How long an expired answer may still be served, capped at 7 days.
+    pub serve_stale_ttl_secs: u64,
+    /// TTL written into stale answers before they are served.
+    pub serve_stale_answer_ttl_secs: u32,
+    /// TTL given back to a stale entry when its refresh fails.
+    pub serve_stale_reset_ttl_secs: u64,
+    /// Longest wait for a refresh before a stale answer is served anyway.
+    pub serve_stale_max_wait_ms: u64,
+    /// Refresh entries that are about to expire while serving them.
+    pub prefetch_enabled: bool,
+    /// Entries whose original TTL is below this are not prefetched.
+    pub prefetch_eligibility_secs: u64,
+    /// Prefetch once the remaining TTL drops to this value. `0` disables it.
+    pub prefetch_trigger_secs: u64,
 }
 
 impl Default for CacheConfig {
@@ -313,6 +397,14 @@ impl Default for CacheConfig {
             min_ttl: 0,
             max_ttl: 86_400,
             negative_ttl: 300,
+            serve_stale: true,
+            serve_stale_ttl_secs: 259_200,
+            serve_stale_answer_ttl_secs: 30,
+            serve_stale_reset_ttl_secs: 30,
+            serve_stale_max_wait_ms: 1_800,
+            prefetch_enabled: true,
+            prefetch_eligibility_secs: 2,
+            prefetch_trigger_secs: 9,
         }
     }
 }
@@ -448,6 +540,131 @@ impl Default for LoggingConfig {
     }
 }
 
+/// DHCPv4 server settings (`[dhcp]` in the configuration file).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct DhcpConfig {
+    pub enabled: bool,
+    pub scopes: Vec<DhcpScopeConfig>,
+    /// JSON file mirroring the lease table across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leases_file: Option<PathBuf>,
+}
+
+impl DhcpConfig {
+    /// Check invariants that serde cannot express.
+    pub fn validate(&self) -> Result<()> {
+        for scope in &self.scopes {
+            scope.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// One DHCPv4 address pool served on a single interface address.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DhcpScopeConfig {
+    /// Unique scope name, also used as the round-robin cursor key.
+    pub name: String,
+    pub enabled: bool,
+    /// UDP address the scope listens on, e.g. `192.168.1.1:67`.
+    pub bind: SocketAddr,
+    pub starting_address: Ipv4Addr,
+    pub ending_address: Ipv4Addr,
+    pub subnet_mask: Ipv4Addr,
+    pub lease_time_secs: u64,
+    /// Domain handed out via option 15.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain_name: Option<String>,
+    /// DNS servers handed out via option 6.
+    pub dns_servers: Vec<Ipv4Addr>,
+    /// Default gateway handed out via option 3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router: Option<Ipv4Addr>,
+    /// Server identifier (option 54 / `siaddr`); defaults to the bind address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_address: Option<Ipv4Addr>,
+    /// Domains handed out via option 119.
+    pub domain_search_list: Vec<String>,
+    /// Addresses inside the range that are never leased.
+    pub exclusions: Vec<Ipv4Addr>,
+    /// MAC address (e.g. `aa:bb:cc:dd:ee:ff`) to fixed address mappings.
+    pub reservations: std::collections::HashMap<String, Ipv4Addr>,
+    /// Only hand out addresses that have a reservation for the client MAC.
+    pub allow_only_reserved_leases: bool,
+    /// Publish A/PTR records for acknowledged leases.
+    pub dns_updates: bool,
+    pub dns_ttl: u32,
+    /// Forward zone for dynamic records; defaults to `domain_name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_zone: Option<String>,
+}
+
+impl Default for DhcpScopeConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            bind: SocketAddr::from(([0, 0, 0, 0], 67)),
+            starting_address: Ipv4Addr::UNSPECIFIED,
+            ending_address: Ipv4Addr::UNSPECIFIED,
+            subnet_mask: Ipv4Addr::UNSPECIFIED,
+            lease_time_secs: 86_400,
+            domain_name: None,
+            dns_servers: Vec::new(),
+            router: None,
+            server_address: None,
+            domain_search_list: Vec::new(),
+            exclusions: Vec::new(),
+            reservations: std::collections::HashMap::new(),
+            allow_only_reserved_leases: false,
+            dns_updates: true,
+            dns_ttl: 900,
+            dns_zone: None,
+        }
+    }
+}
+
+impl DhcpScopeConfig {
+    /// Check invariants that serde cannot express.
+    pub fn validate(&self) -> Result<()> {
+        if self.bind.port() == 0 {
+            return Err(Error::Config(format!(
+                "dhcp scope {:?}: bind port must be greater than zero",
+                self.name
+            )));
+        }
+        if self.starting_address > self.ending_address {
+            return Err(Error::Config(format!(
+                "dhcp scope {:?}: starting_address {} must not be greater than ending_address {}",
+                self.name, self.starting_address, self.ending_address
+            )));
+        }
+        if self.subnet_mask == Ipv4Addr::UNSPECIFIED {
+            return Err(Error::Config(format!(
+                "dhcp scope {:?}: subnet_mask must not be 0.0.0.0",
+                self.name
+            )));
+        }
+        for (mac, address) in &self.reservations {
+            if crate::dhcp::parse_mac(mac).is_none() {
+                return Err(Error::Config(format!(
+                    "dhcp scope {:?}: invalid reservation MAC address {mac:?}",
+                    self.name
+                )));
+            }
+            if !(self.starting_address..=self.ending_address).contains(address) {
+                return Err(Error::Config(format!(
+                    "dhcp scope {:?}: reservation {address} for {mac} is outside {}..{}",
+                    self.name, self.starting_address, self.ending_address
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn env_str(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.trim().is_empty())
 }
@@ -532,6 +749,85 @@ mod tests {
         assert!(config.validate().is_err());
         config.recursion.network_acl = vec!["127.0.0.1".into()];
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn serve_stale_defaults_and_bounds() {
+        let config = Config::default();
+        assert!(config.cache.serve_stale);
+        assert_eq!(config.cache.serve_stale_ttl_secs, 259_200);
+        assert_eq!(config.cache.serve_stale_answer_ttl_secs, 30);
+        assert_eq!(config.cache.serve_stale_reset_ttl_secs, 30);
+        assert_eq!(config.cache.serve_stale_max_wait_ms, 1800);
+        assert!(config.cache.prefetch_enabled);
+        assert_eq!(config.cache.prefetch_eligibility_secs, 2);
+        assert_eq!(config.cache.prefetch_trigger_secs, 9);
+
+        let mut config = Config::default();
+        config.cache.serve_stale_ttl_secs = 604_801;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.cache.serve_stale_reset_ttl_secs = 9;
+        assert!(config.validate().is_err());
+        config.cache.serve_stale_reset_ttl_secs = 901;
+        assert!(config.validate().is_err());
+        config.cache.serve_stale_reset_ttl_secs = 900;
+        config.validate().unwrap();
+
+        let mut config = Config::default();
+        config.cache.serve_stale_max_wait_ms = 10_001;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn qpm_defaults_and_validation() {
+        let config = Config::default();
+        assert!(config.server.qpm_enabled);
+        assert!(config.server.qpm_limits.is_empty());
+        assert!(config.server.qpm_bypass.is_empty());
+        assert_eq!(config.server.qpm_sample_minutes, 5);
+
+        let mut config = Config::default();
+        config.server.qpm_limits = vec![QpmLimitConfig {
+            network: "not-a-network".into(),
+            udp_per_min: 1,
+            tcp_per_min: 1,
+        }];
+        assert!(config.validate().is_err());
+        config.server.qpm_limits = vec![QpmLimitConfig {
+            network: "10.0.0.0/8".into(),
+            udp_per_min: 1,
+            tcp_per_min: 1,
+        }];
+        config.validate().unwrap();
+
+        let mut config = Config::default();
+        config.server.qpm_bypass = vec!["nope".into()];
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.server.qpm_sample_minutes = 0;
+        assert!(config.validate().is_err());
+        config.server.qpm_sample_minutes = 61;
+        assert!(config.validate().is_err());
+        config.server.qpm_sample_minutes = 60;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_qpm_limit_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [[server.qpm_limits]]
+            network = "10.0.0.0/8"
+            udp_per_min = 600
+            tcp_per_min = 300
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.server.qpm_limits.len(), 1);
+        assert_eq!(config.server.qpm_limits[0].tcp_per_min, 300);
     }
 
     #[test]

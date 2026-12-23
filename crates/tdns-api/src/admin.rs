@@ -1,14 +1,18 @@
-//! Authenticated administration routes: auth, cache, blocklist and resolver.
+//! Authenticated administration routes: auth, users, cache, blocklist and
+//! resolver.
 
 use std::str::FromStr;
 
 use axum::{
     Json,
-    extract::{Extension, Query, State},
+    extract::{Extension, Path, Query, State},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tdns_core::blocklist::BlocklistStats;
+use tdns_core::{
+    auth::{Permissions, Principal, Section},
+    blocklist::BlocklistStats,
+};
 use tdns_proto::{
     dns::{Message, Query as DnsQuery, Record, RecordType},
     message::RequestView,
@@ -17,7 +21,7 @@ use tdns_proto::{
 use crate::{
     ApiState,
     error::ApiError,
-    request::{ApiJson, AuthToken, ClientIp},
+    request::{ApiJson, AuthToken, ClientIp, require},
     util::{parse_name, rcode_label},
 };
 
@@ -31,13 +35,21 @@ pub async fn logout(
 }
 
 /// `POST /api/auth/token` - replaces any existing API token.
-pub async fn create_token(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+pub async fn create_token(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
     let token = state.control().auth().rotate_api_token()?;
     Ok(Json(json!({ "token": token })))
 }
 
 /// `DELETE /api/auth/token`
-pub async fn revoke_token(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+pub async fn revoke_token(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
     state.control().auth().revoke_api_token()?;
     Ok(Json(json!({ "status": "ok" })))
 }
@@ -46,39 +58,154 @@ pub async fn revoke_token(State(state): State<ApiState>) -> Result<Json<Value>, 
 pub struct PasswordChange {
     current_password: String,
     new_password: String,
+    /// Target account for an administrative reset; defaults to the caller.
+    #[serde(default)]
+    username: Option<String>,
 }
 
 /// `POST /api/auth/password`
+///
+/// A user may always change their own password (after proving the current
+/// one); changing somebody else's needs Administration access.
 pub async fn change_password(
     State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
     ApiJson(body): ApiJson<PasswordChange>,
 ) -> Result<Json<Value>, ApiError> {
-    if !state
-        .control()
-        .auth()
-        .verify_password(&body.current_password)
-    {
+    let auth = state.control().auth();
+    let target = body
+        .username
+        .as_deref()
+        .map(|username| username.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| principal.username().to_owned());
+    let is_self = target == principal.username();
+
+    if !is_self {
+        require(&principal, Section::Administration, Permissions::MODIFY)?;
+    }
+    // Self-service changes must prove the current password; administrators
+    // resetting another account do not need it.
+    if is_self && !auth.verify_user_password(&target, &body.current_password) {
         return Err(ApiError::unauthorized("invalid current password"));
     }
-    state.control().auth().set_password(&body.new_password)?;
+    auth.set_user_password(&target, &body.new_password)?;
     Ok(Json(json!({ "status": "ok" })))
 }
 
+/// `GET /api/users`
+pub async fn list_users(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    Ok(Json(json!({ "users": state.control().auth().users() })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUser {
+    username: String,
+    password: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    disabled: bool,
+}
+
+/// `POST /api/users`
+pub async fn create_user(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(body): ApiJson<CreateUser>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let user = state.control().auth().create_user(
+        &body.username,
+        &body.password,
+        &body.groups,
+        body.disabled,
+    )?;
+    Ok(Json(json!(user)))
+}
+
+/// `DELETE /api/users/{username}`
+pub async fn delete_user(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(username): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    state
+        .control()
+        .auth()
+        .delete_user(&username, principal.username())?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewPassword {
+    password: String,
+}
+
+/// `POST /api/users/{username}/password` - administrative reset.
+pub async fn set_user_password(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(username): Path<String>,
+    ApiJson(body): ApiJson<NewPassword>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    state
+        .control()
+        .auth()
+        .set_user_password(&username, &body.password)?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GroupChange {
+    groups: Vec<String>,
+}
+
+/// `POST /api/users/{username}/groups`
+pub async fn set_user_groups(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(username): Path<String>,
+    ApiJson(body): ApiJson<GroupChange>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let user = state
+        .control()
+        .auth()
+        .set_user_groups(&username, &body.groups)?;
+    Ok(Json(json!(user)))
+}
+
 /// `POST /api/cache/flush`
-pub async fn flush_cache(State(state): State<ApiState>) -> Json<Value> {
+pub async fn flush_cache(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Cache, Permissions::MODIFY)?;
     state.control().cache().flush().await;
-    Json(json!({ "status": "ok" }))
+    Ok(Json(json!({ "status": "ok" })))
 }
 
 /// `GET /api/blocklist`
-pub async fn blocklist(State(state): State<ApiState>) -> Json<BlocklistStats> {
-    Json(state.control().blocklist().stats())
+pub async fn blocklist(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<BlocklistStats>, ApiError> {
+    require(&principal, Section::Blocked, Permissions::VIEW)?;
+    Ok(Json(state.control().blocklist().stats()))
 }
 
 /// `POST /api/blocklist/reload`
 pub async fn reload_blocklist(
     State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
 ) -> Result<Json<BlocklistStats>, ApiError> {
+    require(&principal, Section::Blocked, Permissions::MODIFY)?;
     Ok(Json(state.control().reload_blocklist().await?))
 }
 
@@ -92,9 +219,11 @@ pub struct ResolveParams {
 /// `GET /api/dnsClient/resolve?name=example.com&type=A`
 pub async fn resolve(
     State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
     ClientIp(ip): ClientIp,
     Query(params): Query<ResolveParams>,
 ) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::DnsClient, Permissions::VIEW)?;
     let name = parse_name(params.name.as_deref().unwrap_or_default())?;
     let record_type = match params.record_type.as_deref().map(str::trim) {
         None | Some("") => RecordType::A,

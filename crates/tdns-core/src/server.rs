@@ -29,6 +29,7 @@ use crate::{
     config::Config,
     control::ServerControl,
     error::{Error, Result},
+    ratelimit::{QpmDecision, QueryClass},
 };
 
 /// A bound DNS server, ready to run.
@@ -273,7 +274,7 @@ async fn udp_loop(control: Arc<ServerControl>, socket: Arc<UdpSocket>) -> Result
         let control = Arc::clone(&control);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(response) =
+            if let Some(PacketOutcome::Response(response)) =
                 handle_packet(&control, &packet, peer.ip(), Transport::Udp).await
                 && let Err(error) = socket.send_to(&response, peer).await
             {
@@ -365,7 +366,9 @@ async fn handle_tcp_stream(
             return Ok(());
         }
 
-        if let Some(response) = handle_packet(&control, &payload, peer.ip(), Transport::Tcp).await {
+        if let Some(PacketOutcome::Response(response)) =
+            handle_packet(&control, &payload, peer.ip(), Transport::Tcp).await
+        {
             timeout(idle, stream.write_all(&wire::tcp_frame(&response)?))
                 .await
                 .map_err(|_| Error::internal("TCP write timed out"))??;
@@ -376,14 +379,23 @@ async fn handle_tcp_stream(
     }
 }
 
-/// Handle a single DNS message. Returns `None` when the input is malformed or
-/// is not a query and should be silently dropped.
+/// Outcome of handling one DNS packet.
+pub enum PacketOutcome {
+    /// A DNS response to send back on the DNS transport.
+    Response(Vec<u8>),
+    /// The client is over its QPM budget. DoH maps this to HTTP 429; the
+    /// DNS transports never receive it (they get a TC answer or nothing).
+    RateLimited,
+}
+
+/// Handle a single DNS message. Returns `None` when the input is malformed,
+/// is not a query, or should be silently dropped (QPM drop/refuse).
 pub async fn handle_packet(
     control: &ServerControl,
     packet: &[u8],
     peer: IpAddr,
     transport: Transport,
-) -> Option<Vec<u8>> {
+) -> Option<PacketOutcome> {
     let message = match wire::decode(packet) {
         Ok(message) => message,
         Err(error) => {
@@ -396,16 +408,52 @@ pub async fn handle_packet(
         return None;
     }
 
-    let response = match RequestView::new(&message) {
-        Ok(request) => control.resolve(&request, peer).await,
-        Err(error) => {
-            debug!(%error, "invalid DNS request");
-            tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::FormErr)
-                .with_max_payload(control.config().server.max_udp_payload)
-                .message()
+    // Rate limit before any real work is done. Zone transfers take a
+    // separate path and are not covered in v1.
+    let class = match transport {
+        Transport::Udp => QueryClass::Udp,
+        Transport::Tcp => QueryClass::Tcp,
+        Transport::Doh => QueryClass::Doh,
+    };
+    let response = match control.qpm().check(peer, class) {
+        QpmDecision::Allow => match RequestView::new(&message) {
+            Ok(request) => control.resolve_transport(&request, peer, transport).await,
+            Err(error) => {
+                debug!(%error, "invalid DNS request");
+                tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::FormErr)
+                    .with_max_payload(control.config().server.max_udp_payload)
+                    .message()
+            }
+        },
+        QpmDecision::SlipTc => {
+            control.stats().record_qpm_limited();
+            let mut response =
+                tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::NoError)
+                    .with_max_payload(control.config().server.max_udp_payload)
+                    .message();
+            response.metadata.truncation = true;
+            response
+        }
+        QpmDecision::Drop | QpmDecision::RefuseTcp => {
+            control.stats().record_qpm_limited();
+            // v1 sends no response for refused TCP queries; the client times
+            // out or falls back.
+            return None;
+        }
+        QpmDecision::TooManyRequests => {
+            control.stats().record_qpm_limited();
+            return Some(PacketOutcome::RateLimited);
         }
     };
+    encode_response(control, &response, transport)
+}
 
+/// Encode `response` for `transport`, truncating to the negotiated payload.
+fn encode_response(
+    control: &ServerControl,
+    response: &Message,
+    transport: Transport,
+) -> Option<PacketOutcome> {
     // Use the payload size negotiated with this client (EDNS or 512), never
     // more than we are willing to receive. This bounds amplification.
     let server_max = control.config().server.max_udp_payload;
@@ -416,8 +464,8 @@ pub async fn handle_packet(
         .unwrap_or(512)
         .min(server_max);
 
-    match encode_truncated(&response, transport, negotiated) {
-        Ok(bytes) => Some(bytes),
+    match encode_truncated(response, transport, negotiated) {
+        Ok(bytes) => Some(PacketOutcome::Response(bytes)),
         Err(error) => {
             error!(%error, "cannot encode DNS response");
             None

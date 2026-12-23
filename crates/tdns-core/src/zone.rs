@@ -10,6 +10,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use hickory_proto::{
+    dnssec::rdata::DNSSECRData,
     op::ResponseCode,
     rr::{DNSClass, Name, RData, Record, RecordType},
     serialize::txt::Parser,
@@ -17,7 +18,10 @@ use hickory_proto::{
 use sha2::{Digest, Sha256};
 use tdns_proto::name::NameExt;
 
-use crate::error::{Error, Result};
+use crate::{
+    dnssec::{DnssecAlgorithm, DnssecStatus, SigningOverlay},
+    error::{Error, Result},
+};
 
 /// Zone role. Forwarder/stub/secondary zones are on the roadmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,8 @@ pub struct ZoneInfo {
     pub record_count: usize,
     pub serial: u32,
     pub file: PathBuf,
+    /// `"unsigned"` or `"signed-nsec-<algorithm>"`.
+    pub dnssec_status: String,
 }
 
 /// Outcome of loading a zone directory.
@@ -60,16 +66,19 @@ pub struct ZoneAnswer {
     pub additionals: Vec<Record>,
 }
 
+/// In-memory contents of one zone. Visible to `crate::dnssec`, which signs a
+/// snapshot without ever modifying it.
 #[derive(Debug, Clone, Default)]
-struct ZoneData {
-    records: HashMap<Name, HashMap<RecordType, Vec<Record>>>,
-    existing: HashSet<Name>,
-    soa: Option<Record>,
-    serial: u32,
+pub(crate) struct ZoneData {
+    pub(crate) records: HashMap<Name, HashMap<RecordType, Vec<Record>>>,
+    /// Every existing name: record owners plus empty non-terminals.
+    pub(crate) existing: HashSet<Name>,
+    pub(crate) soa: Option<Record>,
+    pub(crate) serial: u32,
 }
 
 impl ZoneData {
-    fn insert(&mut self, record: Record) {
+    pub(crate) fn insert(&mut self, record: Record) {
         let owner = record.name.canonical();
         let record_type = record.record_type();
         if record_type == RecordType::SOA
@@ -90,7 +99,7 @@ impl ZoneData {
         set.push(record);
     }
 
-    fn rebuild_existing(&mut self, origin: &Name) {
+    pub(crate) fn rebuild_existing(&mut self, origin: &Name) {
         let mut existing = HashSet::new();
         for owner in self.records.keys() {
             let mut name = owner.clone();
@@ -126,7 +135,7 @@ impl ZoneData {
         records
     }
 
-    fn soa(&self) -> Option<&Record> {
+    pub(crate) fn soa(&self) -> Option<&Record> {
         self.soa.as_ref()
     }
 
@@ -158,7 +167,7 @@ impl ZoneData {
         Ok(serial)
     }
 
-    fn validate(&self, origin: &Name) -> Result<()> {
+    pub(crate) fn validate(&self, origin: &Name) -> Result<()> {
         let origin = origin.canonical();
         let soas = self
             .rrset(&origin, RecordType::SOA)
@@ -225,6 +234,10 @@ pub struct Zone {
     kind: ZoneKind,
     file: PathBuf,
     data: ArcSwap<ZoneData>,
+    /// DNSSEC records (DNSKEY, RRSIG, NSEC) generated from `data` and the keys
+    /// on disk. Kept separate so the unsigned zone file stays the source of
+    /// truth; `None` when the zone is unsigned.
+    signing: ArcSwap<Option<Arc<SigningOverlay>>>,
     write_lock: Mutex<()>,
 }
 
@@ -254,6 +267,7 @@ impl Zone {
             kind,
             file,
             data: ArcSwap::from_pointee(data),
+            signing: ArcSwap::from_pointee(None),
             write_lock: Mutex::new(()),
         })
     }
@@ -303,6 +317,19 @@ impl Zone {
                 .sum(),
             serial: data.serial,
             file: self.file.clone(),
+            dnssec_status: match self.signing().as_deref() {
+                Some(overlay) => format!("signed-nsec-{}", overlay.algorithm()),
+                None => "unsigned".to_owned(),
+            },
+        }
+    }
+
+    /// Snapshot of the signing overlay, if the zone is signed.
+    fn signing(&self) -> Option<Arc<SigningOverlay>> {
+        let current = self.signing.load_full();
+        match &*current {
+            Some(overlay) => Some(Arc::clone(overlay)),
+            None => None,
         }
     }
 
@@ -338,7 +365,7 @@ impl Zone {
             if let Some(answer) = self.answer_at(&data, &qname, &qname, qtype, dnssec_ok, false) {
                 return answer;
             }
-            return self.negative(&data, ResponseCode::NoError, dnssec_ok);
+            return self.negative(&data, &qname, ResponseCode::NoError, dnssec_ok);
         }
 
         // Wildcard: source of synthesis is *.<closest encloser>.
@@ -357,10 +384,10 @@ impl Zone {
             }
             // The wildcard node exists but has no record of this type: this is
             // NODATA, not NXDOMAIN (RFC 4592).
-            return self.negative(&data, ResponseCode::NoError, dnssec_ok);
+            return self.negative(&data, &qname, ResponseCode::NoError, dnssec_ok);
         }
 
-        self.negative(&data, ResponseCode::NXDomain, dnssec_ok)
+        self.negative(&data, &qname, ResponseCode::NXDomain, dnssec_ok)
     }
 
     fn query_apex(&self, data: &ZoneData, qtype: RecordType, dnssec_ok: bool) -> ZoneAnswer {
@@ -369,7 +396,7 @@ impl Zone {
         {
             return answer;
         }
-        self.negative(data, ResponseCode::NoError, dnssec_ok)
+        self.negative(data, &self.origin, ResponseCode::NoError, dnssec_ok)
     }
 
     fn query_ds(&self, data: &ZoneData, qname: &Name, dnssec_ok: bool) -> ZoneAnswer {
@@ -378,13 +405,30 @@ impl Zone {
             authoritative: true,
             ..ZoneAnswer::default()
         };
+        let signing = self.signing();
         if let Some(ds) = data.rrset(qname, RecordType::DS) {
             answer.answers.extend(ds.iter().cloned());
             if dnssec_ok {
-                self.push_rrsigs(data, qname, qname, &mut answer.answers);
+                self.push_rrsigs(
+                    data,
+                    signing.as_deref(),
+                    qname,
+                    qname,
+                    Some(RecordType::DS),
+                    &mut answer.answers,
+                );
             }
         } else {
             self.push_soa(data, dnssec_ok, &mut answer.authorities);
+            if dnssec_ok {
+                self.push_nsec(
+                    data,
+                    signing.as_deref(),
+                    qname,
+                    true,
+                    &mut answer.authorities,
+                );
+            }
         }
         answer
     }
@@ -403,10 +447,28 @@ impl Zone {
         };
         answer.authorities.extend(ns.iter().cloned());
         if dnssec_ok {
-            self.push_rrsigs(data, delegation, delegation, &mut answer.authorities);
+            let signing = self.signing();
+            // The delegation NS RRset belongs to the child and is not signed
+            // by the parent; only the DS (or its authenticated denial) is
+            // authoritative here.
             if let Some(ds) = data.rrset(delegation, RecordType::DS) {
                 answer.authorities.extend(ds.iter().cloned());
-                self.push_rrsigs(data, delegation, delegation, &mut answer.authorities);
+                self.push_rrsigs(
+                    data,
+                    signing.as_deref(),
+                    delegation,
+                    delegation,
+                    Some(RecordType::DS),
+                    &mut answer.authorities,
+                );
+            } else {
+                self.push_nsec(
+                    data,
+                    signing.as_deref(),
+                    delegation,
+                    true,
+                    &mut answer.authorities,
+                );
             }
         }
         for target in ns.iter().filter_map(ns_target) {
@@ -427,7 +489,7 @@ impl Zone {
         wildcard: bool,
     ) -> Option<ZoneAnswer> {
         let lookup = lookup.canonical();
-        let rrsets = data.records.get(&lookup)?;
+        let signing = self.signing();
         let owner = |record: &Record| {
             if wildcard {
                 Record::from_rdata(response_name.clone(), record.ttl, record.data.clone())
@@ -436,56 +498,109 @@ impl Zone {
             }
         };
 
-        if qtype != RecordType::CNAME
-            && qtype != RecordType::ANY
-            && let Some(cnames) = rrsets.get(&RecordType::CNAME)
-        {
-            return Some(self.chase_cname(
-                data,
-                &lookup,
-                response_name,
-                cnames,
-                qtype,
-                dnssec_ok,
-                wildcard,
-            ));
-        }
-
         let mut answer = ZoneAnswer {
             rcode: ResponseCode::NoError,
             authoritative: true,
             ..ZoneAnswer::default()
         };
 
-        if qtype == RecordType::ANY {
-            for records in rrsets.values() {
-                for record in records {
-                    if dnssec_ok || !record.record_type().is_dnssec() {
-                        answer.answers.push(owner(record));
+        if let Some(rrsets) = data.records.get(&lookup) {
+            if qtype != RecordType::CNAME
+                && qtype != RecordType::ANY
+                && let Some(cnames) = rrsets.get(&RecordType::CNAME)
+            {
+                return Some(self.chase_cname(
+                    data,
+                    &lookup,
+                    response_name,
+                    cnames,
+                    qtype,
+                    dnssec_ok,
+                    wildcard,
+                ));
+            }
+
+            if qtype == RecordType::ANY {
+                for records in rrsets.values() {
+                    for record in records {
+                        if dnssec_ok || !record.record_type().is_dnssec() {
+                            answer.answers.push(owner(record));
+                        }
                     }
                 }
+                if dnssec_ok {
+                    if let Some(signing) = &signing {
+                        answer.answers.extend(
+                            signing
+                                .records_at(&lookup)
+                                .filter(|record| record.record_type() != RecordType::RRSIG)
+                                .map(owner),
+                        );
+                    }
+                    self.push_rrsigs(
+                        data,
+                        signing.as_deref(),
+                        &lookup,
+                        response_name,
+                        None,
+                        &mut answer.answers,
+                    );
+                }
+                return Some(answer);
             }
-            if dnssec_ok {
-                self.push_rrsigs(data, &lookup, response_name, &mut answer.answers);
+
+            if let Some(records) = rrsets.get(&qtype) {
+                answer.answers.extend(records.iter().map(owner));
+                if dnssec_ok {
+                    self.push_rrsigs(
+                        data,
+                        signing.as_deref(),
+                        &lookup,
+                        response_name,
+                        Some(qtype),
+                        &mut answer.answers,
+                    );
+                }
+                // Additional-section processing for NS/MX/SRV answers.
+                if matches!(qtype, RecordType::NS | RecordType::MX | RecordType::SRV) {
+                    for target in records.iter().filter_map(|record| match &record.data {
+                        RData::NS(ns) => Some(ns.0.clone()),
+                        RData::MX(mx) => Some(mx.exchange.clone()),
+                        RData::SRV(srv) => Some(srv.target.clone()),
+                        _ => None,
+                    }) {
+                        self.push_glue(data, &target, &mut answer.additionals);
+                    }
+                }
+                return Some(answer);
             }
-            return Some(answer);
         }
 
-        let records = rrsets.get(&qtype)?;
-        answer.answers.extend(records.iter().map(owner));
-        if dnssec_ok {
-            self.push_rrsigs(data, &lookup, response_name, &mut answer.answers);
+        // DNSSEC RRsets (DNSKEY, NSEC, RRSIG) are only kept in the signing
+        // overlay, never in ZoneData.
+        let signing = signing.as_deref()?;
+        if !qtype.is_dnssec() {
+            return None;
         }
-        // Additional-section processing for NS/MX/SRV answers.
-        if matches!(qtype, RecordType::NS | RecordType::MX | RecordType::SRV) {
-            for target in records.iter().filter_map(|record| match &record.data {
-                RData::NS(ns) => Some(ns.0.clone()),
-                RData::MX(mx) => Some(mx.exchange.clone()),
-                RData::SRV(srv) => Some(srv.target.clone()),
-                _ => None,
-            }) {
-                self.push_glue(data, &target, &mut answer.additionals);
+        let mut found = false;
+        for record in signing.records_at(&lookup) {
+            if record.record_type() == qtype {
+                found = true;
+                answer.answers.push(owner(record));
             }
+        }
+        if !found {
+            return None;
+        }
+        if dnssec_ok && qtype != RecordType::RRSIG {
+            self.push_rrsigs(
+                data,
+                Some(signing),
+                &lookup,
+                response_name,
+                Some(qtype),
+                &mut answer.answers,
+            );
         }
         Some(answer)
     }
@@ -506,6 +621,7 @@ impl Zone {
             authoritative: true,
             ..ZoneAnswer::default()
         };
+        let signing = self.signing();
         let mut current = start.canonical();
         let mut owner = start_owner.clone();
         let mut first = true;
@@ -534,7 +650,14 @@ impl Zone {
                 ));
             }
             if dnssec_ok {
-                self.push_rrsigs(data, &current, &owner, &mut answer.answers);
+                self.push_rrsigs(
+                    data,
+                    signing.as_deref(),
+                    &current,
+                    &owner,
+                    Some(RecordType::CNAME),
+                    &mut answer.answers,
+                );
                 let _ = wildcard;
             }
             let Some(target) = records.first().and_then(cname_target) else {
@@ -548,7 +671,14 @@ impl Zone {
                 if let Some(records) = rrsets.get(&qtype) {
                     answer.answers.extend(records.iter().cloned());
                     if dnssec_ok {
-                        self.push_rrsigs(data, &target, &target, &mut answer.answers);
+                        self.push_rrsigs(
+                            data,
+                            signing.as_deref(),
+                            &target,
+                            &target,
+                            Some(qtype),
+                            &mut answer.answers,
+                        );
                     }
                     return answer;
                 }
@@ -570,13 +700,35 @@ impl Zone {
         answer
     }
 
-    fn negative(&self, data: &ZoneData, rcode: ResponseCode, dnssec_ok: bool) -> ZoneAnswer {
+    fn negative(
+        &self,
+        data: &ZoneData,
+        qname: &Name,
+        rcode: ResponseCode,
+        dnssec_ok: bool,
+    ) -> ZoneAnswer {
         let mut answer = ZoneAnswer {
             rcode,
             authoritative: true,
             ..ZoneAnswer::default()
         };
         self.push_soa(data, dnssec_ok, &mut answer.authorities);
+        if dnssec_ok {
+            let signing = self.signing();
+            // NODATA at an existing name is proven by that name's NSEC; a
+            // non-existent name (NXDOMAIN or wildcard NODATA) by the NSEC
+            // covering it.
+            // TODO: also emit the closest-encloser and wildcard NSECs for
+            // wildcard answers (RFC 4035 §3.1.3.3); v1 emits the covering NSEC.
+            let exact = rcode != ResponseCode::NXDomain && data.existing.contains(qname);
+            self.push_nsec(
+                data,
+                signing.as_deref(),
+                qname,
+                exact,
+                &mut answer.authorities,
+            );
+        }
         answer
     }
 
@@ -584,17 +736,81 @@ impl Zone {
         if let Some(soa) = data.soa() {
             out.push(soa.clone());
             if dnssec_ok {
-                self.push_rrsigs(data, &self.origin, &self.origin, out);
+                self.push_rrsigs(
+                    data,
+                    self.signing().as_deref(),
+                    &self.origin,
+                    &self.origin,
+                    Some(RecordType::SOA),
+                    out,
+                );
             }
         }
     }
 
-    fn push_rrsigs(&self, data: &ZoneData, lookup: &Name, owner: &Name, out: &mut Vec<Record>) {
+    /// Push the NSEC (and its RRSIG) proving `name`: the exact NSEC when
+    /// `exact`, otherwise the NSEC covering it.
+    fn push_nsec(
+        &self,
+        data: &ZoneData,
+        signing: Option<&SigningOverlay>,
+        name: &Name,
+        exact: bool,
+        out: &mut Vec<Record>,
+    ) {
+        let Some(signing) = signing else {
+            return;
+        };
+        let nsec = if exact {
+            signing.nsec_at(name)
+        } else {
+            signing.covering_nsec(name)
+        };
+        let Some(nsec) = nsec.cloned() else {
+            return;
+        };
+        let owner = nsec.name.clone();
+        out.push(nsec);
+        self.push_rrsigs(
+            data,
+            Some(signing),
+            &owner,
+            &owner,
+            Some(RecordType::NSEC),
+            out,
+        );
+    }
+
+    /// Push RRSIGs for `lookup` from zone data and the signing overlay,
+    /// optionally only those covering `covered`.
+    fn push_rrsigs(
+        &self,
+        data: &ZoneData,
+        signing: Option<&SigningOverlay>,
+        lookup: &Name,
+        owner: &Name,
+        covered: Option<RecordType>,
+        out: &mut Vec<Record>,
+    ) {
+        let wanted = |record: &Record| {
+            record.record_type() == RecordType::RRSIG
+                && covered.is_none_or(|covered| rrsig_covers(record, covered))
+        };
         if let Some(sigs) = data.rrset(lookup, RecordType::RRSIG) {
             out.extend(
-                sigs.iter().map(|record| {
+                sigs.iter().filter(|record| wanted(record)).map(|record| {
                     Record::from_rdata(owner.clone(), record.ttl, record.data.clone())
                 }),
+            );
+        }
+        if let Some(signing) = signing {
+            out.extend(
+                signing
+                    .records_at(lookup)
+                    .filter(|record| wanted(record))
+                    .map(|record| {
+                        Record::from_rdata(owner.clone(), record.ttl, record.data.clone())
+                    }),
             );
         }
     }
@@ -642,8 +858,29 @@ impl Zone {
         next.validate(&self.origin)?;
         next.bump_serial(&self.origin)?;
         self.save(&next)?;
+        self.resign(&next);
         self.data.store(Arc::new(next));
         Ok(())
+    }
+
+    /// Regenerate the signing overlay from freshly committed zone data.
+    /// A failure leaves the zone unsigned instead of serving stale signatures.
+    fn resign(&self, data: &ZoneData) {
+        let current = self.signing.load_full();
+        let Some(overlay) = current.as_ref() else {
+            return;
+        };
+        match crate::dnssec::sign_zone(&self.origin, data, overlay.keys(), unix_serial()) {
+            Ok(overlay) => self.signing.store(Arc::new(Some(Arc::new(overlay)))),
+            Err(error) => {
+                tracing::error!(
+                    zone = %self.origin,
+                    %error,
+                    "re-signing failed; zone is now served unsigned"
+                );
+                self.signing.store(Arc::new(None));
+            }
+        }
     }
 
     fn save(&self, data: &ZoneData) -> Result<()> {
@@ -756,11 +993,44 @@ impl ZoneStore {
             }
         }
 
+        // Zones whose keys are on disk are signed again, synchronously.
+        // Signing failures never fail the reload: the zone is served unsigned.
+        for zone in parsed.values() {
+            self.resign_loaded(zone);
+        }
         *self
             .zones
             .write()
             .map_err(|_| Error::zone("zone map lock poisoned"))? = parsed;
         Ok(report)
+    }
+
+    /// Re-sign a freshly loaded zone from its on-disk keys, if any.
+    fn resign_loaded(&self, zone: &Zone) {
+        let key_dir = crate::dnssec::key_dir(&self.dir, &zone.origin);
+        if !key_dir.exists() {
+            return;
+        }
+        let keys = match crate::dnssec::load_keys(&key_dir, &zone.origin) {
+            Ok(Some(keys)) => keys,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!(
+                    zone = %zone.origin,
+                    %error,
+                    "cannot load DNSSEC keys; serving zone unsigned"
+                );
+                return;
+            }
+        };
+        match crate::dnssec::sign_zone(&zone.origin, &zone.data.load_full(), &keys, unix_serial()) {
+            Ok(overlay) => zone.signing.store(Arc::new(Some(Arc::new(overlay)))),
+            Err(error) => tracing::error!(
+                zone = %zone.origin,
+                %error,
+                "cannot sign loaded zone; serving it unsigned"
+            ),
+        }
     }
 
     pub fn list(&self) -> Vec<ZoneInfo> {
@@ -841,6 +1111,9 @@ impl ZoneStore {
                 if zone.file.parent() == Some(self.dir.as_path()) && zone.file.exists() {
                     fs::remove_file(&zone.file)?;
                 }
+                // Drop the keys too: otherwise recreating a zone with the same
+                // origin would silently be signed with the old keys.
+                remove_dir_if_exists(&crate::dnssec::key_dir(&self.dir, &zone.origin))?;
                 Ok(true)
             }
             None => Ok(false),
@@ -1006,8 +1279,75 @@ impl ZoneStore {
         })
     }
 
+    /// Sign `origin` with `algorithm`, generating and persisting keys on first
+    /// use. Signing again with the same algorithm reuses the existing keys.
+    pub fn sign_zone(&self, origin: &Name, algorithm: DnssecAlgorithm) -> Result<DnssecStatus> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        let zone = self
+            .find_zone(origin)
+            .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        let key_dir = crate::dnssec::key_dir(&self.dir, &zone.origin);
+        let keys = match crate::dnssec::load_keys(&key_dir, &zone.origin)? {
+            Some(keys) => {
+                if keys.algorithm() != algorithm {
+                    return Err(Error::zone(format!(
+                        "zone {} is already signed with {}; make it unsigned first",
+                        zone.origin,
+                        keys.algorithm()
+                    )));
+                }
+                keys
+            }
+            None => crate::dnssec::create_keys(&key_dir, &zone.origin, algorithm)?,
+        };
+        let data = zone.data.load_full();
+        let overlay = crate::dnssec::sign_zone(&zone.origin, &data, &keys, unix_serial())?;
+        let status = overlay.status();
+        zone.signing.store(Arc::new(Some(Arc::new(overlay))));
+        Ok(status)
+    }
+
+    /// Remove the signing overlay and destroy the zone's keys on disk.
+    ///
+    /// The keys are deleted, not archived: signatures can no longer be renewed
+    /// and validators treat the zone as bogus until it is signed again with new
+    /// keys (and the parent DS is updated).
+    pub fn unsigned_zone(&self, origin: &Name) -> Result<()> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        let zone = self
+            .find_zone(origin)
+            .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        zone.signing.store(Arc::new(None));
+        remove_dir_if_exists(&crate::dnssec::key_dir(&self.dir, &zone.origin))
+    }
+
+    /// Current DNSSEC state of `origin`.
+    pub fn dnssec_status(&self, origin: &Name) -> Result<DnssecStatus> {
+        let zone = self
+            .find_zone(origin)
+            .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        Ok(match zone.signing().as_deref() {
+            Some(overlay) => overlay.status(),
+            None => DnssecStatus::unsigned(),
+        })
+    }
+
     fn zone_path(&self, origin: &Name) -> PathBuf {
         self.dir.join(zone_file_name(origin))
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1052,6 +1392,13 @@ fn sort_records(records: &mut [Record]) {
             .then_with(|| u16::from(a.record_type()).cmp(&u16::from(b.record_type())))
             .then_with(|| a.data.to_string().cmp(&b.data.to_string()))
     });
+}
+
+fn rrsig_covers(record: &Record, covered: RecordType) -> bool {
+    matches!(
+        &record.data,
+        RData::DNSSEC(DNSSECRData::RRSIG(sig)) if sig.input().type_covered == covered
+    )
 }
 
 fn ns_target(record: &Record) -> Option<Name> {
@@ -1523,5 +1870,226 @@ b IN CNAME a
         .unwrap();
         let answer = lookup(&zone, "a.loop.example.", RecordType::A);
         assert!(!answer.answers.is_empty());
+    }
+
+    /// Verifies every RRSIG in `answer` against the zone's DNSKEY RRset.
+    fn assert_rrsigs_verify(zone: &Zone, answer: &ZoneAnswer) {
+        use hickory_proto::dnssec::{Verifier, rdata::DNSKEY};
+
+        let keys: Vec<DNSKEY> = zone
+            .query(zone.name(), RecordType::DNSKEY, true)
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::DNSSEC(DNSSECRData::DNSKEY(key)) => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!keys.is_empty(), "no DNSKEY to verify against");
+
+        let mut checked = 0;
+        for record in answer.answers.iter().chain(&answer.authorities) {
+            let RData::DNSSEC(DNSSECRData::RRSIG(sig)) = &record.data else {
+                continue;
+            };
+            let covered = sig.input().type_covered;
+            let owner = record.name.clone();
+            let rrset: Vec<Record> = answer
+                .answers
+                .iter()
+                .chain(&answer.authorities)
+                .filter(|candidate| candidate.name == owner && candidate.record_type() == covered)
+                .cloned()
+                .collect();
+            assert!(
+                !rrset.is_empty(),
+                "no RRset for RRSIG({covered}) at {owner}"
+            );
+            let key = keys
+                .iter()
+                .find(|key| key.calculate_key_tag().expect("tag") == sig.input().key_tag)
+                .expect("matching DNSKEY");
+            key.verify_rrsig(&owner, DNSClass::IN, sig, rrset.iter())
+                .unwrap_or_else(|error| panic!("RRSIG({covered}) at {owner} failed: {error}"));
+            checked += 1;
+        }
+        assert!(checked > 0, "no RRSIG checked");
+    }
+
+    #[test]
+    fn dnssec_sign_mutate_and_unsign() {
+        use crate::dnssec::DnssecAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+
+        let status = store.sign_zone(&origin, DnssecAlgorithm::Ed25519).unwrap();
+        assert_eq!(status.status, "signed-nsec");
+        assert_eq!(status.algorithm, Some(DnssecAlgorithm::Ed25519));
+
+        let zone = store.find_zone(&origin).unwrap();
+        let answer = zone.query(&origin, RecordType::DNSKEY, true);
+        assert_eq!(
+            answer
+                .answers
+                .iter()
+                .filter(|record| record.record_type() == RecordType::DNSKEY)
+                .count(),
+            2
+        );
+        assert_rrsigs_verify(&zone, &answer);
+
+        // Signed records never leak into the persisted zone file.
+        let exported = store.export(&origin).unwrap();
+        assert!(!exported.contains("DNSKEY"));
+        assert!(!exported.contains("RRSIG"));
+        assert!(!exported.contains("NSEC"));
+
+        // Signing again with the same algorithm reuses the keys.
+        let again = store.sign_zone(&origin, DnssecAlgorithm::Ed25519).unwrap();
+        assert_eq!(again.ksk_keytag, status.ksk_keytag);
+        // A different algorithm is refused while the old keys exist.
+        assert!(
+            store
+                .sign_zone(&origin, DnssecAlgorithm::EcdsaP256)
+                .is_err()
+        );
+
+        // A mutation re-signs: the new RRset has a valid RRSIG and the NSEC
+        // chain learns the new name.
+        store
+            .add_record(
+                &origin,
+                rr::a(name("api.example.com."), 60, "192.0.2.2".parse().unwrap()),
+            )
+            .unwrap();
+        let zone = store.find_zone(&origin).unwrap();
+        let answer = zone.query(&name("api.example.com."), RecordType::A, true);
+        assert!(
+            answer
+                .answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::RRSIG)
+        );
+        assert_rrsigs_verify(&zone, &answer);
+        let nsec = zone.query(&name("api.example.com."), RecordType::NSEC, true);
+        assert!(
+            nsec.answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::NSEC)
+        );
+
+        // NXDOMAIN carries the covering NSEC.
+        let missing = zone.query(&name("nope.example.com."), RecordType::A, true);
+        assert_eq!(missing.rcode, ResponseCode::NXDomain);
+        assert!(
+            missing
+                .authorities
+                .iter()
+                .any(|record| record.record_type() == RecordType::NSEC)
+        );
+        assert_rrsigs_verify(&zone, &missing);
+
+        store.unsigned_zone(&origin).unwrap();
+        let answer = store.query(&origin, RecordType::DNSKEY, true).unwrap();
+        assert!(
+            !answer
+                .answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::DNSKEY)
+        );
+        assert!(!crate::dnssec::key_dir(dir.path(), &origin).exists());
+    }
+
+    #[test]
+    fn dnssec_survives_reload() {
+        use crate::dnssec::DnssecAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        let status = store.sign_zone(&origin, DnssecAlgorithm::Ed25519).unwrap();
+        drop(store);
+
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.load_dir().unwrap();
+        let reloaded = store.dnssec_status(&origin).unwrap();
+        assert_eq!(reloaded.status, "signed-nsec");
+        assert_eq!(reloaded.ksk_keytag, status.ksk_keytag);
+        let answer = store.query(&origin, RecordType::DNSKEY, true).unwrap();
+        assert!(
+            answer
+                .answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::DNSKEY)
+        );
+    }
+
+    #[test]
+    fn dnssec_records_are_hidden_without_do() {
+        use crate::dnssec::DnssecAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.1".parse().unwrap()),
+            )
+            .unwrap();
+        store.sign_zone(&origin, DnssecAlgorithm::Ed25519).unwrap();
+
+        let answer = store
+            .query(&name("www.example.com."), RecordType::A, false)
+            .unwrap();
+        assert!(
+            answer
+                .answers
+                .iter()
+                .all(|record| !record.record_type().is_dnssec())
+        );
+        assert!(
+            answer
+                .authorities
+                .iter()
+                .all(|record| !record.record_type().is_dnssec())
+        );
+
+        // A DNSSEC qtype still returns its records, but no RRSIGs.
+        let answer = store.query(&origin, RecordType::DNSKEY, false).unwrap();
+        assert!(
+            answer
+                .answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::DNSKEY)
+        );
+        assert!(
+            answer
+                .answers
+                .iter()
+                .all(|record| record.record_type() != RecordType::RRSIG)
+        );
+
+        let answer = store
+            .query(&name("nope.example.com."), RecordType::A, false)
+            .unwrap();
+        assert_eq!(answer.rcode, ResponseCode::NXDomain);
+        assert!(
+            answer
+                .authorities
+                .iter()
+                .all(|record| !record.record_type().is_dnssec())
+        );
     }
 }

@@ -1,14 +1,18 @@
 //! Shared server state used by the DNS transports and the HTTP API.
 
 use std::{
+    collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use hickory_proto::rr::Name;
-use tdns_proto::{dns::Message, message::RequestView};
-use tokio::sync::Semaphore;
+use tdns_proto::{
+    dns::Message,
+    message::{RequestView, Transport},
+};
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -16,14 +20,115 @@ use crate::{
     acl::{NetworkAcl, is_private_address},
     auth::AuthService,
     blocklist::{BlockList, BlocklistStats},
-    cache::DnsCache,
+    cache::{CacheKey, DnsCache},
     config::{Config, RecursionMode},
     error::{Error, Result},
     forwarder::Forwarder,
+    ratelimit::RateLimiter,
     recursor::Recursor,
     stats::Stats,
     zone::ZoneStore,
 };
+
+/// Why a background cache refresh was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshReason {
+    /// The entry is close to expiry but still fresh (answered immediately).
+    Prefetch,
+    /// The entry is expired and being served stale while refreshing.
+    Stale,
+}
+
+/// Singleflight bookkeeping for background cache refreshes.
+///
+/// At most one refresh runs per cache key; concurrent queries wait on the
+/// key's notifier instead of starting another upstream query.
+#[derive(Debug, Default)]
+pub struct RefreshTracker {
+    state: Mutex<RefreshState>,
+}
+
+#[derive(Debug, Default)]
+struct RefreshState {
+    in_flight: HashSet<CacheKey>,
+    notifiers: HashMap<CacheKey, Arc<Notify>>,
+}
+
+/// Bound on retained notifiers; unused ones are pruned when the map grows.
+const MAX_NOTIFIERS: usize = 4096;
+
+impl RefreshTracker {
+    /// Claim the refresh slot for `key`. Returns `None` when a refresh is
+    /// already running (the caller should [`wait`](Self::wait) instead).
+    pub fn start(self: &Arc<Self>, key: CacheKey) -> Option<RefreshGuard> {
+        let notifier = {
+            let mut state = self.lock();
+            if !state.in_flight.insert(key.clone()) {
+                return None;
+            }
+            if state.notifiers.len() > MAX_NOTIFIERS {
+                let RefreshState {
+                    in_flight,
+                    notifiers,
+                } = &mut *state;
+                notifiers.retain(|key, _| in_flight.contains(key));
+            }
+            Arc::clone(state.notifiers.entry(key.clone()).or_default())
+        };
+        Some(RefreshGuard {
+            tracker: Arc::clone(self),
+            key,
+            notifier,
+        })
+    }
+
+    /// Wait until the refresh for `key` finishes, at most `budget`.
+    /// Returns `true` when nothing is pending anymore.
+    pub async fn wait(&self, key: &CacheKey, budget: Duration) -> bool {
+        let notifier = {
+            let state = self.lock();
+            state.notifiers.get(key).cloned()
+        };
+        let Some(notifier) = notifier else {
+            return true;
+        };
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        // Register before re-checking: a refresh finishing in between would
+        // otherwise leave us waiting for the whole budget.
+        notified.as_mut().enable();
+        if !self.is_in_flight(key) {
+            return true;
+        }
+        tokio::time::timeout(budget, notified).await.is_ok()
+    }
+
+    pub fn is_in_flight(&self, key: &CacheKey) -> bool {
+        self.lock().in_flight.contains(key)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RefreshState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Keeps a refresh slot claimed until dropped, then wakes its waiters.
+#[derive(Debug)]
+pub struct RefreshGuard {
+    tracker: Arc<RefreshTracker>,
+    key: CacheKey,
+    notifier: Arc<Notify>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.tracker.lock();
+            state.in_flight.remove(&self.key);
+        }
+        self.notifier.notify_waiters();
+    }
+}
 
 /// Everything a query handler needs. Cheap to clone behind an `Arc`.
 #[derive(Debug)]
@@ -36,6 +141,8 @@ pub struct ServerControl {
     recursor: Option<Arc<Recursor>>,
     stats: Arc<Stats>,
     auth: Arc<AuthService>,
+    qpm: RateLimiter,
+    refresh: Arc<RefreshTracker>,
     recursion_acl: Option<NetworkAcl>,
     axfr_acl: NetworkAcl,
     query_limit: Arc<Semaphore>,
@@ -78,6 +185,7 @@ impl ServerControl {
 
         let blocklist = BlockList::new(config.blocklist.clone())?;
         let cache = DnsCache::new(config.cache.clone());
+        let qpm = RateLimiter::new(&config.server)?;
 
         let query_limit = Arc::new(Semaphore::new(config.server.max_concurrent_queries.max(1)));
         Ok(Arc::new(Self {
@@ -89,6 +197,8 @@ impl ServerControl {
             recursor,
             stats: Arc::new(Stats::new()),
             auth,
+            qpm,
+            refresh: Arc::new(RefreshTracker::default()),
             recursion_acl,
             axfr_acl,
             query_limit,
@@ -123,6 +233,31 @@ impl ServerControl {
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// Per-client query-per-minute limiter.
+    pub fn qpm(&self) -> &RateLimiter {
+        &self.qpm
+    }
+
+    /// Singleflight state for background cache refreshes.
+    pub(crate) fn refresh(&self) -> &Arc<RefreshTracker> {
+        &self.refresh
+    }
+
+    // Arc handles for work spawned off the request path (background cache
+    // refreshes), where borrowing `self` is not possible.
+
+    pub(crate) fn cache_handle(&self) -> Arc<DnsCache> {
+        Arc::clone(&self.cache)
+    }
+
+    pub(crate) fn forwarder_handle(&self) -> Arc<Forwarder> {
+        Arc::clone(&self.forwarder)
+    }
+
+    pub(crate) fn recursor_handle(&self) -> Option<Arc<Recursor>> {
+        self.recursor.clone()
     }
 
     /// Global bound on in-flight queries, shared by UDP, TCP and DoH.
@@ -178,8 +313,24 @@ impl ServerControl {
     /// The whole resolution is bounded by `server.query_timeout_ms` so a slow
     /// or malicious upstream cannot pin a concurrency permit indefinitely.
     pub async fn resolve(&self, request: &RequestView<'_>, peer: IpAddr) -> Message {
+        // API callers have no DNS transport; treat them as stream clients.
+        self.resolve_transport(request, peer, Transport::Tcp).await
+    }
+
+    /// Like [`resolve`](Self::resolve), for a query received over `transport`.
+    pub async fn resolve_transport(
+        &self,
+        request: &RequestView<'_>,
+        peer: IpAddr,
+        transport: Transport,
+    ) -> Message {
         let budget = std::time::Duration::from_millis(self.config.server.query_timeout_ms.max(1));
-        match tokio::time::timeout(budget, crate::pipeline::resolve(self, request, peer)).await {
+        match tokio::time::timeout(
+            budget,
+            crate::pipeline::resolve(self, request, peer, transport),
+        )
+        .await
+        {
             Ok(message) => message,
             Err(_) => {
                 warn!(
@@ -223,4 +374,48 @@ fn fqdn(value: &str) -> Result<Name> {
     };
     Name::from_ascii(&absolute)
         .map_err(|error| Error::Config(format!("invalid server.domain {value:?}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdns_proto::dns::{DNSClass, RecordType};
+
+    fn key() -> CacheKey {
+        CacheKey {
+            name: Name::from_ascii("example.com.").unwrap(),
+            qtype: RecordType::A,
+            qclass: DNSClass::IN,
+            dnssec_ok: false,
+            checking_disabled: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_is_singleflight_and_wakes_waiters() {
+        let tracker = Arc::new(RefreshTracker::default());
+        let key = key();
+        let guard = tracker.start(key.clone()).expect("first claim wins");
+        assert!(
+            tracker.start(key.clone()).is_none(),
+            "second claim must be rejected while in flight"
+        );
+        assert!(tracker.is_in_flight(&key));
+
+        let waiter = tokio::spawn({
+            let tracker = Arc::clone(&tracker);
+            let key = key.clone();
+            async move { tracker.wait(&key, Duration::from_secs(5)).await }
+        });
+        tokio::task::yield_now().await;
+        drop(guard);
+        assert!(waiter.await.unwrap(), "waiter must be woken by the guard");
+        assert!(!tracker.is_in_flight(&key));
+    }
+
+    #[tokio::test]
+    async fn waiting_without_a_refresh_returns_immediately() {
+        let tracker = Arc::new(RefreshTracker::default());
+        assert!(tracker.wait(&key(), Duration::from_millis(10)).await);
+    }
 }

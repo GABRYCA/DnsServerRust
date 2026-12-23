@@ -26,6 +26,9 @@ pub async fn index() -> Html<&'static str> {
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
+    /// Defaults to `admin` so `{"password": ...}` clients keep working.
+    #[serde(default)]
+    pub username: Option<String>,
     pub password: String,
 }
 
@@ -43,7 +46,7 @@ pub async fn login(
     let token = state
         .control()
         .auth()
-        .login(&body.password, ip)
+        .login(body.username.as_deref(), &body.password, ip)
         .map_err(|error| ApiError::unauthorized(error.to_string()))?;
     Ok(Json(json!({ "status": "ok", "token": token })))
 }

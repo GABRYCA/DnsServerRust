@@ -15,7 +15,10 @@ use axum::{
     response::Response,
 };
 use serde::de::DeserializeOwned;
-use tdns_core::config::Config;
+use tdns_core::{
+    auth::{Permissions, Principal, Section},
+    config::Config,
+};
 
 use crate::{ApiState, error::ApiError};
 
@@ -110,7 +113,9 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// Reject requests without a valid session or API token.
 ///
 /// Comparison happens inside [`tdns_core::auth::AuthService`], which uses
-/// constant-time checks for the API token. Tokens are never logged.
+/// constant-time checks for the API token. Tokens are never logged. On success
+/// the raw token and the resolved [`Principal`] are attached as request
+/// extensions for the handlers.
 pub async fn require_auth(
     State(state): State<ApiState>,
     mut request: Request,
@@ -119,11 +124,45 @@ pub async fn require_auth(
     let token = bearer_token(request.headers())
         .map(str::to_owned)
         .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
-    if !state.control().auth().authenticate(&token) {
-        return Err(ApiError::unauthorized("invalid or expired token"));
-    }
+    let principal = state
+        .control()
+        .auth()
+        .authenticate(&token)
+        .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
     request.extensions_mut().insert(AuthToken(token));
+    request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
+}
+
+/// Enforce a permission on a non-zone-scoped operation.
+pub fn require(principal: &Principal, section: Section, flag: Permissions) -> Result<(), ApiError> {
+    if principal.can(section, flag, None) {
+        Ok(())
+    } else {
+        Err(denied(section, flag))
+    }
+}
+
+/// Enforce a permission on a zone-scoped operation, applying per-zone
+/// overrides.
+pub fn require_zone(
+    principal: &Principal,
+    section: Section,
+    flag: Permissions,
+    zone: &str,
+) -> Result<(), ApiError> {
+    if principal.can(section, flag, Some(zone)) {
+        Ok(())
+    } else {
+        Err(denied(section, flag))
+    }
+}
+
+fn denied(section: Section, flag: Permissions) -> ApiError {
+    ApiError::forbidden(format!(
+        "permission denied: {} access to {section} is required",
+        flag.label()
+    ))
 }
 
 /// Add hardening headers and prevent caching of API responses.
