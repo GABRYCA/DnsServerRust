@@ -5,9 +5,15 @@
 //! SHA-256 before storage, so a leaked state file does not leak usable
 //! credentials.
 //!
+//! Optional backends extend local accounts: LDAP (accounts authenticated by a
+//! directory, see [`crate::ldap`]), OpenID Connect SSO (accounts provisioned
+//! from an identity provider, see `tdns-api`), and per-user TOTP second
+//! factors ([`crate::totp`]).
+//!
 //! The auth file is versioned. v1 stored a single admin password hash; v2
-//! stores a user list with group-based permissions. v1 files are migrated on
-//! load and the admin becomes a member of the built-in `Administrators` group.
+//! stores a user list with group-based permissions; v3 adds the account type,
+//! TOTP state and SSO identity. Older files are migrated on load and the admin
+//! becomes a member of the built-in `Administrators` group.
 
 use std::{
     collections::HashMap,
@@ -31,13 +37,14 @@ use tracing::warn;
 use crate::{
     config::ApiConfig,
     error::{Error, Result},
+    totp,
 };
 
 const TOKEN_BYTES: usize = 32;
 const MAX_SESSIONS: usize = 1024;
 const MAX_FAILURES: u32 = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
-const AUTH_FILE_VERSION: u32 = 2;
+const AUTH_FILE_VERSION: u32 = 3;
 const DEFAULT_USER: &str = "admin";
 const MAX_USERNAME_CHARS: usize = 64;
 const MIN_PASSWORD_CHARS: usize = 8;
@@ -297,6 +304,49 @@ pub struct UserRecord {
     pub permissions: HashMap<Section, Permissions>,
     #[serde(default)]
     pub zone_permissions: HashMap<String, Permissions>,
+    /// Where the account authenticates.
+    #[serde(default)]
+    pub user_type: UserType,
+    /// Friendly name learned from LDAP/SSO or set by an administrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Stable subject identifier of an SSO account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso_identifier: Option<String>,
+    /// TOTP secret (base32): pending until `totp_enabled`, then active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    #[serde(default)]
+    pub totp_enabled: bool,
+}
+
+/// Where a user account authenticates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserType {
+    /// Local password stored in the auth file (the default).
+    #[default]
+    Local,
+    /// Credentials validated by an LDAP directory.
+    Ldap,
+    /// Created through OpenID Connect single sign-on.
+    Sso,
+}
+
+impl UserType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UserType::Local => "local",
+            UserType::Ldap => "ldap",
+            UserType::Sso => "sso",
+        }
+    }
+}
+
+impl std::fmt::Display for UserType {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 impl UserRecord {
@@ -309,6 +359,29 @@ impl UserRecord {
             session_ttl_secs: None,
             permissions: HashMap::new(),
             zone_permissions: HashMap::new(),
+            user_type: UserType::Local,
+            display_name: None,
+            sso_identifier: None,
+            totp_secret: None,
+            totp_enabled: false,
+        }
+    }
+
+    /// An account without a local password (LDAP or SSO).
+    fn external(username: &str, user_type: UserType, groups: Vec<String>) -> Self {
+        Self {
+            username: username.to_owned(),
+            password_hash: None,
+            disabled: false,
+            groups,
+            session_ttl_secs: None,
+            permissions: HashMap::new(),
+            zone_permissions: HashMap::new(),
+            user_type,
+            display_name: None,
+            sso_identifier: None,
+            totp_secret: None,
+            totp_enabled: false,
         }
     }
 
@@ -333,6 +406,9 @@ pub struct UserView {
     pub session_ttl_secs: Option<u64>,
     pub permissions: HashMap<Section, Permissions>,
     pub zone_permissions: HashMap<String, Permissions>,
+    pub user_type: UserType,
+    pub display_name: Option<String>,
+    pub totp_enabled: bool,
 }
 
 impl From<&UserRecord> for UserView {
@@ -344,6 +420,9 @@ impl From<&UserRecord> for UserView {
             session_ttl_secs: user.session_ttl_secs,
             permissions: user.permissions.clone(),
             zone_permissions: user.zone_permissions.clone(),
+            user_type: user.user_type,
+            display_name: user.display_name.clone(),
+            totp_enabled: user.totp_enabled,
         }
     }
 }
@@ -485,6 +564,10 @@ pub struct AuthService {
     sessions: RwLock<HashMap<String, Session>>,
     failures: Mutex<HashMap<FailureKey, Failure>>,
     session_ttl: Duration,
+    ldap: crate::config::LdapConfig,
+    sso: crate::config::SsoConfig,
+    /// Last TOTP time step accepted per user, to refuse replayed codes.
+    totp_steps: Mutex<HashMap<String, u64>>,
 }
 
 impl AuthService {
@@ -560,9 +643,22 @@ impl AuthService {
                 sessions: RwLock::new(HashMap::new()),
                 failures: Mutex::new(HashMap::new()),
                 session_ttl: Duration::from_secs(config.session_ttl_secs.max(1)),
+                ldap: config.ldap.clone(),
+                sso: config.sso.clone(),
+                totp_steps: Mutex::new(HashMap::new()),
             },
             generated_password,
         })
+    }
+
+    /// LDAP settings this service was loaded with.
+    pub fn ldap_config(&self) -> &crate::config::LdapConfig {
+        &self.ldap
+    }
+
+    /// SSO settings this service was loaded with.
+    pub fn sso_config(&self) -> &crate::config::SsoConfig {
+        &self.sso
     }
 
     /// Verify the default admin password. Kept for callers that predate user
@@ -582,9 +678,20 @@ impl AuthService {
         }
     }
 
-    /// Attempt a login. `username` defaults to `admin`. Returns a session
-    /// token on success.
-    pub fn login(&self, username: Option<&str>, password: &str, client: IpAddr) -> Result<String> {
+    /// Attempt a login. `username` defaults to `admin`; `totp` is required
+    /// when the account has two-factor authentication enabled. Returns a
+    /// session token on success.
+    ///
+    /// Local accounts check the stored Argon2id hash; LDAP accounts bind
+    /// against the directory (and are provisioned on first login when
+    /// `allow_signup` is set); SSO accounts cannot log in with a password.
+    pub async fn login(
+        &self,
+        username: Option<&str>,
+        password: &str,
+        totp: Option<&str>,
+        client: IpAddr,
+    ) -> Result<String> {
         let username = username
             .map(|username| username.trim().to_ascii_lowercase())
             .unwrap_or_else(|| DEFAULT_USER.to_owned());
@@ -598,19 +705,194 @@ impl AuthService {
         }
 
         let Some(user) = self.user(&username) else {
-            self.record_failure(&key);
-            return Err(Error::Auth("invalid credentials".into()));
+            return self.ldap_signup(&username, password, totp, &key).await;
         };
-        let Some(hash) = user.password_hash.as_deref() else {
-            self.record_failure(&key);
-            return Err(Error::Auth("invalid credentials".into()));
-        };
-        if user.disabled || !verify_password(password, hash) {
+        if user.disabled {
             self.record_failure(&key);
             return Err(Error::Auth("invalid credentials".into()));
         }
-        self.clear_failures(&key);
 
+        match user.user_type {
+            UserType::Local => {
+                let Some(hash) = user.password_hash.as_deref() else {
+                    self.record_failure(&key);
+                    return Err(Error::Auth("invalid credentials".into()));
+                };
+                if !verify_password(password, hash) {
+                    self.record_failure(&key);
+                    return Err(Error::Auth("invalid credentials".into()));
+                }
+            }
+            UserType::Ldap => {
+                self.ldap_reauthenticate(&user, password).await?;
+            }
+            UserType::Sso => {
+                // SSO accounts have no local credentials.
+                self.record_failure(&key);
+                return Err(Error::Auth(
+                    "this account signs in through single sign-on".into(),
+                ));
+            }
+        }
+
+        self.check_totp(&user, totp, &key)?;
+        self.clear_failures(&key);
+        self.create_session(&username)
+    }
+
+    /// Validate a TOTP code for `username`, honouring replay protection.
+    /// Returns `Ok(())` when the account has no TOTP enabled.
+    pub fn verify_totp(&self, username: &str, code: &str) -> bool {
+        let username = username.trim().to_ascii_lowercase();
+        let Some(user) = self.user(&username) else {
+            return false;
+        };
+        if !user.totp_enabled {
+            return true;
+        }
+        let Some(secret) = user.totp_secret.as_deref().and_then(totp::decode_secret) else {
+            return false;
+        };
+        let Some(step) = totp::verify_step(&secret, code, totp::unix_now()) else {
+            return false;
+        };
+        let mut steps = match self.totp_steps.lock() {
+            Ok(steps) => steps,
+            Err(_) => return false,
+        };
+        if steps.get(&username).is_some_and(|last| step <= *last) {
+            return false;
+        }
+        steps.insert(username, step);
+        true
+    }
+
+    /// Enforce TOTP at login: a missing code when one is required is
+    /// reported as [`Error::TotpRequired`] so the client can prompt.
+    fn check_totp(
+        &self,
+        user: &UserRecord,
+        code: Option<&str>,
+        key: &FailureKey,
+    ) -> Result<()> {
+        if !user.totp_enabled {
+            return Ok(());
+        }
+        let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) else {
+            return Err(Error::TotpRequired);
+        };
+        if !self.verify_totp(&user.username, code) {
+            self.record_failure(key);
+            return Err(Error::Auth("invalid two-factor authentication code".into()));
+        }
+        Ok(())
+    }
+
+    /// First login of an LDAP user: authenticate against the directory and
+    /// create the local account when the policy allows it.
+    async fn ldap_signup(
+        &self,
+        username: &str,
+        password: &str,
+        totp: Option<&str>,
+        key: &FailureKey,
+    ) -> Result<String> {
+        if !self.ldap.enabled || !self.ldap.allow_signup {
+            self.record_failure(key);
+            return Err(Error::Auth("invalid credentials".into()));
+        }
+        let info = match self.ldap_authenticate(username, password).await {
+            Ok(info) => info,
+            Err(error) => {
+                self.record_failure(key);
+                return Err(error);
+            }
+        };
+        let mapped = mapped_groups(&self.ldap.group_map, &info.groups);
+        if self.ldap.allow_signup_only_for_mapped_users
+            && !self.ldap.group_map.is_empty()
+            && mapped.is_empty()
+        {
+            warn!(username, "LDAP signup rejected: no mapped group");
+            self.record_failure(key);
+            return Err(Error::Auth("invalid credentials".into()));
+        }
+        let groups = if self.ldap.group_map.is_empty() {
+            vec![EVERYONE.to_owned()]
+        } else {
+            with_everyone(mapped)
+        };
+
+        let record = {
+            let username = normalize_username(username)?;
+            self.mutate(|file| {
+                if file.users.iter().any(|user| user.username == username) {
+                    return Err(Error::Auth("invalid credentials".into()));
+                }
+                let mut user = UserRecord::external(&username, UserType::Ldap, groups);
+                user.display_name = Some(info.display_name.clone());
+                let record = user.clone();
+                file.users.push(user);
+                Ok(record)
+            })?
+        };
+        self.check_totp(&record, totp, key)?;
+        self.clear_failures(key);
+        self.create_session(&record.username)
+    }
+
+    /// Re-authenticate an existing LDAP account and refresh its groups.
+    async fn ldap_reauthenticate(&self, user: &UserRecord, password: &str) -> Result<()> {
+        if !self.ldap.enabled {
+            return Err(Error::Auth("LDAP authentication is not configured".into()));
+        }
+        let info = self.ldap_authenticate(&user.username, password).await?;
+        if !self.ldap.group_map.is_empty() {
+            let groups = with_everyone(mapped_groups(&self.ldap.group_map, &info.groups));
+            self.set_user_groups(&user.username, &groups)?;
+        }
+        if info.display_name != user.display_name.clone().unwrap_or_default() {
+            self.mutate(|file| {
+                if let Some(record) = file
+                    .users
+                    .iter_mut()
+                    .find(|record| record.username == user.username)
+                {
+                    record.display_name = Some(info.display_name.clone());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Run one LDAP authentication, hiding directory details from the caller.
+    async fn ldap_authenticate(&self, username: &str, password: &str) -> Result<crate::ldap::LdapUser> {
+        let authenticator = crate::ldap::LdapAuthenticator::new(&self.ldap)?;
+        match authenticator.authenticate(username, password).await {
+            Ok(info) => Ok(info),
+            Err(crate::ldap::LdapError::InvalidCredentials(detail)) => {
+                warn!(username, %detail, "LDAP authentication failed");
+                Err(Error::Auth("invalid credentials".into()))
+            }
+            Err(crate::ldap::LdapError::Unavailable(detail)) => {
+                warn!(username, %detail, "LDAP authentication unavailable");
+                Err(Error::Auth(
+                    "authentication service unavailable, contact your administrator".into(),
+                ))
+            }
+        }
+    }
+
+    /// Create a session for an already-authenticated user (SSO, LDAP).
+    pub fn create_session(&self, username: &str) -> Result<String> {
+        let username = username.trim().to_ascii_lowercase();
+        let user = self
+            .user(&username)
+            .ok_or_else(|| Error::Auth("invalid credentials".into()))?;
+        if user.disabled {
+            return Err(Error::Auth("user account is disabled".into()));
+        }
         let ttl = user
             .session_ttl_secs
             .filter(|seconds| *seconds > 0)
@@ -724,6 +1006,19 @@ impl AuthService {
                 .iter_mut()
                 .find(|user| user.username == username)
                 .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
+            match user.user_type {
+                UserType::Local => {}
+                UserType::Ldap => {
+                    return Err(Error::Auth(
+                        "the password of an LDAP user is managed by the directory".into(),
+                    ));
+                }
+                UserType::Sso => {
+                    return Err(Error::Auth(
+                        "the password of an SSO user is managed by the identity provider".into(),
+                    ));
+                }
+            }
             user.password_hash = Some(hash);
             Ok(())
         })
@@ -848,6 +1143,253 @@ impl AuthService {
         })
     }
 
+    /// Whether TOTP is enabled for `username` (`None` when the user is
+    /// unknown).
+    pub fn totp_status(&self, username: &str) -> Option<bool> {
+        let username = username.trim().to_ascii_lowercase();
+        self.user(&username).map(|user| user.totp_enabled)
+    }
+
+    /// Start TOTP enrollment: generate a secret and store it as pending.
+    /// Nothing changes for login until the user confirms a code with
+    /// [`enable_totp`](Self::enable_totp).
+    pub fn initialize_totp(&self, username: &str, issuer: &str) -> Result<TotpSetup> {
+        let username = normalize_username(username)?;
+        let secret = totp::generate_secret();
+        let stored = secret.clone();
+        self.mutate(|file| {
+            let user = file
+                .users
+                .iter_mut()
+                .find(|user| user.username == username)
+                .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
+            if user.user_type == UserType::Sso {
+                return Err(Error::Auth(
+                    "two-factor authentication is managed by the SSO provider".into(),
+                ));
+            }
+            if user.totp_enabled {
+                return Err(Error::Auth(
+                    "two-factor authentication is already enabled".into(),
+                ));
+            }
+            user.totp_secret = Some(stored);
+            Ok(())
+        })?;
+        Ok(TotpSetup {
+            otpauth_uri: totp::otpauth_uri(issuer, &username, &secret),
+            secret,
+        })
+    }
+
+    /// Confirm the pending TOTP secret with a code and enable it.
+    pub fn enable_totp(&self, username: &str, code: &str) -> Result<()> {
+        let username = normalize_username(username)?;
+        let user = self
+            .user(&username)
+            .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
+        if user.totp_enabled {
+            return Err(Error::Auth(
+                "two-factor authentication is already enabled".into(),
+            ));
+        }
+        let secret = user
+            .totp_secret
+            .as_deref()
+            .and_then(totp::decode_secret)
+            .ok_or_else(|| {
+                Error::Auth("two-factor authentication was not initialized".into())
+            })?;
+        let step = totp::verify_step(&secret, code, totp::unix_now())
+            .ok_or_else(|| Error::Auth("invalid two-factor authentication code".into()))?;
+        self.mutate(|file| {
+            let user = file
+                .users
+                .iter_mut()
+                .find(|user| user.username == username)
+                .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
+            user.totp_enabled = true;
+            Ok(())
+        })?;
+        // The code just used must not be usable again to log in.
+        if let Ok(mut steps) = self.totp_steps.lock() {
+            steps.insert(username, step);
+        }
+        Ok(())
+    }
+
+    /// Remove the TOTP secret and disable two-factor authentication.
+    /// Authorization (self with proof, or an administrator) is the caller's
+    /// responsibility.
+    pub fn disable_totp(&self, username: &str) -> Result<()> {
+        let username = normalize_username(username)?;
+        self.mutate(|file| {
+            let user = file
+                .users
+                .iter_mut()
+                .find(|user| user.username == username)
+                .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
+            if !user.totp_enabled && user.totp_secret.is_none() {
+                return Err(Error::Auth(
+                    "two-factor authentication is not enabled".into(),
+                ));
+            }
+            user.totp_enabled = false;
+            user.totp_secret = None;
+            Ok(())
+        })?;
+        if let Ok(mut steps) = self.totp_steps.lock() {
+            steps.remove(&username);
+        }
+        Ok(())
+    }
+
+    /// Full user records (including password hashes and TOTP secrets), for
+    /// cluster configuration snapshots. Never expose this through the API.
+    pub fn export_users(&self) -> Vec<UserRecord> {
+        self.file
+            .read()
+            .map(|file| file.users.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replace the whole user table (cluster configuration sync). The API
+    /// token is kept, sessions are left alone (they re-resolve against the
+    /// new table on each request), and a set without an enabled administrator
+    /// is refused so a bad snapshot cannot lock the node out.
+    pub fn replace_users(&self, users: Vec<UserRecord>) -> Result<usize> {
+        let mut normalized: Vec<UserRecord> = Vec::with_capacity(users.len());
+        for mut user in users {
+            user.username = normalize_username(&user.username)?;
+            for group in &mut user.groups {
+                let name = builtin_group(group)
+                    .map(|group| group.name.to_owned())
+                    .ok_or_else(|| Error::Auth(format!("unknown group {group:?}")))?;
+                *group = name;
+            }
+            if normalized
+                .iter()
+                .any(|existing| existing.username == user.username)
+            {
+                return Err(Error::Auth(format!(
+                    "duplicate user {:?} in synced users",
+                    user.username
+                )));
+            }
+            normalized.push(user);
+        }
+        if !normalized
+            .iter()
+            .any(|user| !user.disabled && user.is_administrator())
+        {
+            return Err(Error::Auth(
+                "refusing to apply a user table without an enabled administrator".into(),
+            ));
+        }
+        let count = normalized.len();
+        self.mutate(|file| {
+            file.users = normalized;
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// Identity claims handed over by the SSO callback.
+    pub fn sso_provision(&self, identity: &SsoIdentity) -> Result<String> {
+        let mapped = mapped_groups(&self.sso.group_map, &identity.groups);
+        let existing = self
+            .file
+            .read()
+            .ok()
+            .and_then(|file| {
+                file.users
+                    .iter()
+                    .find(|user| {
+                        user.user_type == UserType::Sso
+                            && user.sso_identifier.as_deref() == Some(identity.subject.as_str())
+                    })
+                    .cloned()
+            });
+        if let Some(user) = existing {
+            if user.disabled {
+                return Err(Error::Auth("user account is disabled".into()));
+            }
+            let managed = self.sso.managed_groups && !self.sso.group_map.is_empty();
+            self.mutate(|file| {
+                let record = file
+                    .users
+                    .iter_mut()
+                    .find(|record| record.username == user.username)
+                    .ok_or_else(|| Error::Auth("user not found".into()))?;
+                if identity.display_name.is_some() {
+                    record.display_name = identity.display_name.clone();
+                }
+                if managed {
+                    record.groups = with_everyone(mapped.clone());
+                }
+                Ok(())
+            })?;
+            return Ok(user.username);
+        }
+
+        if !self.sso.allow_signup {
+            return Err(Error::Auth(
+                "single sign-on succeeded but new user sign up is disabled".into(),
+            ));
+        }
+        if self.sso.allow_signup_only_for_mapped_users
+            && !self.sso.group_map.is_empty()
+            && mapped.is_empty()
+        {
+            return Err(Error::Auth(
+                "single sign-on succeeded but sign up is restricted to members of mapped groups"
+                    .into(),
+            ));
+        }
+        let username = self
+            .pick_sso_username(identity)
+            .ok_or_else(|| Error::Auth("no available local username for the SSO user".into()))?;
+        let groups = if self.sso.group_map.is_empty() {
+            vec![EVERYONE.to_owned()]
+        } else {
+            with_everyone(mapped)
+        };
+        let mut record = UserRecord::external(&username, UserType::Sso, groups);
+        record.display_name = identity.display_name.clone();
+        record.sso_identifier = Some(identity.subject.clone());
+        self.mutate(|file| {
+            if file.users.iter().any(|user| user.username == username) {
+                return Err(Error::Auth("no available local username for the SSO user".into()));
+            }
+            file.users.push(record);
+            Ok(())
+        })?;
+        Ok(username)
+    }
+
+    /// First candidate that is a valid local username and not taken: the
+    /// provider's username hint, then the email local part.
+    fn pick_sso_username(&self, identity: &SsoIdentity) -> Option<String> {
+        let mut candidates = Vec::new();
+        if let Some(hint) = identity.username.as_deref() {
+            candidates.push(hint.to_owned());
+        }
+        if let Some(email) = identity.email.as_deref()
+            && let Some((local, _)) = email.split_once('@')
+        {
+            candidates.push(local.to_owned());
+        }
+        for candidate in candidates {
+            let Ok(candidate) = normalize_username(&candidate) else {
+                continue;
+            };
+            if !self.has_user(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     fn user(&self, username: &str) -> Option<UserRecord> {
         self.file
             .read()
@@ -918,6 +1460,52 @@ impl AuthService {
     }
 }
 
+/// Secret and provisioning URI returned when TOTP enrollment starts.
+#[derive(Debug, Clone, Serialize)]
+pub struct TotpSetup {
+    pub secret: String,
+    pub otpauth_uri: String,
+}
+
+/// Identity claims handed over by the SSO callback.
+#[derive(Debug, Clone, Default)]
+pub struct SsoIdentity {
+    /// Stable provider subject (`sub`).
+    pub subject: String,
+    /// Provider's preferred user name, if any.
+    pub username: Option<String>,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    /// Provider groups or roles.
+    pub groups: Vec<String>,
+}
+
+/// Map provider group names to local group names, preserving order and
+/// dropping duplicates and unknown targets.
+fn mapped_groups(map: &std::collections::BTreeMap<String, String>, remote: &[String]) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for remote_group in remote {
+        let Some(local) = map.get(remote_group) else {
+            continue;
+        };
+        let Some(local) = builtin_group(local) else {
+            continue;
+        };
+        if !groups.iter().any(|existing| existing == local.name) {
+            groups.push(local.name.to_owned());
+        }
+    }
+    groups
+}
+
+/// Add the implicit `Everyone` membership.
+fn with_everyone(mut groups: Vec<String>) -> Vec<String> {
+    if !groups.iter().any(|group| group == EVERYONE) {
+        groups.push(EVERYONE.to_owned());
+    }
+    groups
+}
+
 /// Validate and canonicalize a user name: 1..=64 characters of `[a-z0-9._-]`,
 /// case-insensitive, stored lowercase.
 pub fn normalize_username(raw: &str) -> Result<String> {
@@ -982,6 +1570,12 @@ fn migrate(file: &mut AuthFile) -> bool {
         let username = user.username.trim().to_ascii_lowercase();
         if user.username != username {
             user.username = username;
+            changed = true;
+        }
+
+        // A TOTP flag without its secret can never verify: clear it.
+        if user.totp_enabled && user.totp_secret.is_none() {
+            user.totp_enabled = false;
             changed = true;
         }
 
@@ -1102,12 +1696,14 @@ mod tests {
         }
     }
 
-    fn login(service: &AuthService, password: &str) -> Result<String> {
-        service.login(None, password, "127.0.0.1".parse().unwrap())
+    async fn login(service: &AuthService, password: &str) -> Result<String> {
+        service
+            .login(None, password, None, "127.0.0.1".parse().unwrap())
+            .await
     }
 
-    #[test]
-    fn generated_password_can_log_in() {
+    #[tokio::test]
+    async fn generated_password_can_log_in() {
         let dir = tempfile::tempdir().unwrap();
         let init = AuthService::load(&config(dir.path())).unwrap();
         let password = init.generated_password.expect("generated password");
@@ -1115,7 +1711,7 @@ mod tests {
         assert!(service.verify_password(&password));
         assert!(!service.verify_password("wrong"));
 
-        let token = login(&service, &password).unwrap();
+        let token = login(&service, &password).await.unwrap();
         assert!(service.validate_session(&token).is_some());
         service.logout(&token);
         assert!(service.validate_session(&token).is_none());
@@ -1153,28 +1749,32 @@ mod tests {
         assert!(!service.api_token_valid(&token));
     }
 
-    #[test]
-    fn repeated_failures_lock_the_client_out() {
+    #[tokio::test]
+    async fn repeated_failures_lock_the_client_out() {
         let dir = tempfile::tempdir().unwrap();
         let init = AuthService::load(&config(dir.path())).unwrap();
         let service = init.service;
         let password = init.generated_password.unwrap();
         let client: IpAddr = "192.0.2.1".parse().unwrap();
         for _ in 0..MAX_FAILURES {
-            assert!(service.login(None, "wrong", client).is_err());
+            assert!(service.login(None, "wrong", None, client).await.is_err());
         }
-        let error = service.login(None, &password, client).unwrap_err();
+        let error = service
+            .login(None, &password, None, client)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("too many failed attempts"));
         // Other clients are unaffected.
         assert!(
             service
-                .login(None, &password, "192.0.2.2".parse().unwrap())
+                .login(None, &password, None, "192.0.2.2".parse().unwrap())
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn lockout_is_per_address_and_user() {
+    #[tokio::test]
+    async fn lockout_is_per_address_and_user() {
         let dir = tempfile::tempdir().unwrap();
         let init = AuthService::load(&config(dir.path())).unwrap();
         let service = init.service;
@@ -1185,31 +1785,33 @@ mod tests {
 
         let client: IpAddr = "192.0.2.1".parse().unwrap();
         for _ in 0..MAX_FAILURES {
-            assert!(service.login(None, "wrong", client).is_err());
+            assert!(service.login(None, "wrong", None, client).await.is_err());
         }
-        assert!(service.login(None, &admin_password, client).is_err());
+        assert!(service.login(None, &admin_password, None, client).await.is_err());
         // Same account from another address is not locked.
         assert!(
             service
-                .login(None, &admin_password, "192.0.2.2".parse().unwrap())
+                .login(None, &admin_password, None, "192.0.2.2".parse().unwrap())
+                .await
                 .is_ok()
         );
         // Another account from the locked address is not locked.
         assert!(
             service
-                .login(Some("second"), "second password", client)
+                .login(Some("second"), "second password", None, client)
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn sessions_expire() {
+    #[tokio::test]
+    async fn sessions_expire() {
         let dir = tempfile::tempdir().unwrap();
         let init = AuthService::load(&config(dir.path())).unwrap();
         let mut service = init.service;
         let password = init.generated_password.unwrap();
         service.session_ttl = Duration::from_millis(20);
-        let token = login(&service, &password).unwrap();
+        let token = login(&service, &password).await.unwrap();
         std::thread::sleep(Duration::from_millis(40));
         assert!(service.validate_session(&token).is_none());
     }
@@ -1222,8 +1824,8 @@ mod tests {
         assert!(service.set_password("long enough").is_ok());
     }
 
-    #[test]
-    fn v1_auth_file_is_migrated() {
+    #[tokio::test]
+    async fn v1_auth_file_is_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.json");
         let legacy_hash = hash_password("legacy password").unwrap();
@@ -1247,13 +1849,14 @@ mod tests {
         assert!(service.api_token_valid("legacy-api-token"));
         assert!(
             service
-                .login(None, "legacy password", "127.0.0.1".parse().unwrap())
+                .login(None, "legacy password", None, "127.0.0.1".parse().unwrap())
+                .await
                 .is_ok()
         );
 
         let stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(stored["version"], 2);
+        assert_eq!(stored["version"], 3);
         assert!(stored.get("admin_password_hash").is_none());
         assert_eq!(stored["api_token_hash"], api_hash);
         assert!(
@@ -1339,8 +1942,8 @@ mod tests {
         assert!(!plain.can(Section::Zones, Permissions::MODIFY, Some("other.com")));
     }
 
-    #[test]
-    fn disabled_user_cannot_log_in() {
+    #[tokio::test]
+    async fn disabled_user_cannot_log_in() {
         let dir = tempfile::tempdir().unwrap();
         let service = AuthService::load(&config(dir.path())).unwrap().service;
         service
@@ -1355,8 +1958,10 @@ mod tests {
             .login(
                 Some("disabled"),
                 "disabled password",
+                None,
                 "127.0.0.1".parse().unwrap(),
             )
+            .await
             .unwrap_err();
         assert!(error.to_string().contains("invalid credentials"));
     }
@@ -1399,5 +2004,156 @@ mod tests {
             .unwrap();
         service.delete_user("admin2", "admin").unwrap();
         assert!(!service.has_user("admin2"));
+    }
+
+    /// Code for `secret` at `offset` steps from now.
+    fn code_at(secret: &str, offset: i64) -> String {
+        let bytes = crate::totp::decode_secret(secret).unwrap();
+        let now = crate::totp::unix_now() as i64 + offset * crate::totp::PERIOD_SECS as i64;
+        let value = crate::totp::totp_at(&bytes, now.max(0) as u64, crate::totp::DIGITS);
+        crate::totp::format_code(value, crate::totp::DIGITS)
+    }
+
+    #[tokio::test]
+    async fn totp_enrollment_and_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = AuthService::load(&config(dir.path())).unwrap();
+        let service = init.service;
+        let password = init.generated_password.unwrap();
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+
+        let setup = service.initialize_totp("admin", "dns-server").unwrap();
+        assert!(setup.otpauth_uri.starts_with("otpauth://totp/dns-server:admin?"));
+        // Not enabled until a code is confirmed.
+        assert_eq!(service.totp_status("admin"), Some(false));
+        assert!(service.enable_totp("admin", "000000").is_err());
+        let code = code_at(&setup.secret, 0);
+        service.enable_totp("admin", &code).unwrap();
+        assert_eq!(service.totp_status("admin"), Some(true));
+
+        // The enrollment code cannot be replayed for a login.
+        let error = service
+            .login(None, &password, Some(&code), client)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("two-factor"));
+        // A missing code asks for one.
+        let error = service.login(None, &password, None, client).await.unwrap_err();
+        assert!(matches!(error, Error::TotpRequired));
+        // The next step's code works.
+        let token = service
+            .login(None, &password, Some(&code_at(&setup.secret, 1)), client)
+            .await
+            .unwrap();
+        assert!(service.validate_session(&token).is_some());
+
+        service.disable_totp("admin").unwrap();
+        assert_eq!(service.totp_status("admin"), Some(false));
+        assert!(service.login(None, &password, None, client).await.is_ok());
+    }
+
+    #[test]
+    fn totp_is_persisted_and_sso_users_are_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        let setup = service.initialize_totp("admin", "dns-server").unwrap();
+        let code = code_at(&setup.secret, 0);
+        service.enable_totp("admin", &code).unwrap();
+        drop(service);
+
+        let reloaded = AuthService::load(&config(dir.path())).unwrap().service;
+        assert_eq!(reloaded.totp_status("admin"), Some(true));
+
+        let mut record = UserRecord::external("sso-user", UserType::Sso, vec![]);
+        record.sso_identifier = Some("subject-1".into());
+        reloaded
+            .replace_users(vec![
+                reloaded.export_users()[0].clone(),
+                record,
+            ])
+            .unwrap();
+        assert!(reloaded.initialize_totp("sso-user", "dns-server").is_err());
+    }
+
+    #[test]
+    fn replace_users_requires_an_administrator_and_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        let original = service.export_users();
+
+        let mut no_admin = original.clone();
+        for user in &mut no_admin {
+            user.groups = vec![EVERYONE.to_owned()];
+        }
+        assert!(service.replace_users(no_admin).is_err());
+        assert_eq!(service.users().len(), original.len());
+
+        let mut duplicate = original.clone();
+        duplicate.push(original[0].clone());
+        assert!(service.replace_users(duplicate).is_err());
+
+        let mut renamed = original.clone();
+        renamed[0].username = "Primary.Admin".into();
+        let count = service.replace_users(renamed).unwrap();
+        assert_eq!(count, original.len());
+        assert!(service.has_user("primary.admin"));
+    }
+
+    #[test]
+    fn sso_provisioning_creates_updates_and_maps_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = config(dir.path());
+        api.sso.enabled = true;
+        api.sso.group_map = [
+            ("Admins".to_owned(), ADMINISTRATORS.to_owned()),
+            ("Staff".to_owned(), DNS_ADMINISTRATORS.to_owned()),
+        ]
+        .into();
+        let service = AuthService::load(&api).unwrap().service;
+
+        let identity = SsoIdentity {
+            subject: "subject-1".into(),
+            username: Some("Alice".into()),
+            email: Some("alice@example.com".into()),
+            display_name: Some("Alice A.".into()),
+            groups: vec!["Admins".into()],
+        };
+        let username = service.sso_provision(&identity).unwrap();
+        assert_eq!(username, "alice");
+        let user = service.user_view("alice").unwrap();
+        assert_eq!(user.user_type, UserType::Sso);
+        assert_eq!(user.display_name.as_deref(), Some("Alice A."));
+        assert!(user.groups.contains(&ADMINISTRATORS.to_owned()));
+        assert!(user.groups.contains(&EVERYONE.to_owned()));
+
+        // A second callback updates groups instead of duplicating the user.
+        let identity = SsoIdentity {
+            groups: vec!["Staff".into()],
+            ..identity
+        };
+        assert_eq!(service.sso_provision(&identity).unwrap(), "alice");
+        assert_eq!(service.users().len(), 2);
+        let user = service.user_view("alice").unwrap();
+        assert!(user.groups.contains(&DNS_ADMINISTRATORS.to_owned()));
+        assert!(!user.groups.contains(&ADMINISTRATORS.to_owned()));
+
+        // Unmapped groups are refused at signup when the policy requires one.
+        let identity = SsoIdentity {
+            subject: "subject-2".into(),
+            username: Some("bob".into()),
+            groups: vec!["Nobody".into()],
+            ..SsoIdentity::default()
+        };
+        assert!(service.sso_provision(&identity).is_err());
+
+        // A disabled account cannot log in through SSO.
+        service.set_user_disabled("alice", true).unwrap();
+        let identity = SsoIdentity {
+            subject: "subject-1".into(),
+            username: Some("alice".into()),
+            groups: vec!["Staff".into()],
+            ..SsoIdentity::default()
+        };
+        assert!(service.sso_provision(&identity).is_err());
     }
 }

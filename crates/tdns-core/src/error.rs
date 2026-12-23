@@ -33,6 +33,11 @@ pub enum Error {
     #[error("authentication error: {0}")]
     Auth(String),
 
+    /// The password was correct but the account requires a TOTP code (or a
+    /// different one): clients should prompt for it.
+    #[error("two-factor authentication required")]
+    TotpRequired,
+
     #[error("{0}")]
     Internal(String),
 }

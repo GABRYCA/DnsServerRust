@@ -58,6 +58,9 @@ pub async fn revoke_token(
 pub struct PasswordChange {
     current_password: String,
     new_password: String,
+    /// TOTP code, required when the caller has 2FA enabled.
+    #[serde(default)]
+    totp: Option<String>,
     /// Target account for an administrative reset; defaults to the caller.
     #[serde(default)]
     username: Option<String>,
@@ -66,7 +69,8 @@ pub struct PasswordChange {
 /// `POST /api/auth/password`
 ///
 /// A user may always change their own password (after proving the current
-/// one); changing somebody else's needs Administration access.
+/// one, and the TOTP code when 2FA is enabled); changing somebody else's
+/// needs Administration access.
 pub async fn change_password(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
@@ -85,10 +89,108 @@ pub async fn change_password(
     }
     // Self-service changes must prove the current password; administrators
     // resetting another account do not need it.
-    if is_self && !auth.verify_user_password(&target, &body.current_password) {
-        return Err(ApiError::unauthorized("invalid current password"));
+    if is_self {
+        if !auth.verify_user_password(&target, &body.current_password) {
+            return Err(ApiError::unauthorized("invalid current password"));
+        }
+        if auth.totp_status(&target) == Some(true) {
+            let code = body.totp.as_deref().unwrap_or_default();
+            if !auth.verify_totp(&target, code) {
+                return Err(ApiError::unauthorized(
+                    "invalid two-factor authentication code",
+                ));
+            }
+        }
     }
     auth.set_user_password(&target, &body.new_password)?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+/// `GET /api/auth/2fa` - whether the caller has TOTP enabled.
+pub async fn two_factor_status(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    let enabled = state
+        .control()
+        .auth()
+        .totp_status(principal.username())
+        .unwrap_or(false);
+    Ok(Json(json!({ "totpEnabled": enabled })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TotpCode {
+    totp: String,
+}
+
+/// `POST /api/auth/2fa/initialize` - generate a pending TOTP secret.
+pub async fn initialize_two_factor(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    let issuer = state.control().config().server.domain.clone();
+    let setup = state
+        .control()
+        .auth()
+        .initialize_totp(principal.username(), &issuer)?;
+    Ok(Json(json!({
+        "secret": setup.secret,
+        "otpauthUri": setup.otpauth_uri,
+    })))
+}
+
+/// `POST /api/auth/2fa/enable` - confirm the pending secret with a code.
+pub async fn enable_two_factor(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(body): ApiJson<TotpCode>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .control()
+        .auth()
+        .enable_totp(principal.username(), &body.totp)?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+/// `POST /api/auth/2fa/disable` - the caller disables their own TOTP after
+/// proving a code.
+pub async fn disable_two_factor(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(body): ApiJson<TotpCode>,
+) -> Result<Json<Value>, ApiError> {
+    let auth = state.control().auth();
+    if auth.totp_status(principal.username()) != Some(true) {
+        return Err(ApiError::bad_request(
+            "two-factor authentication is not enabled",
+        ));
+    }
+    if !auth.verify_totp(principal.username(), &body.totp) {
+        return Err(ApiError::unauthorized(
+            "invalid two-factor authentication code",
+        ));
+    }
+    auth.disable_totp(principal.username())?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+/// `POST /api/users/{username}/2fa/disable` - administrator reset for a user
+/// who lost their authenticator. Resetting your own account goes through the
+/// code-verified self endpoint instead.
+pub async fn reset_user_two_factor(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(username): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let username = username.trim().to_ascii_lowercase();
+    if username == principal.username() {
+        return Err(ApiError::bad_request(
+            "use /api/auth/2fa/disable to reset your own two-factor authentication",
+        ));
+    }
+    state.control().auth().disable_totp(&username)?;
     Ok(Json(json!({ "status": "ok" })))
 }
 

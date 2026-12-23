@@ -127,6 +127,17 @@ pub fn router(state: ApiState) -> Router {
             post(admin::create_token).delete(admin::revoke_token),
         )
         .route("/api/auth/password", post(admin::change_password))
+        .route("/api/auth/2fa", get(admin::two_factor_status))
+        .route(
+            "/api/auth/2fa/initialize",
+            post(admin::initialize_two_factor),
+        )
+        .route("/api/auth/2fa/enable", post(admin::enable_two_factor))
+        .route("/api/auth/2fa/disable", post(admin::disable_two_factor))
+        .route(
+            "/api/users/{username}/2fa/disable",
+            post(admin::reset_user_two_factor),
+        )
         .route(
             "/api/users",
             get(admin::list_users).post(admin::create_user),

@@ -149,6 +149,76 @@ impl Config {
         if let Some(value) = env_str("TDNS_API_LISTEN") {
             self.api.listen = parse_value(&value, "TDNS_API_LISTEN")?;
         }
+        if let Some(value) = env_str("TDNS_LDAP_ENABLED") {
+            self.api.ldap.enabled = parse_value(&value, "TDNS_LDAP_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_SERVER") {
+            self.api.ldap.server = value;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_PORT") {
+            self.api.ldap.port = parse_value(&value, "TDNS_LDAP_PORT")?;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_SSL") {
+            self.api.ldap.ssl = LdapSslMode::from_str(&value)
+                .map_err(|err| Error::Config(format!("TDNS_LDAP_SSL: {err}")))?;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_IGNORE_CERTIFICATE_ERRORS") {
+            self.api.ldap.ignore_certificate_errors =
+                parse_value(&value, "TDNS_LDAP_IGNORE_CERTIFICATE_ERRORS")?;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_BIND_USERNAME") {
+            self.api.ldap.bind_username = value;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_BIND_PASSWORD") {
+            self.api.ldap.bind_password = value;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_SEARCH_BASE") {
+            self.api.ldap.search_base = value;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_USER_SEARCH_FILTER") {
+            self.api.ldap.user_search_filter = value;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_GROUP_ATTRIBUTE") {
+            self.api.ldap.group_attribute = value;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_ALLOW_SIGNUP") {
+            self.api.ldap.allow_signup = parse_value(&value, "TDNS_LDAP_ALLOW_SIGNUP")?;
+        }
+        if let Some(value) = env_str("TDNS_LDAP_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS") {
+            self.api.ldap.allow_signup_only_for_mapped_users =
+                parse_value(&value, "TDNS_LDAP_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS")?;
+        }
+        if let Some(value) = env_str("TDNS_SSO_ENABLED") {
+            self.api.sso.enabled = parse_value(&value, "TDNS_SSO_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_SSO_AUTHORITY") {
+            self.api.sso.authority = value;
+        }
+        if let Some(value) = env_str("TDNS_SSO_CLIENT_ID") {
+            self.api.sso.client_id = value;
+        }
+        if let Some(value) = env_str("TDNS_SSO_CLIENT_SECRET") {
+            self.api.sso.client_secret = value;
+        }
+        if let Some(value) = env_str("TDNS_SSO_METADATA_ADDRESS") {
+            self.api.sso.metadata_address = value;
+        }
+        if let Some(value) = env_str("TDNS_SSO_SCOPES") {
+            self.api.sso.scopes = split_csv(&value);
+        }
+        if let Some(value) = env_str("TDNS_SSO_REDIRECT_URL") {
+            self.api.sso.redirect_url = value;
+        }
+        if let Some(value) = env_str("TDNS_SSO_ALLOW_SIGNUP") {
+            self.api.sso.allow_signup = parse_value(&value, "TDNS_SSO_ALLOW_SIGNUP")?;
+        }
+        if let Some(value) = env_str("TDNS_SSO_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS") {
+            self.api.sso.allow_signup_only_for_mapped_users =
+                parse_value(&value, "TDNS_SSO_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS")?;
+        }
+        if let Some(value) = env_str("TDNS_SSO_MANAGED_GROUPS") {
+            self.api.sso.managed_groups = parse_value(&value, "TDNS_SSO_MANAGED_GROUPS")?;
+        }
         if let Some(value) = env_str("TDNS_LOG_LEVEL") {
             self.logging.level = value;
         }
@@ -320,7 +390,29 @@ impl Config {
         self.zones.validate()?;
         self.apps.validate()?;
         self.cluster.validate()?;
+        self.api.ldap.validate()?;
+        self.api.sso.validate()?;
         Ok(())
+    }
+
+    /// A copy of this configuration with every secret replaced by
+    /// [`REDACTED`], for API responses and logs.
+    pub fn redacted(&self) -> Config {
+        let mut copy = self.clone();
+        let redact = |value: &mut String| {
+            if !value.is_empty() {
+                *value = REDACTED.to_owned();
+            }
+        };
+        redact(&mut copy.api.ldap.bind_password);
+        redact(&mut copy.api.sso.client_secret);
+        if let Some(token) = &mut copy.cluster.api_token {
+            redact(token);
+        }
+        for key in &mut copy.zones.tsig_keys {
+            redact(&mut key.secret_base64);
+        }
+        copy
     }
 
     /// A commented sample configuration.
@@ -686,6 +778,10 @@ pub struct ApiConfig {
     pub session_ttl_secs: u64,
     /// Proxies whose `X-Forwarded-For` header is trusted.
     pub trusted_proxies: Vec<std::net::IpAddr>,
+    /// LDAP authentication backend (`[api.ldap]`).
+    pub ldap: LdapConfig,
+    /// OpenID Connect single sign-on (`[api.sso]`).
+    pub sso: SsoConfig,
 }
 
 impl Default for ApiConfig {
@@ -696,7 +792,252 @@ impl Default for ApiConfig {
             auth_file: PathBuf::from("data/auth.json"),
             session_ttl_secs: 8 * 60 * 60,
             trusted_proxies: Vec::new(),
+            ldap: LdapConfig::default(),
+            sso: SsoConfig::default(),
         }
+    }
+}
+
+/// Placeholder written over secrets in API responses.
+pub const REDACTED: &str = "************";
+
+/// Transport security for the LDAP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LdapSslMode {
+    /// Plain LDAP (usually port 389).
+    #[default]
+    None,
+    /// Plain connection upgraded with StartTLS.
+    StartTls,
+    /// TLS from the first byte (usually port 636).
+    Ldaps,
+}
+
+impl FromStr for LdapSslMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Ok(Self::None),
+            "starttls" | "start_tls" | "start-tls" => Ok(Self::StartTls),
+            "ldaps" => Ok(Self::Ldaps),
+            other => Err(format!("unknown LDAP SSL mode {other:?}")),
+        }
+    }
+}
+
+/// LDAP authentication backend (`[api.ldap]`).
+///
+/// Mirrors upstream Technitium's LDAP settings: a service account binds and
+/// searches for the user, then the user's own credentials are validated with a
+/// second bind. Group memberships are mapped onto local groups with
+/// `group_map`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdapConfig {
+    pub enabled: bool,
+    /// LDAP host name or IP address.
+    pub server: String,
+    pub port: u16,
+    pub ssl: LdapSslMode,
+    /// Skip certificate validation (only for self-signed lab servers).
+    pub ignore_certificate_errors: bool,
+    /// Distinguished name of the service account used for searches.
+    pub bind_username: String,
+    pub bind_password: String,
+    /// Base DN under which users and groups are searched.
+    pub search_base: String,
+    /// RFC 4515 filter with `{0}` for the escaped user name.
+    pub user_search_filter: String,
+    /// Attribute holding a user's group DNs (e.g. `memberOf`).
+    pub group_attribute: String,
+    /// Create a local account for an LDAP user on first login.
+    pub allow_signup: bool,
+    /// Only create accounts whose directory groups map to a local group.
+    pub allow_signup_only_for_mapped_users: bool,
+    /// Directory group name to local group name.
+    pub group_map: BTreeMap<String, String>,
+    /// Connection and search timeout.
+    pub timeout_ms: u64,
+}
+
+impl Default for LdapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server: String::new(),
+            port: 389,
+            ssl: LdapSslMode::None,
+            ignore_certificate_errors: false,
+            bind_username: String::new(),
+            bind_password: String::new(),
+            search_base: String::new(),
+            user_search_filter: "(sAMAccountName={0})".into(),
+            group_attribute: "memberOf".into(),
+            allow_signup: true,
+            allow_signup_only_for_mapped_users: true,
+            group_map: BTreeMap::new(),
+            timeout_ms: 15_000,
+        }
+    }
+}
+
+impl LdapConfig {
+    /// Check invariants that serde cannot express. A disabled backend accepts
+    /// incomplete settings so it can be prepared in the file.
+    pub fn validate(&self) -> Result<()> {
+        for target in self.group_map.values() {
+            if !crate::auth::is_builtin_group(target) {
+                return Err(Error::Config(format!(
+                    "api.ldap.group_map maps to unknown group {target:?}"
+                )));
+            }
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.server.trim().is_empty() {
+            return Err(Error::Config(
+                "api.ldap.server is required when LDAP is enabled".into(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(Error::Config("api.ldap.port must be greater than 0".into()));
+        }
+        if self.search_base.trim().is_empty() {
+            return Err(Error::Config(
+                "api.ldap.search_base is required when LDAP is enabled".into(),
+            ));
+        }
+        if !self.user_search_filter.contains("{0}") {
+            return Err(Error::Config(
+                "api.ldap.user_search_filter must contain {0} for the user name".into(),
+            ));
+        }
+        if self.group_attribute.trim().is_empty() {
+            return Err(Error::Config(
+                "api.ldap.group_attribute must not be empty".into(),
+            ));
+        }
+        if !(1_000..=120_000).contains(&self.timeout_ms) {
+            return Err(Error::Config(
+                "api.ldap.timeout_ms must be between 1000 and 120000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// OpenID Connect single sign-on (`[api.sso]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SsoConfig {
+    pub enabled: bool,
+    /// Issuer/authority base URL, e.g. `https://login.example.com/realms/lan`.
+    pub authority: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// Explicit discovery document URL; defaults to
+    /// `<authority>/.well-known/openid-configuration`.
+    pub metadata_address: String,
+    /// Scopes requested from the provider. Must contain `openid`.
+    pub scopes: Vec<String>,
+    /// Explicit redirect URI; defaults to the address the request came in on
+    /// plus `/api/sso/callback`.
+    pub redirect_url: String,
+    /// Create a local account for an SSO user on first login.
+    pub allow_signup: bool,
+    /// Only create accounts whose provider groups map to a local group.
+    pub allow_signup_only_for_mapped_users: bool,
+    /// Provider group (or role) to local group name.
+    pub group_map: BTreeMap<String, String>,
+    /// Replace a user's local groups with the mapped provider groups on every
+    /// login (upstream's "managed groups" switch).
+    pub managed_groups: bool,
+}
+
+impl Default for SsoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            authority: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            metadata_address: String::new(),
+            scopes: vec!["openid".into(), "profile".into(), "email".into()],
+            redirect_url: String::new(),
+            allow_signup: true,
+            allow_signup_only_for_mapped_users: true,
+            group_map: BTreeMap::new(),
+            managed_groups: true,
+        }
+    }
+}
+
+impl SsoConfig {
+    pub fn validate(&self) -> Result<()> {
+        for target in self.group_map.values() {
+            if !crate::auth::is_builtin_group(target) {
+                return Err(Error::Config(format!(
+                    "api.sso.group_map maps to unknown group {target:?}"
+                )));
+            }
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.authority.trim().is_empty() && self.metadata_address.trim().is_empty() {
+            return Err(Error::Config(
+                "api.sso.authority or api.sso.metadata_address is required when SSO is enabled"
+                    .into(),
+            ));
+        }
+        for (key, value) in [
+            ("authority", &self.authority),
+            ("metadata_address", &self.metadata_address),
+            ("redirect_url", &self.redirect_url),
+        ] {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let url = reqwest::Url::parse(value.trim()).map_err(|error| {
+                Error::Config(format!("invalid api.sso.{key} {value:?}: {error}"))
+            })?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(Error::Config(format!(
+                    "api.sso.{key} must use http or https"
+                )));
+            }
+        }
+        if self.client_id.trim().is_empty() {
+            return Err(Error::Config(
+                "api.sso.client_id is required when SSO is enabled".into(),
+            ));
+        }
+        if !self.scopes.iter().any(|scope| scope == "openid") {
+            return Err(Error::Config(
+                "api.sso.scopes must contain \"openid\"".into(),
+            ));
+        }
+        if self.scopes.iter().any(|scope| scope.trim().is_empty()) {
+            return Err(Error::Config(
+                "api.sso.scopes must not contain empty entries".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Discovery document URL: `metadata_address` when set, else derived from
+    /// the authority.
+    pub fn discovery_url(&self) -> Option<String> {
+        let metadata = self.metadata_address.trim();
+        if !metadata.is_empty() {
+            return Some(metadata.to_owned());
+        }
+        let authority = self.authority.trim().trim_end_matches('/');
+        (!authority.is_empty())
+            .then(|| format!("{authority}/.well-known/openid-configuration"))
     }
 }
 

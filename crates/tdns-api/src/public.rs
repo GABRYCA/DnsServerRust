@@ -30,6 +30,9 @@ pub struct LoginRequest {
     #[serde(default)]
     pub username: Option<String>,
     pub password: String,
+    /// TOTP code, required when the account has 2FA enabled.
+    #[serde(default)]
+    pub totp: Option<String>,
 }
 
 /// `POST /api/login`
@@ -43,10 +46,21 @@ pub async fn login(
         .acquire_owned()
         .await
         .map_err(|_| ApiError::internal("login limiter closed"))?;
-    let token = state
+    match state
         .control()
         .auth()
-        .login(body.username.as_deref(), &body.password, ip)
-        .map_err(|error| ApiError::unauthorized(error.to_string()))?;
-    Ok(Json(json!({ "status": "ok", "token": token })))
+        .login(
+            body.username.as_deref(),
+            &body.password,
+            body.totp.as_deref(),
+            ip,
+        )
+        .await
+    {
+        Ok(token) => Ok(Json(json!({ "status": "ok", "token": token }))),
+        Err(tdns_core::error::Error::TotpRequired) => Err(ApiError::totp_required(
+            "a time-based one-time password is required",
+        )),
+        Err(error) => Err(ApiError::unauthorized(error.to_string())),
+    }
 }

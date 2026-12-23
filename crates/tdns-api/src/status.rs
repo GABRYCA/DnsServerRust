@@ -50,13 +50,14 @@ pub async fn dashboard_stats(
     Ok(Json(control.stats().snapshot(control.cache().stats())))
 }
 
-/// `GET /api/settings` - the full configuration; it holds no secrets.
+/// `GET /api/settings` - the full configuration; secrets (TSIG keys, LDAP
+/// bind password, SSO client secret, cluster token) are redacted.
 pub async fn settings(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Config>, ApiError> {
     require(&principal, Section::Settings, Permissions::VIEW)?;
-    Ok(Json(state.control().config().clone()))
+    Ok(Json(state.control().config().redacted()))
 }
 
 /// `GET /metrics` - Prometheus text exposition.
