@@ -59,20 +59,24 @@ cargo run --release -p tdns-core --example udp_bench -- \
 ```
 
 It is a loopback measurement on one machine where clients and server share the
-same runtime and CPU, so it is client-bound (a trivial UDP echo server reaches
-the same order of magnitude): use it for relative comparisons, not as an
-absolute ceiling. Measured on the environment above, 10 000-record zone,
-64 clients x 32 outstanding:
+same runtime and CPU, so it is client-bound and its absolute numbers swing by
+several times between runs (a trivial UDP echo server reaches the same order of
+magnitude): use it only for paired, relative comparisons, not as an absolute
+ceiling. Measured on the environment above in six paired runs alternating the
+0.4.0 server and the 0.5.0 one (10 000-record zone, 64 clients x 32
+outstanding):
 
 | Metric | Before 0.5.0 | After 0.5.0 |
 | --- | --- | --- |
-| Throughput | ~707k QPS (618-712k) | ~736k QPS (730-744k) |
-| p50 latency | 2.56 ms | 2.56 ms |
-| p99 latency | 7.17 ms | 4.10 ms |
-| Max latency | 0.45-2.6 s | 10-13 ms |
+| Throughput | 181-712k QPS (median ~455k) | 241-744k QPS (median ~490k) |
+| p50 latency | 2.0-8.2 ms | 2.6-7.2 ms |
+| p99 latency | 7.2-20.5 ms | 4.1-28.7 ms |
+| Max latency | 0.45-2.6 s | 10-104 ms |
 
-The throughput difference is small (the harness is the bottleneck), but tail
-latency is where the UDP changes show: multi-second outliers are gone.
+Only the tail is conclusive: every pre-change run ended with a multi-hundred-
+millisecond (or multi-second) outlier, while every post-change run stayed under
+104 ms. Throughput and percentiles overlap because the harness, not the server,
+is the bottleneck.
 
 
 ## What the architecture does for performance
