@@ -94,10 +94,7 @@ fn packet_path(criterion: &mut Criterion) {
 
     let mut query = Message::query();
     query.metadata.recursion_desired = true;
-    query.add_query(Query::query(
-        name("host5000.bench.example."),
-        RecordType::A,
-    ));
+    query.add_query(Query::query(name("host5000.bench.example."), RecordType::A));
     let packet = wire::encode(&query).unwrap();
     let peer = "127.0.0.1".parse().unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -128,7 +125,9 @@ fn packet_path(criterion: &mut Criterion) {
     });
     let response = runtime.block_on(async {
         match handle_packet(&control, &packet, peer, Transport::Udp).await {
-            Some(tdns_core::server::PacketOutcome::Response(bytes)) => wire::decode(&bytes).unwrap(),
+            Some(tdns_core::server::PacketOutcome::Response(bytes)) => {
+                wire::decode(&bytes).unwrap()
+            }
             _ => panic!("expected a response"),
         }
     });

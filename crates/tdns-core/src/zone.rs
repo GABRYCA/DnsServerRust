@@ -328,9 +328,10 @@ impl ZoneData {
         }
         existing.insert(origin.clone());
         self.existing = existing;
-        self.has_delegations = self.records.iter().any(|(owner, types)| {
-            owner != origin && types.contains_key(&RecordType::NS)
-        });
+        self.has_delegations = self
+            .records
+            .iter()
+            .any(|(owner, types)| owner != origin && types.contains_key(&RecordType::NS));
         self.has_app_records = self
             .records
             .values()

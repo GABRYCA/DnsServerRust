@@ -246,7 +246,12 @@ impl RateLimiter {
             let Some(group) = group_for(peer, rule.network.prefix_len()) else {
                 continue;
             };
-            let total = record(&mut state, (group, bucket_class), minute, self.sample_minutes);
+            let total = record(
+                &mut state,
+                (group, bucket_class),
+                minute,
+                self.sample_minutes,
+            );
             if total / self.sample_minutes >= limit {
                 let prefix = rule.network.prefix_len();
                 if exceeded

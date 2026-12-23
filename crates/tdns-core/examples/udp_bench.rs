@@ -85,7 +85,7 @@ async fn main() -> ExitCode {
 async fn run(options: Options) -> Result<()> {
     if options.echo {
         return run_echo(options).await;
-    }    // Server setup mirrors tests/server.rs::start, with everything that
+    } // Server setup mirrors tests/server.rs::start, with everything that
     // would add noise to the measurement switched off.
     let dir = tempfile::tempdir()?;
     let mut config = Config::default();
