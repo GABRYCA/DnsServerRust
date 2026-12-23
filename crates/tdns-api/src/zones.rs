@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tdns_core::{
     auth::{Permissions, Principal, Section},
-    dnssec::{DNSKEY_TTL, DnssecAlgorithm},
+    dnssec::{DNSKEY_TTL, DnssecAlgorithm, Nsec3Params},
     zone::{self, FwdProtocol, FwdTarget, ZoneCreateOptions, ZoneInfo, ZoneKind},
 };
 use tdns_proto::dns::Name;
@@ -393,6 +393,81 @@ pub async fn import(
 pub struct SignZone {
     /// `"ed25519"` (default) or `"ecdsa-p256"`.
     algorithm: Option<String>,
+    /// `"nsec"` or `"nsec3"`; omitted keeps the zone's current proof mode
+    /// (NSEC for a new signing).
+    #[serde(default)]
+    nx_proof: Option<String>,
+    /// NSEC3 iterations (upstream default 0, maximum 50).
+    #[serde(default)]
+    iterations: Option<u16>,
+    /// NSEC3 random salt length in bytes (upstream default 0, maximum 32).
+    /// Ignored when `salt` is present.
+    #[serde(default)]
+    salt_length: Option<u8>,
+    /// Explicit NSEC3 salt as hex; wins over `salt_length`.
+    #[serde(default)]
+    salt: Option<String>,
+    /// Enables NSEC3 Opt-Out (insecure delegations omitted). Default false.
+    #[serde(default)]
+    opt_out: Option<bool>,
+}
+
+/// Resolve the requested proof mode into signing parameters.
+fn resolve_nsec3_params(
+    nx_proof: Option<&str>,
+    iterations: Option<u16>,
+    salt_length: Option<u8>,
+    salt: Option<&str>,
+    opt_out: Option<bool>,
+) -> Result<Option<Nsec3Params>, ApiError> {
+    let Some(proof) = nx_proof else {
+        return Ok(None);
+    };
+    match proof.to_ascii_lowercase().as_str() {
+        "nsec" => Ok(None),
+        "nsec3" => {
+            let params = if let Some(hex_salt) = salt {
+                if !hex_salt.is_empty() && hex_salt.len() % 2 != 0 {
+                    return Err(ApiError::bad_request(
+                        "NSEC3 salt hex must have even length",
+                    ));
+                }
+                let bytes = hex::decode(hex_salt).map_err(|error| {
+                    ApiError::bad_request(format!("invalid NSEC3 salt hex: {error}"))
+                })?;
+                Nsec3Params {
+                    iterations: iterations.unwrap_or(0),
+                    salt: bytes,
+                    opt_out: opt_out.unwrap_or(false),
+                }
+            } else {
+                Nsec3Params::random(
+                    iterations.unwrap_or(0),
+                    usize::from(salt_length.unwrap_or(0)),
+                    opt_out.unwrap_or(false),
+                )
+                .map_err(|error| ApiError::bad_request(error.to_string()))?
+            };
+            params
+                .validate()
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            Ok(Some(params))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unknown nxProof {other:?}; use nsec or nsec3"
+        ))),
+    }
+}
+
+fn sign_response(status: &tdns_core::dnssec::DnssecStatus) -> Json<Value> {
+    Json(json!({
+        "status": status.status,
+        "algorithm": status.algorithm,
+        "ksk_keytag": status.ksk_keytag,
+        "zsk_keytag": status.zsk_keytag,
+        "nsec3": status.nsec3,
+        "dnskey_ttl": DNSKEY_TTL,
+    }))
 }
 
 /// `GET /api/zones/{zone}/dnssec`
@@ -449,15 +524,79 @@ pub async fn dnssec_sign(
             .into_response());
     }
 
-    let status = zones.sign_zone(&name, algorithm)?;
-    Ok(Json(json!({
-        "status": status.status,
-        "algorithm": status.algorithm,
-        "ksk_keytag": status.ksk_keytag,
-        "zsk_keytag": status.zsk_keytag,
-        "dnskey_ttl": DNSKEY_TTL,
-    }))
-    .into_response())
+    // Proof mode: explicit `nxProof` wins; omitted keeps the current mode
+    // (sign_zone_with_proof receives the persisted parameters, if any).
+    let proof = resolve_nsec3_params(
+        body.nx_proof.as_deref(),
+        body.iterations,
+        body.salt_length,
+        body.salt.as_deref(),
+        body.opt_out,
+    )?;
+    let status = if body.nx_proof.is_none() {
+        zones.sign_zone(&name, algorithm)?
+    } else {
+        zones.sign_zone_with_proof(&name, algorithm, proof)?
+    };
+    Ok(sign_response(&status).into_response())
+}
+
+/// `POST /api/zones/{zone}/dnssec/nsec3` - convert a signed zone to NSEC3 or
+/// update its NSEC3 parameters (full re-signing).
+pub async fn dnssec_convert_nsec3(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+    ApiJson(body): ApiJson<SignZone>,
+) -> Result<Response, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
+    let zones = state.control().zones();
+    let current = zones.dnssec_status(&name)?;
+    let Some(algorithm) = current.algorithm else {
+        return Err(ApiError::bad_request(format!(
+            "zone {name} is not signed; sign it first"
+        )));
+    };
+    let proof = resolve_nsec3_params(
+        Some("nsec3"),
+        body.iterations,
+        body.salt_length,
+        body.salt.as_deref(),
+        body.opt_out,
+    )?
+    .ok_or_else(|| ApiError::internal("nsec3 proof resolution failed"))?;
+    let status = zones.sign_zone_with_proof(&name, algorithm, Some(proof))?;
+    Ok(sign_response(&status).into_response())
+}
+
+/// `POST /api/zones/{zone}/dnssec/nsec` - convert an NSEC3-signed zone back
+/// to NSEC (full re-signing).
+pub async fn dnssec_convert_nsec(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Response, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
+    let zones = state.control().zones();
+    let current = zones.dnssec_status(&name)?;
+    let Some(algorithm) = current.algorithm else {
+        return Err(ApiError::bad_request(format!(
+            "zone {name} is not signed; sign it first"
+        )));
+    };
+    if current.nsec3.is_none() {
+        return Err(ApiError::bad_request(format!(
+            "zone {name} is not NSEC3-signed"
+        )));
+    }
+    let status = zones.sign_zone_with_proof(&name, algorithm, None)?;
+    Ok(sign_response(&status).into_response())
 }
 
 /// `POST /api/zones/{zone}/dnssec/unsigned` - remove the signatures and

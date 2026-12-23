@@ -1,4 +1,4 @@
-//! DNSSEC zone signing (NSEC) for authoritative zones.
+//! DNSSEC zone signing (NSEC and NSEC3) for authoritative zones.
 //!
 //! Signed records are kept in an in-memory [`SigningOverlay`] instead of being
 //! added to [`ZoneData`](crate::zone::ZoneData): hickory's text parser rejects
@@ -24,11 +24,12 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair},
 };
+use data_encoding::BASE32_DNSSEC;
 use hickory_proto::{
     dnssec::{
-        Algorithm, DnssecSigner, SigningKey, TBS,
+        Algorithm, DnssecSigner, Nsec3HashAlgorithm, SigningKey, TBS,
         crypto::{EcdsaSigningKey, Ed25519SigningKey},
-        rdata::{DNSKEY, DNSSECRData, NSEC, RRSIG, SigInput},
+        rdata::{DNSKEY, DNSSECRData, NSEC, NSEC3, NSEC3PARAM, RRSIG, SigInput},
     },
     rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber},
 };
@@ -94,26 +95,126 @@ impl Serialize for DnssecAlgorithm {
     }
 }
 
+/// Maximum NSEC3 iterations accepted when signing (upstream parity; the
+/// validator allows up to 100 for foreign zones).
+pub const MAX_SIGNING_NSEC3_ITERATIONS: u16 = 50;
+
+/// Maximum NSEC3 salt length in bytes accepted when signing (upstream parity).
+pub const MAX_NSEC3_SALT_LEN: usize = 32;
+
+/// NSEC3 parameters of a zone (RFC 5155). The hash algorithm is always SHA-1
+/// (algorithm 1), matching upstream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nsec3Params {
+    pub iterations: u16,
+    #[serde(with = "salt_hex")]
+    pub salt: Vec<u8>,
+    /// Opt-Out: insecure delegations (NS without DS) may be omitted from the
+    /// chain. Disabled by default, as upstream.
+    #[serde(default)]
+    pub opt_out: bool,
+}
+
+mod salt_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(salt: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(salt))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        hex::decode(text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Nsec3Params {
+    /// Parameters with a fresh random salt of `salt_len` bytes.
+    pub fn random(iterations: u16, salt_len: usize, opt_out: bool) -> Result<Self> {
+        if salt_len > MAX_NSEC3_SALT_LEN {
+            return Err(Error::zone(format!(
+                "NSEC3 salt length {salt_len} exceeds the maximum of {MAX_NSEC3_SALT_LEN} bytes"
+            )));
+        }
+        let mut salt = vec![0u8; salt_len];
+        if !salt.is_empty() {
+            aws_lc_rs::rand::fill(&mut salt)
+                .map_err(|error| Error::zone(format!("cannot generate NSEC3 salt: {error}")))?;
+        }
+        let params = Self {
+            iterations,
+            salt,
+            opt_out,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Check the signing caps (iterations and salt length).
+    pub fn validate(&self) -> Result<()> {
+        if self.iterations > MAX_SIGNING_NSEC3_ITERATIONS {
+            return Err(Error::zone(format!(
+                "NSEC3 iterations {} exceeds the maximum of {MAX_SIGNING_NSEC3_ITERATIONS}",
+                self.iterations
+            )));
+        }
+        if self.salt.len() > MAX_NSEC3_SALT_LEN {
+            return Err(Error::zone(format!(
+                "NSEC3 salt length {} exceeds the maximum of {MAX_NSEC3_SALT_LEN} bytes",
+                self.salt.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Public NSEC3 parameters in a [`DnssecStatus`].
+#[derive(Debug, Clone, Serialize)]
+pub struct Nsec3Status {
+    pub iterations: u16,
+    pub salt: String,
+    pub salt_length: usize,
+    pub opt_out: bool,
+}
+
+impl From<&Nsec3Params> for Nsec3Status {
+    fn from(params: &Nsec3Params) -> Self {
+        Self {
+            iterations: params.iterations,
+            salt: hex::encode(&params.salt),
+            salt_length: params.salt.len(),
+            opt_out: params.opt_out,
+        }
+    }
+}
+
 /// Public DNSSEC state of a zone.
 #[derive(Debug, Clone, Serialize)]
 pub struct DnssecStatus {
-    /// `"signed-nsec"` or `"unsigned"`.
-    pub status: &'static str,
+    /// `"signed-nsec"`, `"signed-nsec3"` or `"unsigned"`.
+    pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<DnssecAlgorithm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ksk_keytag: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zsk_keytag: Option<u16>,
+    /// NSEC3 parameters, present only for NSEC3-signed zones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nsec3: Option<Nsec3Status>,
 }
 
 impl DnssecStatus {
     pub fn unsigned() -> Self {
         Self {
-            status: "unsigned",
+            status: "unsigned".to_owned(),
             algorithm: None,
             ksk_keytag: None,
             zsk_keytag: None,
+            nsec3: None,
         }
     }
 }
@@ -161,9 +262,138 @@ impl ZoneKeys {
 pub struct SigningOverlay {
     records: HashMap<Name, Vec<Record>>,
     nsecs: BTreeMap<Name, Record>,
+    nsec3: Option<Arc<Nsec3Index>>,
     keys: Arc<ZoneKeys>,
     ksk_keytag: u16,
     zsk_keytag: u16,
+}
+
+/// Index of an NSEC3 chain by binary owner hash, in hash order (RFC 5155
+/// §1.3). Built either by signing a primary zone or from the transferred
+/// records of a secondary NSEC3 zone.
+#[derive(Debug)]
+pub struct Nsec3Index {
+    iterations: u16,
+    salt: Vec<u8>,
+    /// Binary owner hash -> NSEC3 record.
+    records: BTreeMap<Vec<u8>, Record>,
+}
+
+impl Nsec3Index {
+    pub fn iterations(&self) -> u16 {
+        self.iterations
+    }
+
+    pub fn salt(&self) -> &[u8] {
+        &self.salt
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn params(&self) -> Nsec3Params {
+        Nsec3Params {
+            iterations: self.iterations,
+            salt: self.salt.clone(),
+            opt_out: self.records.values().any(nsec3_opt_out),
+        }
+    }
+
+    /// The RFC 5155 iterated SHA-1 hash of `name` under this index's
+    /// parameters (canonical wire form, lowercase).
+    pub fn hash_name(&self, name: &Name) -> Option<Vec<u8>> {
+        Nsec3HashAlgorithm::SHA1
+            .hash(&self.salt, name, self.iterations)
+            .ok()
+            .map(|digest| digest.as_ref().to_vec())
+    }
+
+    /// The NSEC3 whose owner hash equals `hash`, if any.
+    pub fn matching_hash(&self, hash: &[u8]) -> Option<&Record> {
+        self.records.get(hash)
+    }
+
+    /// The NSEC3 owned (in hash space) by `name`, if it exists.
+    pub fn matching_name(&self, name: &Name) -> Option<&Record> {
+        let hash = self.hash_name(name)?;
+        self.matching_hash(&hash)
+    }
+
+    /// The NSEC3 whose (owner, next) interval covers `hash`, wrapping.
+    pub fn covering_hash(&self, hash: &[u8]) -> Option<&Record> {
+        self.records
+            .range(..hash.to_vec())
+            .next_back()
+            .map(|(_, record)| record)
+            .or_else(|| self.records.values().next_back())
+    }
+
+    /// The NSEC3 covering `name`'s hash, if the chain is non-empty.
+    pub fn covering_name(&self, name: &Name) -> Option<&Record> {
+        let hash = self.hash_name(name)?;
+        self.covering_hash(&hash)
+    }
+
+    /// Every NSEC3 record in the chain, in hash order.
+    pub fn records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
+
+    /// Build an index from zone records (secondary of an NSEC3 zone). Returns
+    /// `None` unless the apex carries a SHA-1 `NSEC3PARAM` within the
+    /// validator iteration cap.
+    pub fn from_zone_records(
+        origin: &Name,
+        records: &HashMap<Name, HashMap<RecordType, Vec<Record>>>,
+    ) -> Option<Self> {
+        let param_records = records
+            .get(&origin.canonical())?
+            .get(&RecordType::NSEC3PARAM)?;
+        let mut params: Option<(u16, Vec<u8>)> = None;
+        for record in param_records {
+            if let RData::DNSSEC(DNSSECRData::NSEC3PARAM(param)) = &record.data
+                && param.hash_algorithm() == Nsec3HashAlgorithm::SHA1
+                && param.iterations() <= crate::dnssec_validate::MAX_NSEC3_ITERATIONS
+            {
+                params = Some((param.iterations(), param.salt().to_vec()));
+                break;
+            }
+        }
+        let (iterations, salt) = params?;
+        let mut index = BTreeMap::new();
+        for (owner, types) in records {
+            let Some(set) = types.get(&RecordType::NSEC3) else {
+                continue;
+            };
+            let Some(label) = owner.iter().next() else {
+                continue;
+            };
+            let Some(hash) = crate::dnssec_validate::base32hex_decode(label) else {
+                continue;
+            };
+            if let Some(record) = set.first() {
+                index.entry(hash).or_insert_with(|| record.clone());
+            }
+        }
+        if index.is_empty() {
+            return None;
+        }
+        Some(Self {
+            iterations,
+            salt,
+            records: index,
+        })
+    }
+}
+
+/// Whether `record` is an NSEC3 with the Opt-Out bit set.
+pub fn nsec3_opt_out(record: &Record) -> bool {
+    matches!(&record.data, RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) if nsec3.opt_out())
 }
 
 impl fmt::Debug for SigningOverlay {
@@ -196,11 +426,62 @@ impl SigningOverlay {
 
     pub fn status(&self) -> DnssecStatus {
         DnssecStatus {
-            status: "signed-nsec",
+            status: if self.nsec3.is_some() {
+                "signed-nsec3"
+            } else {
+                "signed-nsec"
+            }
+            .to_owned(),
             algorithm: Some(self.algorithm()),
             ksk_keytag: Some(self.ksk_keytag),
             zsk_keytag: Some(self.zsk_keytag),
+            nsec3: self.nsec3_params().map(|params| Nsec3Status::from(&params)),
         }
+    }
+
+    /// The NSEC3 chain index when this zone is NSEC3-signed.
+    pub fn nsec3(&self) -> Option<&Arc<Nsec3Index>> {
+        self.nsec3.as_ref()
+    }
+
+    /// The persisted NSEC3 parameters, when NSEC3-signed.
+    pub fn nsec3_params(&self) -> Option<Nsec3Params> {
+        self.nsec3.as_ref().map(|index| index.params())
+    }
+
+    /// Whether `name` is owned by the denial chain (an NSEC owner, or the
+    /// hashed owner of an NSEC3). Used to keep synthetic owners uneditable.
+    pub fn owns(&self, name: &Name) -> bool {
+        if self.nsecs.contains_key(&name.canonical()) {
+            return true;
+        }
+        self.nsec3
+            .as_ref()
+            .is_some_and(|index| index.matching_name(name).is_some())
+            || self.records.get(&name.canonical()).is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record.record_type() == RecordType::NSEC3)
+            })
+    }
+
+    /// DNSSEC records to merge into a zone transfer (DNSKEY, RRSIG, NSEC,
+    /// NSEC3, NSEC3PARAM) from every overlay owner.
+    pub fn transfer_records(&self) -> impl Iterator<Item = Record> + '_ {
+        self.records
+            .values()
+            .flatten()
+            .filter(|record| {
+                matches!(
+                    record.record_type(),
+                    RecordType::DNSKEY
+                        | RecordType::RRSIG
+                        | RecordType::NSEC
+                        | RecordType::NSEC3
+                        | RecordType::NSEC3PARAM
+                )
+            })
+            .cloned()
     }
 
     /// Every overlay record at `name` (DNSKEY, NSEC and RRSIGs).
@@ -282,6 +563,38 @@ struct KeyMeta {
     ksk_keytag: u16,
     zsk_keytag: u16,
     created_unix: u64,
+    /// NSEC3 parameters; absent means NSEC signing (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nsec3: Option<Nsec3Params>,
+}
+
+/// Load the persisted NSEC3 parameters of the zone whose keys live in `dir`,
+/// or `None` for an NSEC-signed (or unsigned) zone.
+pub fn load_nsec3_params(dir: &Path) -> Result<Option<Nsec3Params>> {
+    let meta_bytes = match fs::read(dir.join(META_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta: KeyMeta = serde_json::from_slice(&meta_bytes)
+        .map_err(|error| Error::zone(format!("invalid DNSSEC metadata: {error}")))?;
+    Ok(meta.nsec3)
+}
+
+/// Persist (or clear, with `None`) the NSEC3 parameters of a signed zone.
+/// Clearing converts the zone back to NSEC on its next signing.
+pub fn set_nsec3_params(dir: &Path, params: Option<&Nsec3Params>) -> Result<()> {
+    if let Some(params) = params {
+        params.validate()?;
+    }
+    let meta_path = dir.join(META_FILE);
+    let meta_bytes = fs::read(&meta_path)?;
+    let mut meta: KeyMeta = serde_json::from_slice(&meta_bytes)
+        .map_err(|error| Error::zone(format!("invalid DNSSEC metadata: {error}")))?;
+    meta.nsec3 = params.cloned();
+    let meta_json = serde_json::to_vec_pretty(&meta)
+        .map_err(|error| Error::zone(format!("cannot serialize DNSSEC metadata: {error}")))?;
+    write_secret(&meta_path, &meta_json)
 }
 
 /// Load the key pair of a zone, or `None` when the zone has no keys.
@@ -336,6 +649,7 @@ pub fn create_keys(dir: &Path, origin: &Name, algorithm: DnssecAlgorithm) -> Res
         ksk_keytag,
         zsk_keytag,
         created_unix: unix_now(),
+        nsec3: None,
     };
     let meta_json = serde_json::to_vec_pretty(&meta)
         .map_err(|error| Error::zone(format!("cannot serialize DNSSEC metadata: {error}")))?;
@@ -433,14 +747,28 @@ fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// Sign `data` with `keys`, producing the overlay records for `origin`.
-///
-/// The unsigned zone data is never modified. `now` is the signature
-/// inception reference (Unix seconds).
+/// Sign `data` with `keys` using NSEC proofs, producing the overlay records
+/// for `origin`.
+#[allow(dead_code)] // kept as the NSEC convenience used by tests/callers
 pub(crate) fn sign_zone(
     origin: &Name,
     data: &ZoneData,
     keys: &Arc<ZoneKeys>,
+    now: u32,
+) -> Result<SigningOverlay> {
+    sign_zone_with(origin, data, keys, None, now)
+}
+
+/// Sign `data` with `keys`, producing the overlay records for `origin`.
+///
+/// With `nsec3 = Some(params)` the denial chain is NSEC3 (RFC 5155);
+/// otherwise it is NSEC (RFC 4034). The unsigned zone data is never modified.
+/// `now` is the signature inception reference (Unix seconds).
+pub(crate) fn sign_zone_with(
+    origin: &Name,
+    data: &ZoneData,
+    keys: &Arc<ZoneKeys>,
+    nsec3: Option<&Nsec3Params>,
     now: u32,
 ) -> Result<SigningOverlay> {
     let origin = origin.canonical();
@@ -547,56 +875,46 @@ pub(crate) fn sign_zone(
         }
     }
 
-    // NSEC chain over every existing name (owner names and empty
-    // non-terminals, minus glue below a cut), in RFC 4034 §6.1 canonical
-    // order. `Name`'s `Ord` implements exactly that ordering.
-    let mut chain: Vec<Name> = data
-        .existing
-        .iter()
-        .filter(|name| !is_below_delegation(name, &delegations))
-        .cloned()
-        .collect();
-    chain.sort();
-    chain.dedup();
-    if chain.is_empty() {
-        chain.push(origin.clone());
-    }
-    let nsec_ttl = if minimum == 0 {
+    let denial_ttl = if minimum == 0 {
         soa.ttl.max(1)
     } else {
         minimum
     };
-    let mut nsecs = BTreeMap::new();
-    for (index, owner) in chain.iter().enumerate() {
-        let next = chain
-            .get(index + 1)
-            .cloned()
-            .unwrap_or_else(|| chain[0].clone());
-        let types = nsec_types(data, owner, &origin, &delegations);
-        let nsec = NSEC::new(next, types);
-        let record = Record::from_rdata(
-            owner.clone(),
-            nsec_ttl,
-            RData::DNSSEC(DNSSECRData::NSEC(nsec)),
-        );
-        let signature = sign_rrset(
-            owner,
-            RecordType::NSEC,
-            nsec_ttl,
-            std::slice::from_ref(&record),
-            &keys.zsk,
-            inception,
-            expiration,
-        )?;
-        let entry = records.entry(owner.clone()).or_default();
-        entry.push(record.clone());
-        entry.push(signature);
-        nsecs.insert(owner.clone(), record);
-    }
+    let (nsecs, nsec3_index) = match nsec3 {
+        Some(params) => {
+            params.validate()?;
+            let index = sign_nsec3(
+                &origin,
+                data,
+                keys,
+                params,
+                &delegations,
+                denial_ttl,
+                inception,
+                expiration,
+                &mut records,
+            )?;
+            (BTreeMap::new(), Some(index))
+        }
+        None => {
+            let nsecs = sign_nsec(
+                &origin,
+                data,
+                &delegations,
+                denial_ttl,
+                keys,
+                inception,
+                expiration,
+                &mut records,
+            )?;
+            (nsecs, None)
+        }
+    };
 
     Ok(SigningOverlay {
         records,
         nsecs,
+        nsec3: nsec3_index,
         keys: Arc::clone(keys),
         ksk_keytag: keys.ksk_keytag,
         zsk_keytag: keys.zsk_keytag,
@@ -642,6 +960,248 @@ fn nsec_types(
     types.sort_by_key(|record_type| u16::from(*record_type));
     types.dedup();
     types
+}
+
+/// Build the NSEC chain (RFC 4034 §6.1 canonical order) over every existing
+/// name minus glue below a cut, signing each NSEC with the ZSK.
+#[allow(clippy::too_many_arguments)]
+fn sign_nsec(
+    origin: &Name,
+    data: &ZoneData,
+    delegations: &HashSet<Name>,
+    ttl: u32,
+    keys: &ZoneKeys,
+    inception: u32,
+    expiration: u32,
+    records: &mut HashMap<Name, Vec<Record>>,
+) -> Result<BTreeMap<Name, Record>> {
+    let mut chain: Vec<Name> = data
+        .existing
+        .iter()
+        .filter(|name| !is_below_delegation(name, delegations))
+        .cloned()
+        .collect();
+    chain.sort();
+    chain.dedup();
+    if chain.is_empty() {
+        chain.push(origin.clone());
+    }
+    let mut nsecs = BTreeMap::new();
+    for (index, owner) in chain.iter().enumerate() {
+        let next = chain
+            .get(index + 1)
+            .cloned()
+            .unwrap_or_else(|| chain[0].clone());
+        let types = nsec_types(data, owner, origin, delegations);
+        let nsec = NSEC::new(next, types);
+        let record = Record::from_rdata(owner.clone(), ttl, RData::DNSSEC(DNSSECRData::NSEC(nsec)));
+        let signature = sign_rrset(
+            owner,
+            RecordType::NSEC,
+            ttl,
+            std::slice::from_ref(&record),
+            &keys.zsk,
+            inception,
+            expiration,
+        )?;
+        let entry = records.entry(owner.clone()).or_default();
+        entry.push(record.clone());
+        entry.push(signature);
+        nsecs.insert(owner.clone(), record);
+    }
+    Ok(nsecs)
+}
+
+/// The RFC 5155 iterated SHA-1 hash of `name` under `params`.
+fn nsec3_hash(params: &Nsec3Params, name: &Name) -> Result<Vec<u8>> {
+    Nsec3HashAlgorithm::SHA1
+        .hash(&params.salt, name, params.iterations)
+        .map(|digest| digest.as_ref().to_vec())
+        .map_err(|error| proto_error(format!("cannot hash {name} for NSEC3: {error}")))
+}
+
+/// The owner name `<base32hex(hash)>.<origin>` of an NSEC3 record.
+fn nsec3_owner_name(origin: &Name, hash: &[u8]) -> Result<Name> {
+    let label = BASE32_DNSSEC.encode(hash).to_ascii_lowercase();
+    Name::from_ascii(format!("{label}.{origin}"))
+        .map_err(|error| proto_error(format!("invalid NSEC3 owner name: {error}")))
+}
+
+/// Type bitmap of the NSEC3 for `owner` (RFC 5155 §7.1): the types present at
+/// the original owner. `NSEC3` itself never appears; `RRSIG` appears only
+/// when at least one RRset at the owner is signed by this zone (an insecure
+/// delegation or an empty non-terminal therefore has no `RRSIG` bit).
+fn nsec3_types(
+    data: &ZoneData,
+    owner: &Name,
+    origin: &Name,
+    delegations: &HashSet<Name>,
+) -> Vec<RecordType> {
+    let mut types = Vec::new();
+    let at_delegation = delegations.contains(owner);
+    if let Some(rrsets) = data.records.get(owner) {
+        for record_type in rrsets.keys() {
+            if matches!(
+                record_type,
+                RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3 | RecordType::NSEC3PARAM
+            ) {
+                continue;
+            }
+            if at_delegation && !matches!(record_type, RecordType::NS | RecordType::DS) {
+                continue;
+            }
+            types.push(*record_type);
+        }
+    }
+    if owner == origin {
+        types.push(RecordType::DNSKEY);
+        types.push(RecordType::NSEC3PARAM);
+    }
+    let only_referral_ns = at_delegation && types.iter().all(|t| *t == RecordType::NS);
+    if !types.is_empty() && !only_referral_ns {
+        types.push(RecordType::RRSIG);
+    }
+    types.sort_by_key(|record_type| u16::from(*record_type));
+    types.dedup();
+    types
+}
+
+/// Build and sign the NSEC3 chain (RFC 5155): one NSEC3 per authoritative
+/// name (owners and empty non-terminals, minus glue below a cut), linked in
+/// hashed-owner order, plus the apex `NSEC3PARAM`. With Opt-Out, insecure
+/// delegations are omitted and every NSEC3 carries the Opt-Out bit.
+#[allow(clippy::too_many_arguments)]
+fn sign_nsec3(
+    origin: &Name,
+    data: &ZoneData,
+    keys: &ZoneKeys,
+    params: &Nsec3Params,
+    delegations: &HashSet<Name>,
+    ttl: u32,
+    inception: u32,
+    expiration: u32,
+    records: &mut HashMap<Name, Vec<Record>>,
+) -> Result<Arc<Nsec3Index>> {
+    struct Entry {
+        owner: Name,
+        hash: Vec<u8>,
+        types: Vec<RecordType>,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    for owner in &data.existing {
+        if is_below_delegation(owner, delegations) {
+            // RFC 5155 §7.1: non-authoritative data is not represented.
+            continue;
+        }
+        if params.opt_out
+            && delegations.contains(owner)
+            && data
+                .records
+                .get(owner)
+                .is_none_or(|types| !types.contains_key(&RecordType::DS))
+        {
+            // Opt-Out span: an insecure delegation needs no NSEC3.
+            continue;
+        }
+        entries.push(Entry {
+            hash: nsec3_hash(params, owner)?,
+            types: nsec3_types(data, owner, origin, delegations),
+            owner: owner.clone(),
+        });
+    }
+    if entries.is_empty() {
+        entries.push(Entry {
+            hash: nsec3_hash(params, origin)?,
+            types: nsec3_types(data, origin, origin, delegations),
+            owner: origin.clone(),
+        });
+    }
+    entries.sort_by(|a, b| a.hash.cmp(&b.hash));
+
+    // Merge duplicate hashes for the same owner (defensive; ENTs are already
+    // single entries). A collision between distinct owners aborts signing:
+    // silently merging bitmaps could attribute one name's types to another.
+    let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match merged.last_mut() {
+            Some(last) if last.hash == entry.hash => {
+                if last.owner != entry.owner {
+                    return Err(Error::zone(format!(
+                        "NSEC3 hash collision between {} and {}; change the salt",
+                        last.owner, entry.owner
+                    )));
+                }
+                last.types.extend(entry.types);
+                last.types
+                    .sort_by_key(|record_type| u16::from(*record_type));
+                last.types.dedup();
+            }
+            _ => merged.push(entry),
+        }
+    }
+
+    let mut index_records: BTreeMap<Vec<u8>, Record> = BTreeMap::new();
+    for (position, entry) in merged.iter().enumerate() {
+        let next = merged[(position + 1) % merged.len()].hash.clone();
+        let nsec3 = NSEC3::try_new(
+            Nsec3HashAlgorithm::SHA1,
+            params.opt_out,
+            params.iterations,
+            params.salt.clone(),
+            next,
+            entry.types.clone(),
+        )
+        .map_err(|error| proto_error(format!("cannot build NSEC3: {error}")))?;
+        let owner = nsec3_owner_name(origin, &entry.hash)?;
+        let record =
+            Record::from_rdata(owner.clone(), ttl, RData::DNSSEC(DNSSECRData::NSEC3(nsec3)));
+        let signature = sign_rrset(
+            &owner,
+            RecordType::NSEC3,
+            ttl,
+            std::slice::from_ref(&record),
+            &keys.zsk,
+            inception,
+            expiration,
+        )?;
+        let slot = records.entry(owner).or_default();
+        slot.push(record.clone());
+        slot.push(signature);
+        index_records.insert(entry.hash.clone(), record);
+    }
+
+    // Apex NSEC3PARAM, flags always zero (RFC 5155 §4.1.2).
+    let param = NSEC3PARAM::try_new(
+        Nsec3HashAlgorithm::SHA1,
+        false,
+        params.iterations,
+        params.salt.clone(),
+    )
+    .map_err(|error| proto_error(format!("cannot build NSEC3PARAM: {error}")))?;
+    let param_record = Record::from_rdata(
+        origin.clone(),
+        ttl,
+        RData::DNSSEC(DNSSECRData::NSEC3PARAM(param)),
+    );
+    let param_sig = sign_rrset(
+        origin,
+        RecordType::NSEC3PARAM,
+        ttl,
+        std::slice::from_ref(&param_record),
+        &keys.zsk,
+        inception,
+        expiration,
+    )?;
+    let apex = records.entry(origin.clone()).or_default();
+    apex.push(param_record);
+    apex.push(param_sig);
+
+    Ok(Arc::new(Nsec3Index {
+        iterations: params.iterations,
+        salt: params.salt.clone(),
+        records: index_records,
+    }))
 }
 
 fn sign_rrset(
@@ -757,6 +1317,14 @@ mod tests {
                         .cloned()
                         .collect(),
                     RecordType::NSEC => vec![overlay.nsec_at(owner).expect("nsec").clone()],
+                    RecordType::NSEC3 => overlay
+                        .records_of(owner, RecordType::NSEC3)
+                        .cloned()
+                        .collect(),
+                    RecordType::NSEC3PARAM => overlay
+                        .records_of(owner, RecordType::NSEC3PARAM)
+                        .cloned()
+                        .collect(),
                     _ => data
                         .records
                         .get(&owner.canonical())
@@ -924,5 +1492,173 @@ mod tests {
         let root = key_dir(zone_dir, &Name::root());
         assert!(root.starts_with(zone_dir.join("dnssec")));
         assert_ne!(root, key_dir(zone_dir, &evil));
+    }
+
+    #[test]
+    fn nsec3_hash_matches_rfc5155_vectors() {
+        // RFC 5155 Appendix A: salt AA BB CC DD, 12 iterations.
+        let params = Nsec3Params {
+            iterations: 12,
+            salt: vec![0xaa, 0xbb, 0xcc, 0xdd],
+            opt_out: false,
+        };
+        for (owner, expected) in [
+            ("example.", "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom"),
+            ("x.w.example.", "b4um86eghhds6nea196smvmlo4ors995"),
+            ("c.x.w.example.", "0va5bpr2ou0vk0lbqeeljri88laipsfh"),
+            ("*.x.w.example.", "92pqneegtaue7pjatc3l3qnk738c6v5m"),
+        ] {
+            let hash = nsec3_hash(&params, &name(owner)).expect("hash");
+            assert_eq!(
+                BASE32_DNSSEC.encode(&hash).to_ascii_lowercase(),
+                expected,
+                "hash of {owner}"
+            );
+        }
+    }
+
+    fn nsec3_record_of(record: &Record) -> NSEC3 {
+        match &record.data {
+            RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) => nsec3.clone(),
+            other => panic!("not an NSEC3: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nsec3_overlay_builds_closed_chain_and_verifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = name("example.com.");
+        let data = zone_data(
+            &origin,
+            "www 300 IN A 192.0.2.1\n\
+             sub 300 IN NS ns1.sub\n\
+             ns1.sub 300 IN A 192.0.2.40\n\
+             *.wild 300 IN A 192.0.2.9\n",
+        );
+        let keys = create_keys(dir.path(), &origin, DnssecAlgorithm::Ed25519).expect("keys");
+        let params = Nsec3Params {
+            iterations: 0,
+            salt: vec![0xaa, 0xbb, 0xcc, 0xdd],
+            opt_out: false,
+        };
+        let overlay =
+            sign_zone_with(&origin, &data, &keys, Some(&params), NOW).expect("sign nsec3");
+
+        assert_eq!(overlay.status().status, "signed-nsec3");
+        assert!(
+            overlay.nsec_at(&origin).is_none(),
+            "NSEC3 zones have no NSEC chain"
+        );
+        let index = overlay.nsec3().expect("nsec3 index").clone();
+        // example.com, ns1, www, sub, *.wild, wild (ENT) = 6; glue ns1.sub excluded.
+        assert_eq!(index.len(), 6, "one NSEC3 per authoritative name");
+        assert!(index.matching_name(&name("www.example.com.")).is_some());
+        assert!(index.matching_name(&name("wild.example.com.")).is_some());
+        assert!(index.matching_name(&name("ns1.sub.example.com.")).is_none());
+
+        // Closed chain in hash order, wrapping to the first hash.
+        let chain: Vec<&Record> = index.records().collect();
+        let hashes: Vec<Vec<u8>> = chain
+            .iter()
+            .map(|record| {
+                crate::dnssec_validate::base32hex_decode(record.name.iter().next().expect("label"))
+                    .expect("hash")
+            })
+            .collect();
+        let mut sorted = hashes.clone();
+        sorted.sort();
+        assert_eq!(hashes, sorted);
+        for (position, record) in chain.iter().enumerate() {
+            let expected = &hashes[(position + 1) % hashes.len()];
+            assert_eq!(
+                nsec3_record_of(record).next_hashed_owner_name(),
+                expected.as_slice()
+            );
+        }
+
+        // Apex bitmap carries NSEC3PARAM but never NSEC3; an insecure
+        // delegation has NS without RRSIG.
+        let apex = nsec3_record_of(index.matching_name(&origin).expect("apex"));
+        assert!(apex.type_set().contains(RecordType::NSEC3PARAM));
+        assert!(!apex.type_set().contains(RecordType::NSEC3));
+        let sub = nsec3_record_of(index.matching_name(&name("sub.example.com.")).expect("sub"));
+        assert!(sub.type_set().contains(RecordType::NS));
+        assert!(!sub.type_set().contains(RecordType::DS));
+        assert!(!sub.type_set().contains(RecordType::RRSIG));
+
+        // NSEC3PARAM at the apex, correctly signed.
+        let param = overlay
+            .records_of(&origin, RecordType::NSEC3PARAM)
+            .next()
+            .expect("nsec3param");
+        match &param.data {
+            RData::DNSSEC(DNSSECRData::NSEC3PARAM(param)) => {
+                assert_eq!(param.iterations(), 0);
+                assert_eq!(param.salt(), &[0xaa, 0xbb, 0xcc, 0xdd]);
+            }
+            other => panic!("not NSEC3PARAM: {other:?}"),
+        }
+        let verified = verify_overlay(&data, &overlay);
+        assert!(verified >= 8, "only {verified} signatures verified");
+
+        // Covering lookup for a missing name.
+        let missing = name("nope.example.com.");
+        let covering = index.covering_name(&missing).expect("covering");
+        let target = index.hash_name(&missing).expect("target");
+        let owner_hash =
+            crate::dnssec_validate::base32hex_decode(covering.name.iter().next().expect("label"))
+                .expect("owner hash");
+        assert_ne!(owner_hash, target);
+    }
+
+    #[test]
+    fn nsec3_opt_out_omits_insecure_delegations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = name("example.com.");
+        let data = zone_data(
+            &origin,
+            "www 300 IN A 192.0.2.1\nsub 300 IN NS ns1.sub\nns1.sub 300 IN A 192.0.2.40\n",
+        );
+        let keys = create_keys(dir.path(), &origin, DnssecAlgorithm::Ed25519).expect("keys");
+        let params = Nsec3Params {
+            iterations: 0,
+            salt: vec![0x01],
+            opt_out: true,
+        };
+        let overlay =
+            sign_zone_with(&origin, &data, &keys, Some(&params), NOW).expect("sign opt-out");
+        let index = overlay.nsec3().expect("index");
+        assert!(index.matching_name(&name("sub.example.com.")).is_none());
+        assert!(index.records().all(nsec3_opt_out));
+        // The omitted delegation is covered by an opt-out record.
+        assert!(index.covering_name(&name("sub.example.com.")).is_some());
+    }
+
+    #[test]
+    fn nsec3_params_persist_in_key_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = name("example.com.");
+        create_keys(dir.path(), &origin, DnssecAlgorithm::Ed25519).expect("keys");
+        assert_eq!(load_nsec3_params(dir.path()).expect("load"), None);
+        let params = Nsec3Params {
+            iterations: 3,
+            salt: vec![0xaa, 0xbb],
+            opt_out: true,
+        };
+        set_nsec3_params(dir.path(), Some(&params)).expect("set");
+        assert_eq!(
+            load_nsec3_params(dir.path()).expect("load"),
+            Some(params.clone())
+        );
+        set_nsec3_params(dir.path(), None).expect("clear");
+        assert_eq!(load_nsec3_params(dir.path()).expect("load"), None);
+        // Caps are enforced.
+        let bad = Nsec3Params {
+            iterations: 51,
+            salt: Vec::new(),
+            opt_out: false,
+        };
+        assert!(bad.validate().is_err());
+        assert!(Nsec3Params::random(0, 33, false).is_err());
     }
 }

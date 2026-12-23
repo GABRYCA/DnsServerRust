@@ -474,6 +474,251 @@ pub fn base32hex_decode(text: &[u8]) -> Option<Vec<u8>> {
     if bits == 0 { Some(output) } else { None }
 }
 
+/// One NSEC3 record from an authority section, indexed by owner hash.
+struct Nsec3Denial<'a> {
+    hash: Vec<u8>,
+    record: &'a Record,
+    nsec3: &'a hickory_proto::dnssec::rdata::NSEC3,
+}
+
+fn collect_nsec3_denials<'a>(authority: &'a [Record]) -> Vec<Nsec3Denial<'a>> {
+    let mut denials = Vec::new();
+    for record in authority {
+        if let RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) = &record.data
+            && let Some(hash) = nsec3_owner_hash(record)
+        {
+            denials.push(Nsec3Denial {
+                hash,
+                record,
+                nsec3,
+            });
+        }
+    }
+    denials
+}
+
+fn denial_signature(
+    record: &Record,
+    covered: RecordType,
+    authority: &[Record],
+    dnskeys: &[Record],
+    now: u32,
+) -> SecurityStatus {
+    let sigs = rrsigs_covering(authority, &record.name, covered);
+    validate_rrset(
+        &record.name,
+        record.dns_class,
+        std::slice::from_ref(record),
+        &sigs,
+        dnskeys,
+        now,
+    )
+}
+
+/// RFC 5155 §8.3 closest-encloser proof for an NSEC3 NXDOMAIN: a matching
+/// NSEC3 for the closest encloser, a covering NSEC3 for the next closer name
+/// and a covering NSEC3 for `*.<closest encloser>`, each properly signed.
+/// An Opt-Out covering proof can never yield Secure (RFC 5155 §9.2).
+fn validate_nsec3_nxdomain(
+    qname: &Name,
+    denials: &[Nsec3Denial<'_>],
+    authority: &[Record],
+    dnskeys: &[Record],
+    now: u32,
+) -> SecurityStatus {
+    let first = denials[0].nsec3;
+    if first.iterations() > MAX_NSEC3_ITERATIONS {
+        return SecurityStatus::Insecure;
+    }
+    let hash_of = |denial: &Nsec3Denial<'_>, name: &Name| -> Option<Vec<u8>> {
+        if denial.nsec3.hash_algorithm() != first.hash_algorithm()
+            || denial.nsec3.iterations() != first.iterations()
+            || denial.nsec3.salt() != first.salt()
+        {
+            return None;
+        }
+        nsec3_hash(
+            denial.nsec3.hash_algorithm(),
+            denial.nsec3.salt(),
+            name,
+            denial.nsec3.iterations(),
+        )
+    };
+    let all_params = |name: &Name| -> Option<Vec<u8>> { hash_of(&denials[0], name) };
+    let Some(qhash) = all_params(qname) else {
+        return SecurityStatus::Insecure;
+    };
+    if denials.iter().any(|denial| denial.hash == qhash) {
+        return SecurityStatus::Bogus;
+    }
+
+    // Walk from qname upward; the first match is the closest encloser. The
+    // previous (longer) name is the next closer.
+    let mut labels: Vec<_> = qname.iter().collect();
+    let mut ce: Option<Name> = None;
+    let mut next_closer: Option<Name> = None;
+    while !labels.is_empty() {
+        let Ok(candidate) = Name::from_labels(labels.clone()) else {
+            break;
+        };
+        if let Some(chash) = all_params(&candidate)
+            && denials.iter().any(|denial| denial.hash == chash)
+        {
+            ce = Some(candidate);
+            break;
+        }
+        next_closer = Some(candidate);
+        if labels.len() == 1 {
+            labels.clear();
+        } else {
+            labels.remove(0);
+        }
+    }
+    let (Some(ce), Some(next_closer)) = (ce, next_closer) else {
+        return SecurityStatus::Bogus;
+    };
+    let ce_hash = all_params(&ce).expect("closer hash");
+    let ce_denial = denials
+        .iter()
+        .find(|denial| denial.hash == ce_hash)
+        .expect("closer denial");
+    match denial_signature(ce_denial.record, RecordType::NSEC3, authority, dnskeys, now) {
+        SecurityStatus::Secure => {}
+        other => return other,
+    }
+
+    let nc_hash = all_params(&next_closer).expect("next closer hash");
+    let covering = denials.iter().find(|denial| {
+        denial.hash != nc_hash
+            && hash_covers(
+                &denial.hash,
+                denial.nsec3.next_hashed_owner_name(),
+                &nc_hash,
+            )
+    });
+    let Some(covering) = covering else {
+        return SecurityStatus::Bogus;
+    };
+    if covering.nsec3.opt_out() {
+        return SecurityStatus::Insecure;
+    }
+    match denial_signature(covering.record, RecordType::NSEC3, authority, dnskeys, now) {
+        SecurityStatus::Secure => {}
+        other => return other,
+    }
+
+    // The wildcard below the closest encloser must be proven absent.
+    let Ok(wildcard) = Name::from_ascii(format!("*.{}", ce.to_ascii())) else {
+        return SecurityStatus::Bogus;
+    };
+    let whash = all_params(&wildcard).expect("wildcard hash");
+    if denials.iter().any(|denial| denial.hash == whash) {
+        return SecurityStatus::Bogus;
+    }
+    let wcovering = denials.iter().find(|denial| {
+        denial.hash != whash
+            && hash_covers(&denial.hash, denial.nsec3.next_hashed_owner_name(), &whash)
+    });
+    let Some(wcovering) = wcovering else {
+        return SecurityStatus::Bogus;
+    };
+    if wcovering.nsec3.opt_out() {
+        return SecurityStatus::Insecure;
+    }
+    denial_signature(wcovering.record, RecordType::NSEC3, authority, dnskeys, now)
+}
+
+/// RFC 5155 §8.7 wildcard NODATA proof.
+fn validate_nsec3_wildcard_nodata(
+    owner: &Name,
+    qtype: RecordType,
+    authority: &[Record],
+    dnskeys: &[Record],
+    now: u32,
+) -> SecurityStatus {
+    let denials = collect_nsec3_denials(authority);
+    if denials.is_empty() {
+        return SecurityStatus::Bogus;
+    }
+    let first = denials[0].nsec3;
+    if first.iterations() > MAX_NSEC3_ITERATIONS {
+        return SecurityStatus::Insecure;
+    }
+    let hash_of = |name: &Name| {
+        nsec3_hash(
+            first.hash_algorithm(),
+            first.salt(),
+            name,
+            first.iterations(),
+        )
+    };
+    // Find the closest encloser of `owner` (longest matching ancestor or
+    // owner itself is excluded: wildcard synthesis means owner is absent).
+    let mut labels: Vec<_> = owner.iter().collect();
+    let mut ce: Option<Name> = None;
+    let mut next_closer: Option<Name> = None;
+    // Start from the parent of owner.
+    if !labels.is_empty() {
+        labels.remove(0);
+    }
+    while !labels.is_empty() {
+        let Ok(candidate) = Name::from_labels(labels.clone()) else {
+            break;
+        };
+        if let Some(chash) = hash_of(&candidate)
+            && denials.iter().any(|denial| denial.hash == chash)
+        {
+            ce = Some(candidate);
+            break;
+        }
+        next_closer = Some(candidate);
+        labels.remove(0);
+    }
+    let (Some(ce), Some(next_closer)) = (ce, next_closer) else {
+        return SecurityStatus::Bogus;
+    };
+    let ce_hash = hash_of(&ce).expect("ce hash");
+    let ce_denial = denials
+        .iter()
+        .find(|denial| denial.hash == ce_hash)
+        .expect("ce denial");
+    match denial_signature(ce_denial.record, RecordType::NSEC3, authority, dnskeys, now) {
+        SecurityStatus::Secure => {}
+        other => return other,
+    }
+    let nc_hash = hash_of(&next_closer).expect("nc hash");
+    let Some(covering) = denials.iter().find(|denial| {
+        denial.hash != nc_hash
+            && hash_covers(
+                &denial.hash,
+                denial.nsec3.next_hashed_owner_name(),
+                &nc_hash,
+            )
+    }) else {
+        return SecurityStatus::Bogus;
+    };
+    if covering.nsec3.opt_out() {
+        return SecurityStatus::Insecure;
+    }
+    match denial_signature(covering.record, RecordType::NSEC3, authority, dnskeys, now) {
+        SecurityStatus::Secure => {}
+        other => return other,
+    }
+    let Ok(wildcard) = Name::from_ascii(format!("*.{}", ce.to_ascii())) else {
+        return SecurityStatus::Bogus;
+    };
+    let whash = hash_of(&wildcard).expect("wildcard hash");
+    let Some(wdenial) = denials.iter().find(|denial| denial.hash == whash) else {
+        return SecurityStatus::Bogus;
+    };
+    if wdenial.nsec3.type_set().contains(qtype)
+        || wdenial.nsec3.type_set().contains(RecordType::CNAME)
+    {
+        return SecurityStatus::Bogus;
+    }
+    denial_signature(wdenial.record, RecordType::NSEC3, authority, dnskeys, now)
+}
+
 /// Prove that `qname` does not exist (NXDOMAIN response from a secure zone).
 pub fn validate_nxdomain(
     qname: &Name,
@@ -483,6 +728,13 @@ pub fn validate_nxdomain(
 ) -> SecurityStatus {
     let qname = qname.canonical();
     let mut saw_unsupported = false;
+
+    // NSEC3 proofs are decided as a set (RFC 5155 §8.3), never by a single
+    // covering record.
+    let nsec3_denials = collect_nsec3_denials(authority);
+    if !nsec3_denials.is_empty() {
+        return validate_nsec3_nxdomain(&qname, &nsec3_denials, authority, dnskeys, now);
+    }
 
     for record in authority {
         match &record.data {
@@ -633,8 +885,17 @@ pub fn validate_nodata(
         }
     }
 
-    // No exact denial record was found. With NSEC3 the closest-encloser proof
-    // would be needed to decide; v1 stays lenient and reports Insecure.
+    // No exact denial record was found. With NSEC3, try the wildcard NODATA
+    // proof (RFC 5155 §8.7): closest-encloser match, covering next closer,
+    // and a matching wildcard NSEC3 whose bitmap lacks qtype/CNAME.
+    if saw_nsec3 {
+        match validate_nsec3_wildcard_nodata(&owner, qtype, authority, dnskeys, now) {
+            SecurityStatus::Secure => return SecurityStatus::Secure,
+            SecurityStatus::Bogus => return SecurityStatus::Bogus,
+            SecurityStatus::Insecure => saw_unsupported = true,
+        }
+    }
+
     if saw_nsec3 || saw_unsupported {
         SecurityStatus::Insecure
     } else {
@@ -1102,6 +1363,9 @@ mod tests {
 
     #[test]
     fn nsec3_nxdomain_covering_range() {
+        // RFC 5155 §8.3 proof: matching closest encloser (the apex), a
+        // covering NSEC3 for the next closer (the queried name) and a
+        // covering NSEC3 for the wildcard below the encloser.
         let origin = name("example.com.");
         let signer = test_signer(&origin);
         let keys = vec![Record::from_rdata(
@@ -1111,42 +1375,60 @@ mod tests {
         )];
         let salt = vec![0x01, 0x02, 0x03];
         let missing = name("zzz.example.com.");
-        let target = sha1_iterated(&missing, &salt, 0);
-        // A wide-open covering interval around the target hash.
-        let owner_hash = vec![0u8; target.len()];
-        let next_hash = vec![0xffu8; target.len()];
-        assert!(
-            hash_covers(&owner_hash, &next_hash, &target),
-            "fixture must actually cover"
-        );
-        let owner_name =
-            Name::from_ascii(format!("{}.example.com.", base32hex(&owner_hash))).expect("owner");
-        let nsec3 = NSEC3::try_new(
-            Nsec3HashAlgorithm::SHA1,
-            false,
-            0,
-            salt,
-            next_hash,
-            [RecordType::A, RecordType::RRSIG],
-        )
-        .expect("NSEC3");
-        let record = Record::from_rdata(
-            owner_name.clone(),
-            3600,
-            RData::DNSSEC(DNSSECRData::NSEC3(nsec3)),
-        );
-        let sig = sign_record(
-            &owner_name,
-            RecordType::NSEC3,
-            3600,
-            std::slice::from_ref(&record),
-            &signer.signer,
-            NOW - 3600,
-            NOW + 86_400,
-        );
+
+        let mut records: Vec<Record> = Vec::new();
+        {
+            let (owner, types) = (&origin, vec![RecordType::SOA, RecordType::RRSIG]);
+            let hash = sha1_iterated(owner, &salt, 0);
+            let owner_name =
+                Name::from_ascii(format!("{}.example.com.", base32hex(&hash))).expect("owner");
+            // A degenerate self-covering chain link (next == owner) covers
+            // every other hash, keeping the fixture independent of the
+            // relative order of the hashed owner names.
+            let nsec3 = NSEC3::try_new(
+                Nsec3HashAlgorithm::SHA1,
+                false,
+                0,
+                salt.clone(),
+                hash.clone(),
+                types,
+            )
+            .expect("NSEC3");
+            let record = Record::from_rdata(
+                owner_name.clone(),
+                3600,
+                RData::DNSSEC(DNSSECRData::NSEC3(nsec3)),
+            );
+            let sig = sign_record(
+                &owner_name,
+                RecordType::NSEC3,
+                3600,
+                std::slice::from_ref(&record),
+                &signer.signer,
+                NOW - 3600,
+                NOW + 86_400,
+            );
+            records.push(record);
+            records.push(sig);
+        }
+        // The apex NSEC3 (next = 0xff..) covers both the next closer and the
+        // wildcard, so the full proof validates.
         assert_eq!(
-            validate_nxdomain(&missing, &[record, sig], &keys, NOW),
+            validate_nxdomain(&missing, &records, &keys, NOW),
             SecurityStatus::Secure
+        );
+        // Without the closest-encloser match the proof must not validate.
+        let without_ce: Vec<Record> = records
+            .into_iter()
+            .filter(|record| {
+                let hash = sha1_iterated(&origin, &salt, 0);
+                record.name
+                    != Name::from_ascii(format!("{}.example.com.", base32hex(&hash))).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            validate_nxdomain(&missing, &without_ce, &keys, NOW),
+            SecurityStatus::Bogus
         );
     }
 

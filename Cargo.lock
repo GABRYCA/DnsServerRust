@@ -2303,6 +2303,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
+ "hex",
  "http-body-util",
  "serde",
  "serde_json",
@@ -2324,6 +2325,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "criterion",
+ "data-encoding",
  "hex",
  "hickory-proto",
  "ipnet",

@@ -200,6 +200,19 @@ pub struct ZoneLoadReport {
     pub failed: Vec<(PathBuf, String)>,
 }
 
+/// `*.<name>`.
+fn wildcard_name(name: &Name) -> std::result::Result<Name, hickory_proto::ProtoError> {
+    Name::from_ascii(format!("*.{}", name.to_ascii()))
+}
+
+/// The ancestor of `qname` with exactly one more label than `encloser`.
+fn next_closer_name(qname: &Name, encloser: &Name) -> Name {
+    let skip =
+        usize::from(qname.num_labels()).saturating_sub(usize::from(encloser.num_labels()) + 1);
+    let labels: Vec<_> = qname.iter().skip(skip).collect();
+    Name::from_labels(labels).unwrap_or_else(|_| qname.clone())
+}
+
 /// Result of an authoritative lookup.
 #[derive(Debug, Clone, Default)]
 pub struct ZoneAnswer {
@@ -221,6 +234,9 @@ pub(crate) struct ZoneData {
     pub(crate) records: HashMap<Name, HashMap<RecordType, Vec<Record>>>,
     /// Every existing name: record owners plus empty non-terminals.
     pub(crate) existing: HashSet<Name>,
+    /// NSEC3 chain index when this (secondary) zone holds transferred NSEC3
+    /// records; primary zones keep the chain in their signing overlay.
+    pub(crate) nsec3: Option<Arc<crate::dnssec::Nsec3Index>>,
     pub(crate) soa: Option<Record>,
     pub(crate) serial: u32,
 }
@@ -264,6 +280,19 @@ impl ZoneData {
         }
         existing.insert(origin.clone());
         self.existing = existing;
+        self.nsec3 =
+            crate::dnssec::Nsec3Index::from_zone_records(origin, &self.records).map(Arc::new);
+    }
+
+    /// Whether `name` is a real zone name (as opposed to a synthetic NSEC3
+    /// hashed owner, whose only records are NSEC3/RRSIG).
+    pub(crate) fn is_real_name(&self, name: &Name) -> bool {
+        match self.records.get(&name.canonical()) {
+            None => self.existing.contains(&name.canonical()),
+            Some(types) => !types
+                .keys()
+                .all(|t| matches!(t, RecordType::NSEC3 | RecordType::RRSIG)),
+        }
     }
 
     fn rrset(&self, name: &Name, record_type: RecordType) -> Option<&[Record]> {
@@ -585,7 +614,11 @@ impl Zone {
             serial: data.serial,
             file: self.file.clone(),
             dnssec_status: match self.signing().as_deref() {
+                Some(overlay) if overlay.nsec3().is_some() => {
+                    format!("signed-nsec3-{}", overlay.algorithm())
+                }
                 Some(overlay) => format!("signed-nsec-{}", overlay.algorithm()),
+                None if data.nsec3.is_some() => "signed-nsec3-secondary".to_owned(),
                 None => "unsigned".to_owned(),
             },
         }
@@ -678,7 +711,10 @@ impl Zone {
         if let Ok(wildcard) = Name::from_ascii(format!("*.{}", encloser.to_ascii()))
             && data.existing.contains(&wildcard.canonical())
         {
-            if let Some(answer) = self.answer_at(&data, &wildcard, &qname, qtype, dnssec_ok, true) {
+            if let Some(mut answer) =
+                self.answer_at(&data, &wildcard, &qname, qtype, dnssec_ok, true)
+            {
+                self.push_next_closer_proof(&data, &qname, dnssec_ok, &mut answer.authorities);
                 return answer;
             }
             // The wildcard node exists but has no record of this type: this is
@@ -1014,21 +1050,158 @@ impl Zone {
         self.push_soa(data, dnssec_ok, &mut answer.authorities);
         if dnssec_ok {
             let signing = self.signing();
-            // NODATA at an existing name is proven by that name's NSEC; a
-            // non-existent name (NXDOMAIN or wildcard NODATA) by the NSEC
-            // covering it.
-            // TODO: also emit the closest-encloser and wildcard NSECs for
-            // wildcard answers (RFC 4035 §3.1.3.3); v1 emits the covering NSEC.
-            let exact = rcode != ResponseCode::NXDomain && data.existing.contains(qname);
-            self.push_nsec(
-                data,
-                signing.as_deref(),
-                qname,
-                exact,
-                &mut answer.authorities,
-            );
+            let signing_ref = signing.as_deref();
+            if let Some(index) = self.nsec3_index(data, signing_ref) {
+                self.push_nsec3_negative_proofs(
+                    data,
+                    signing_ref,
+                    &index,
+                    qname,
+                    rcode,
+                    &mut answer.authorities,
+                );
+            } else if rcode == ResponseCode::NXDomain {
+                // RFC 4035 §3.1.3.3: covering NSEC for the next closer name
+                // and for the wildcard below the closest encloser.
+                let ce = self.closest_encloser(data, qname);
+                let next_closer = next_closer_name(qname, &ce);
+                self.push_nsec(
+                    data,
+                    signing_ref,
+                    &next_closer,
+                    false,
+                    &mut answer.authorities,
+                );
+                if let Ok(wildcard) = wildcard_name(&ce) {
+                    self.push_nsec(data, signing_ref, &wildcard, false, &mut answer.authorities);
+                }
+            } else if data.is_real_name(qname) {
+                // NODATA at an existing name: its own NSEC.
+                self.push_nsec(data, signing_ref, qname, true, &mut answer.authorities);
+            } else {
+                // Wildcard NODATA: covering proof for the next closer plus
+                // the wildcard's own NSEC.
+                let ce = self.closest_encloser(data, qname);
+                let next_closer = next_closer_name(qname, &ce);
+                self.push_nsec(
+                    data,
+                    signing_ref,
+                    &next_closer,
+                    false,
+                    &mut answer.authorities,
+                );
+                if let Ok(wildcard) = wildcard_name(&ce) {
+                    self.push_nsec(data, signing_ref, &wildcard, true, &mut answer.authorities);
+                }
+            }
         }
         answer
+    }
+
+    /// The active NSEC3 index: the signing overlay's for a primary zone, or
+    /// the transferred chain of a secondary.
+    fn nsec3_index(
+        &self,
+        data: &ZoneData,
+        signing: Option<&SigningOverlay>,
+    ) -> Option<Arc<crate::dnssec::Nsec3Index>> {
+        signing
+            .and_then(|signing| signing.nsec3().cloned())
+            .or_else(|| data.nsec3.clone())
+    }
+
+    /// The closest existing ancestor of `qname` (the origin at minimum),
+    /// ignoring synthetic NSEC3 hashed owners.
+    fn closest_encloser(&self, data: &ZoneData, qname: &Name) -> Name {
+        let mut node = qname.parent_name().unwrap_or_else(|| self.origin.clone());
+        loop {
+            if node == self.origin || data.is_real_name(&node) {
+                return node;
+            }
+            match node.parent_name() {
+                Some(parent) => node = parent,
+                None => return self.origin.clone(),
+            }
+        }
+    }
+
+    /// Append one NSEC3 record (deduplicated by owner) and its RRSIG.
+    fn push_nsec3_record(
+        &self,
+        data: &ZoneData,
+        signing: Option<&SigningOverlay>,
+        record: &Record,
+        out: &mut Vec<Record>,
+    ) {
+        if out
+            .iter()
+            .any(|existing| existing.name == record.name && existing.data == record.data)
+        {
+            return;
+        }
+        let owner = record.name.clone();
+        out.push(record.clone());
+        self.push_rrsigs(data, signing, &owner, &owner, Some(RecordType::NSEC3), out);
+    }
+
+    /// RFC 5155 denial proofs: closest-encloser match, next-closer cover and
+    /// wildcard cover/match as the case requires.
+    fn push_nsec3_negative_proofs(
+        &self,
+        data: &ZoneData,
+        signing: Option<&SigningOverlay>,
+        index: &crate::dnssec::Nsec3Index,
+        qname: &Name,
+        rcode: ResponseCode,
+        out: &mut Vec<Record>,
+    ) {
+        if rcode != ResponseCode::NXDomain && data.is_real_name(qname) {
+            if let Some(record) = index.matching_name(qname).cloned() {
+                self.push_nsec3_record(data, signing, &record, out);
+            }
+            return;
+        }
+        let ce = self.closest_encloser(data, qname);
+        if let Some(record) = index.matching_name(&ce).cloned() {
+            self.push_nsec3_record(data, signing, &record, out);
+        }
+        let next_closer = next_closer_name(qname, &ce);
+        if let Some(record) = index.covering_name(&next_closer).cloned() {
+            self.push_nsec3_record(data, signing, &record, out);
+        }
+        if let Ok(wildcard) = wildcard_name(&ce)
+            && let Some(record) = index
+                .covering_name(&wildcard)
+                .cloned()
+                .or_else(|| index.matching_name(&wildcard).cloned())
+        {
+            self.push_nsec3_record(data, signing, &record, out);
+        }
+    }
+
+    /// Push the next-closer denial proof required in wildcard answers
+    /// (RFC 4035 §3.1.3.3 / RFC 5155 §8.8).
+    fn push_next_closer_proof(
+        &self,
+        data: &ZoneData,
+        qname: &Name,
+        dnssec_ok: bool,
+        out: &mut Vec<Record>,
+    ) {
+        if !dnssec_ok {
+            return;
+        }
+        let signing = self.signing();
+        let signing_ref = signing.as_deref();
+        let ce = self.closest_encloser(data, qname);
+        let next_closer = next_closer_name(qname, &ce);
+        if let Some(index) = self.nsec3_index(data, signing_ref)
+            && let Some(record) = index.covering_name(&next_closer).cloned()
+        {
+            self.push_nsec3_record(data, signing_ref, &record, out);
+        } else {
+            self.push_nsec(data, signing_ref, &next_closer, false, out);
+        }
     }
 
     fn push_soa(&self, data: &ZoneData, dnssec_ok: bool, out: &mut Vec<Record>) {
@@ -1048,7 +1221,9 @@ impl Zone {
     }
 
     /// Push the NSEC (and its RRSIG) proving `name`: the exact NSEC when
-    /// `exact`, otherwise the NSEC covering it.
+    /// `exact`, otherwise the NSEC covering it. NSEC3 zones dispatch to the
+    /// matching/covering NSEC3 instead (exact match first, then the covering
+    /// record, which is the Opt-Out proof for an omitted delegation).
     fn push_nsec(
         &self,
         data: &ZoneData,
@@ -1057,6 +1232,19 @@ impl Zone {
         exact: bool,
         out: &mut Vec<Record>,
     ) {
+        if let Some(index) = self.nsec3_index(data, signing) {
+            let record = if exact {
+                index.matching_name(name).cloned()
+            } else {
+                index.covering_name(name).cloned()
+            }
+            .or_else(|| index.matching_name(name).cloned())
+            .or_else(|| index.covering_name(name).cloned());
+            if let Some(record) = record {
+                self.push_nsec3_record(data, signing, &record, out);
+            }
+            return;
+        }
         let nsec: Option<Record> = match signing {
             Some(signing) => {
                 if exact {
@@ -1076,6 +1264,12 @@ impl Zone {
         let Some(nsec) = nsec else {
             return;
         };
+        if out
+            .iter()
+            .any(|existing| existing.name == nsec.name && existing.data == nsec.data)
+        {
+            return;
+        }
         let owner = nsec.name.clone();
         out.push(nsec);
         self.push_rrsigs(data, signing, &owner, &owner, Some(RecordType::NSEC), out);
@@ -1143,19 +1337,10 @@ impl Zone {
         // records in ZoneData already (they arrived by transfer), and their
         // overlay is empty.
         if let Some(signing) = self.signing() {
-            for owner in &data.existing {
-                records.extend(
-                    signing
-                        .records_at(owner)
-                        .filter(|record| {
-                            matches!(
-                                record.record_type(),
-                                RecordType::DNSKEY | RecordType::RRSIG | RecordType::NSEC
-                            )
-                        })
-                        .cloned(),
-                );
-            }
+            // Every overlay owner: NSEC3 hashed owners are synthetic names
+            // absent from `data.existing`, so iterate the overlay itself.
+            records.extend(signing.transfer_records());
+            dedupe_records(&mut records);
             sort_records(&mut records);
         }
         let mut transfer = Vec::with_capacity(records.len() + 2);
@@ -1438,7 +1623,13 @@ impl Zone {
         let Some(overlay) = current.as_ref() else {
             return;
         };
-        match crate::dnssec::sign_zone(&self.origin, data, overlay.keys(), unix_serial()) {
+        match crate::dnssec::sign_zone_with(
+            &self.origin,
+            data,
+            overlay.keys(),
+            overlay.nsec3_params().as_ref(),
+            unix_serial(),
+        ) {
             Ok(overlay) => self.signing.store(Arc::new(Some(Arc::new(overlay)))),
             Err(error) => {
                 tracing::error!(
@@ -1633,7 +1824,14 @@ impl ZoneStore {
                 return;
             }
         };
-        match crate::dnssec::sign_zone(&zone.origin, &zone.data.load_full(), &keys, unix_serial()) {
+        let nsec3_params = crate::dnssec::load_nsec3_params(&key_dir).unwrap_or_default();
+        match crate::dnssec::sign_zone_with(
+            &zone.origin,
+            &zone.data.load_full(),
+            &keys,
+            nsec3_params.as_ref(),
+            unix_serial(),
+        ) {
             Ok(overlay) => zone.signing.store(Arc::new(Some(Arc::new(overlay)))),
             Err(error) => tracing::error!(
                 zone = %zone.origin,
@@ -2038,8 +2236,27 @@ impl ZoneStore {
     }
 
     /// Sign `origin` with `algorithm`, generating and persisting keys on first
-    /// use. Signing again with the same algorithm reuses the existing keys.
+    /// use. Signing again with the same algorithm reuses the existing keys
+    /// and keeps the zone's persisted proof mode (NSEC or NSEC3).
     pub fn sign_zone(&self, origin: &Name, algorithm: DnssecAlgorithm) -> Result<DnssecStatus> {
+        let key_dir = crate::dnssec::key_dir(&self.dir, &origin.canonical());
+        let params = crate::dnssec::load_nsec3_params(&key_dir)?;
+        self.sign_zone_with_proof(origin, algorithm, params)
+    }
+
+    /// Sign `origin` with `algorithm` and the given proof mode (`Some` =
+    /// NSEC3 with these parameters, `None` = NSEC), persisting the mode after
+    /// a successful signing. Converts between NSEC and NSEC3 when the zone is
+    /// already signed.
+    pub fn sign_zone_with_proof(
+        &self,
+        origin: &Name,
+        algorithm: DnssecAlgorithm,
+        nsec3: Option<crate::dnssec::Nsec3Params>,
+    ) -> Result<DnssecStatus> {
+        if let Some(params) = &nsec3 {
+            params.validate()?;
+        }
         let _admin = self
             .admin_lock
             .lock()
@@ -2069,7 +2286,14 @@ impl ZoneStore {
             None => crate::dnssec::create_keys(&key_dir, &zone.origin, algorithm)?,
         };
         let data = zone.data.load_full();
-        let overlay = crate::dnssec::sign_zone(&zone.origin, &data, &keys, unix_serial())?;
+        let overlay = crate::dnssec::sign_zone_with(
+            &zone.origin,
+            &data,
+            &keys,
+            nsec3.as_ref(),
+            unix_serial(),
+        )?;
+        crate::dnssec::set_nsec3_params(&key_dir, nsec3.as_ref())?;
         let status = overlay.status();
         zone.signing.store(Arc::new(Some(Arc::new(overlay))));
         Ok(status)
@@ -2231,6 +2455,18 @@ fn render_zone_text(origin: &Name, data: &ZoneData) -> String {
         out.push('\n');
     }
     out
+}
+
+fn dedupe_records(records: &mut Vec<Record>) {
+    let mut seen: HashSet<(Name, RecordType, String, u32)> = HashSet::new();
+    records.retain(|record| {
+        seen.insert((
+            record.name.canonical(),
+            record.record_type(),
+            record.data.to_string(),
+            record.ttl,
+        ))
+    });
 }
 
 fn sort_records(records: &mut [Record]) {

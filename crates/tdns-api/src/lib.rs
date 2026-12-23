@@ -95,6 +95,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/zones/{zone}/dnssec", get(zones::dnssec_status))
         .route("/api/zones/{zone}/dnssec/sign", post(zones::dnssec_sign))
         .route(
+            "/api/zones/{zone}/dnssec/nsec3",
+            post(zones::dnssec_convert_nsec3),
+        )
+        .route(
+            "/api/zones/{zone}/dnssec/nsec",
+            post(zones::dnssec_convert_nsec),
+        )
+        .route(
             "/api/zones/{zone}/dnssec/unsigned",
             post(zones::dnssec_unsigned),
         )
