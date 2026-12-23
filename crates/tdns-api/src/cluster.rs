@@ -64,8 +64,10 @@ pub async fn state(
 /// `GET /api/cluster/transferConfig`
 ///
 /// The full configuration snapshot. It contains TSIG secrets (needed by a
-/// secondary to transfer zones) and therefore requires an authenticated
-/// cluster member; API credentials and the cluster token are never included.
+/// secondary to transfer zones) and the API user table (password hashes and
+/// TOTP secrets) and therefore requires an authenticated cluster member; the
+/// cluster token itself is never included. Prefer TLS: the cluster token
+/// authenticates the peers but does not encrypt the transfer.
 pub async fn transfer_config(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,

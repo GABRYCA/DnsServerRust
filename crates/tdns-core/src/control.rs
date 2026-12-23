@@ -7,6 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use arc_swap::ArcSwap;
 use hickory_proto::{
     dnssec::{
         DigestType,
@@ -29,7 +30,7 @@ use crate::{
     auth::AuthService,
     blocklist::{BlockList, BlocklistStats},
     cache::{CacheKey, DnsCache},
-    config::{Config, RecursionMode},
+    config::{BlocklistConfig, CacheConfig, Config, RecursionConfig, RecursionMode, TsigKeyConfig},
     error::{Error, Result},
     forwarder::Forwarder,
     ratelimit::RateLimiter,
@@ -140,22 +141,160 @@ impl Drop for RefreshGuard {
     }
 }
 
+/// Settings a running server can change without a restart.
+///
+/// Held behind an [`ArcSwap`] so every query reads one consistent set without
+/// locking, and swapped atomically by
+/// [`ServerControl::apply_runtime_settings`] (the cluster sync uses it).
+///
+/// What applies live:
+/// - `recursion.mode` and `recursion.network_acl` (the recursion gate),
+/// - `recursion.forwarders`, `forwarder_protocol`, `timeout_ms`, `retries`,
+///   `prefer_ipv6` and `randomize_name` (the [`Forwarder`]),
+/// - `recursion.ecs_*` (EDNS Client Subnet derivation in the pipeline),
+/// - the AXFR and dynamic-update ACLs,
+/// - the TSIG keys,
+/// - the cache behaviour settings. `max_entries` and `max_bytes` stay
+///   startup-only: moka cannot resize a built cache,
+/// - every block-list setting. The loaded rules only change on the next
+///   [`BlockList::reload`] (periodic refresh or the reload endpoint).
+///
+/// What needs a restart: the recursion fields that configure the [`Recursor`]
+/// (`root_hints`, `dnssec_validation`, `trust_anchors`, `qname_minimisation`)
+/// keep their startup values, as do listeners, workers, limits, logging,
+/// DHCP, apps and the block-list refresh interval.
+#[derive(Debug)]
+pub struct RuntimeSettings {
+    recursion: RecursionConfig,
+    recursion_acl: Option<NetworkAcl>,
+    allow_axfr_from: Vec<String>,
+    axfr_acl: NetworkAcl,
+    allow_update_from: Vec<String>,
+    update_acl: NetworkAcl,
+    tsig_key_configs: Vec<TsigKeyConfig>,
+    tsig_keys: Vec<Arc<TsigKey>>,
+    forwarder: Arc<Forwarder>,
+    cache: CacheConfig,
+    blocklist: BlocklistConfig,
+}
+
+impl RuntimeSettings {
+    /// The recursion settings actually in force.
+    pub fn recursion(&self) -> &RecursionConfig {
+        &self.recursion
+    }
+
+    /// The cache settings actually in force.
+    pub fn cache(&self) -> &CacheConfig {
+        &self.cache
+    }
+
+    /// The block-list settings actually in force.
+    pub fn blocklist(&self) -> &BlocklistConfig {
+        &self.blocklist
+    }
+
+    /// The forwarder actually in use (swapped as a whole, never mutated).
+    pub fn forwarder(&self) -> Arc<Forwarder> {
+        Arc::clone(&self.forwarder)
+    }
+
+    /// The TSIG keys actually configured.
+    pub fn tsig_keys(&self) -> &[Arc<TsigKey>] {
+        &self.tsig_keys
+    }
+
+    /// The AXFR ACL entries as configured (for re-export).
+    pub fn allow_axfr_from(&self) -> &[String] {
+        &self.allow_axfr_from
+    }
+
+    /// The dynamic-update ACL entries as configured (for re-export).
+    pub fn allow_update_from(&self) -> &[String] {
+        &self.allow_update_from
+    }
+
+    /// The TSIG keys as configured, secrets included (for re-export).
+    pub fn tsig_key_configs(&self) -> &[TsigKeyConfig] {
+        &self.tsig_key_configs
+    }
+
+    /// Whether the live settings are equal. The ACLs, parsed keys and
+    /// forwarder are derived from these fields, so comparing them suffices.
+    fn same_settings(&self, other: &Self) -> bool {
+        self.recursion == other.recursion
+            && self.allow_axfr_from == other.allow_axfr_from
+            && self.allow_update_from == other.allow_update_from
+            && self.tsig_key_configs == other.tsig_key_configs
+            && self.cache == other.cache
+            && self.blocklist == other.blocklist
+    }
+}
+
+/// Typed settings accepted by [`ServerControl::apply_runtime_settings`].
+///
+/// Every field is optional: `None` keeps the current value. The whole update
+/// is validated before anything is applied, so a rejected update changes
+/// nothing.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeSettingsUpdate {
+    /// Recursion mode, ACL, forwarder and ECS settings (see
+    /// [`RuntimeSettings`] for the fields that only apply live).
+    pub recursion: Option<RecursionConfig>,
+    /// AXFR/IXFR ACL entries. An empty list denies every transfer.
+    pub allow_axfr_from: Option<Vec<String>>,
+    /// Dynamic-update (RFC 2136) ACL entries. An empty list denies updates.
+    pub allow_update_from: Option<Vec<String>>,
+    /// TSIG keys, replacing the whole set.
+    pub tsig_keys: Option<Vec<TsigKeyConfig>>,
+    /// Cache behaviour settings (`max_entries`/`max_bytes` are ignored).
+    pub cache: Option<CacheConfig>,
+    /// Block-list settings.
+    pub blocklist: Option<BlocklistConfig>,
+}
+
+/// Check the cache invariants that `Config::validate` also enforces, so a
+/// runtime update cannot install a cache configuration the server would have
+/// refused at startup.
+fn validate_cache(config: &CacheConfig) -> Result<()> {
+    if config.min_ttl > config.max_ttl {
+        return Err(Error::Config(
+            "cache.min_ttl must not exceed cache.max_ttl".into(),
+        ));
+    }
+    if config.serve_stale_ttl_secs > 604_800 {
+        return Err(Error::Config(
+            "cache.serve_stale_ttl_secs must not exceed 604800 (7 days)".into(),
+        ));
+    }
+    if !(10..=900).contains(&config.serve_stale_reset_ttl_secs) {
+        return Err(Error::Config(
+            "cache.serve_stale_reset_ttl_secs must be between 10 and 900".into(),
+        ));
+    }
+    if config.serve_stale_max_wait_ms > 10_000 {
+        return Err(Error::Config(
+            "cache.serve_stale_max_wait_ms must not exceed 10000".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Everything a query handler needs. Cheap to clone behind an `Arc`.
 #[derive(Debug)]
 pub struct ServerControl {
     config: Arc<Config>,
+    /// Settings that can change while running (cluster sync). The startup
+    /// [`Config`] keeps the values that need a restart.
+    runtime: ArcSwap<RuntimeSettings>,
     zones: Arc<ZoneStore>,
     cache: Arc<DnsCache>,
     blocklist: Arc<BlockList>,
-    forwarder: Arc<Forwarder>,
     recursor: Option<Arc<Recursor>>,
     stats: Arc<Stats>,
     auth: Arc<AuthService>,
     qpm: RateLimiter,
     refresh: Arc<RefreshTracker>,
-    recursion_acl: Option<NetworkAcl>,
-    axfr_acl: NetworkAcl,
-    update_acl: NetworkAcl,
     query_limit: Arc<Semaphore>,
     started_at: SystemTime,
     shutdown: CancellationToken,
@@ -173,8 +312,6 @@ pub struct ServerControl {
     /// lives in the zone store; this is the receiving half, taken by
     /// [`ServerControl::run_zone_refreshers`].
     notify_rx: Mutex<Option<mpsc::Receiver<(Name, u32)>>>,
-    /// TSIG keys from `zones.tsig_keys`.
-    tsig_keys: Vec<Arc<TsigKey>>,
     /// Enabled DNS apps, sorted by preference. Empty disables every hook.
     apps: Arc<AppRegistry>,
 }
@@ -243,20 +380,30 @@ impl ServerControl {
         let (apps, _warnings) = AppRegistry::from_config(&config.apps);
 
         let query_limit = Arc::new(Semaphore::new(config.server.max_concurrent_queries.max(1)));
+        let runtime = RuntimeSettings {
+            recursion: config.recursion.clone(),
+            recursion_acl,
+            allow_axfr_from: config.zones.allow_axfr_from.clone(),
+            axfr_acl,
+            allow_update_from: config.zones.allow_update_from.clone(),
+            update_acl,
+            tsig_key_configs: config.zones.tsig_keys.clone(),
+            tsig_keys,
+            forwarder: Arc::new(forwarder),
+            cache: config.cache.clone(),
+            blocklist: config.blocklist.clone(),
+        };
         Ok(Arc::new(Self {
             config: Arc::new(config),
+            runtime: ArcSwap::from_pointee(runtime),
             zones: Arc::new(zones),
             cache: Arc::new(cache),
             blocklist: Arc::new(blocklist),
-            forwarder: Arc::new(forwarder),
             recursor,
             stats: Arc::new(Stats::new()),
             auth,
             qpm,
             refresh: Arc::new(RefreshTracker::default()),
-            recursion_acl,
-            axfr_acl,
-            update_acl,
             query_limit,
             started_at: SystemTime::now(),
             shutdown: CancellationToken::new(),
@@ -265,11 +412,15 @@ impl ServerControl {
             zone_rescan: Arc::new(Notify::new()),
             cluster_wake: Arc::new(Notify::new()),
             notify_rx: Mutex::new(Some(notify_rx)),
-            tsig_keys,
             apps: Arc::new(apps),
         }))
     }
 
+    /// The startup configuration.
+    ///
+    /// Settings that can change at runtime (cluster sync) are not reflected
+    /// here; use [`effective_config`](Self::effective_config) for the values
+    /// actually in force.
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -286,8 +437,150 @@ impl ServerControl {
         &self.blocklist
     }
 
-    pub fn forwarder(&self) -> &Forwarder {
-        &self.forwarder
+    /// The forwarder currently in use. It is swapped as a whole by
+    /// [`apply_runtime_settings`](Self::apply_runtime_settings), so callers
+    /// must use the returned handle instead of holding on to an old one.
+    pub fn forwarder(&self) -> Arc<Forwarder> {
+        self.runtime.load().forwarder()
+    }
+
+    /// A snapshot of the settings the running server actually uses.
+    pub fn runtime(&self) -> Arc<RuntimeSettings> {
+        self.runtime.load_full()
+    }
+
+    /// The configuration a running server actually uses: the startup
+    /// [`Config`] with the live runtime overlay merged in.
+    ///
+    /// Fields that only take effect on restart keep their startup values
+    /// (see [`RuntimeSettings`]).
+    pub fn effective_config(&self) -> Config {
+        let mut config = (*self.config).clone();
+        let runtime = self.runtime.load();
+        config.recursion = runtime.recursion.clone();
+        config.cache = runtime.cache.clone();
+        config.blocklist = runtime.blocklist.clone();
+        config.zones.allow_axfr_from = runtime.allow_axfr_from.clone();
+        config.zones.allow_update_from = runtime.allow_update_from.clone();
+        config.zones.tsig_keys = runtime.tsig_key_configs.clone();
+        config
+    }
+
+    /// Apply typed settings to the running server.
+    ///
+    /// Everything is validated first (ACL syntax, TSIG keys, forwarder
+    /// parameters, cache bounds); on error nothing changes. On success the
+    /// new [`RuntimeSettings`] is swapped in atomically for readers and the
+    /// cache and block list are reconfigured with the same values. Returns
+    /// whether anything changed.
+    pub fn apply_runtime_settings(&self, update: &RuntimeSettingsUpdate) -> Result<bool> {
+        let next = self.prepare_runtime_settings(update)?;
+        let changed = !self.runtime.load().same_settings(&next);
+        // Neither reconfigure can fail: everything was validated above.
+        self.cache.reconfigure(next.cache.clone());
+        self.blocklist.reconfigure(next.blocklist.clone());
+        self.runtime.store(Arc::new(next));
+        Ok(changed)
+    }
+
+    /// Validate `update` against the current runtime settings and build the
+    /// next set without installing it.
+    fn prepare_runtime_settings(&self, update: &RuntimeSettingsUpdate) -> Result<RuntimeSettings> {
+        let current = self.runtime.load_full();
+
+        let mut recursion = current.recursion.clone();
+        if let Some(updated) = &update.recursion {
+            // Copy only the fields a running node can honour: the
+            // Recursor-owned ones (root_hints, dnssec_validation,
+            // trust_anchors, qname_minimisation) keep their startup values.
+            recursion.mode = updated.mode;
+            recursion.network_acl = updated.network_acl.clone();
+            recursion.forwarders = updated.forwarders.clone();
+            recursion.forwarder_protocol = updated.forwarder_protocol;
+            recursion.timeout_ms = updated.timeout_ms;
+            recursion.retries = updated.retries;
+            recursion.prefer_ipv6 = updated.prefer_ipv6;
+            recursion.randomize_name = updated.randomize_name;
+            recursion.ecs_enabled = updated.ecs_enabled;
+            recursion.ecs_ipv4_prefix = updated.ecs_ipv4_prefix;
+            recursion.ecs_ipv6_prefix = updated.ecs_ipv6_prefix;
+            recursion.ecs_ipv4_override = updated.ecs_ipv4_override;
+            recursion.ecs_ipv6_override = updated.ecs_ipv6_override;
+        }
+        if recursion.ecs_ipv4_prefix > 32 {
+            return Err(Error::Config(
+                "recursion.ecs_ipv4_prefix must be between 0 and 32".into(),
+            ));
+        }
+        if recursion.ecs_ipv6_prefix > 128 {
+            return Err(Error::Config(
+                "recursion.ecs_ipv6_prefix must be between 0 and 128".into(),
+            ));
+        }
+        let recursion_acl = if recursion.mode == RecursionMode::UseSpecifiedNetworkAcl {
+            Some(NetworkAcl::parse(&recursion.network_acl)?)
+        } else {
+            None
+        };
+
+        let allow_axfr_from = update
+            .allow_axfr_from
+            .clone()
+            .unwrap_or_else(|| current.allow_axfr_from.clone());
+        let axfr_acl = NetworkAcl::parse(&allow_axfr_from)?;
+        let allow_update_from = update
+            .allow_update_from
+            .clone()
+            .unwrap_or_else(|| current.allow_update_from.clone());
+        let update_acl = NetworkAcl::parse(&allow_update_from)?;
+
+        let tsig_key_configs = update
+            .tsig_keys
+            .clone()
+            .unwrap_or_else(|| current.tsig_key_configs.clone());
+        let mut tsig_keys = Vec::with_capacity(tsig_key_configs.len());
+        let mut seen = HashSet::new();
+        for key in &tsig_key_configs {
+            let parsed = TsigKey::from_config(&key.name, &key.secret_base64)?;
+            if !seen.insert(parsed.name().canonical()) {
+                return Err(Error::Config(format!(
+                    "duplicate TSIG key {}",
+                    parsed.name()
+                )));
+            }
+            tsig_keys.push(Arc::new(parsed));
+        }
+
+        // Validates the upstream list (and the timeout it needs).
+        let forwarder = Arc::new(Forwarder::new(&recursion)?);
+
+        let mut cache = update
+            .cache
+            .clone()
+            .unwrap_or_else(|| current.cache.clone());
+        // moka capacity is fixed at construction: keep the startup values.
+        cache.max_entries = current.cache.max_entries;
+        cache.max_bytes = current.cache.max_bytes;
+        validate_cache(&cache)?;
+
+        let blocklist = update
+            .blocklist
+            .clone()
+            .unwrap_or_else(|| current.blocklist.clone());
+
+        Ok(RuntimeSettings {
+            recursion,
+            recursion_acl,
+            allow_axfr_from,
+            axfr_acl,
+            allow_update_from,
+            update_acl,
+            tsig_key_configs,
+            tsig_keys,
+            forwarder,
+            cache,
+            blocklist,
+        })
     }
 
     pub fn recursor(&self) -> Option<&Arc<Recursor>> {
@@ -324,7 +617,7 @@ impl ServerControl {
     }
 
     pub(crate) fn forwarder_handle(&self) -> Arc<Forwarder> {
-        Arc::clone(&self.forwarder)
+        self.forwarder()
     }
 
     pub(crate) fn recursor_handle(&self) -> Option<Arc<Recursor>> {
@@ -374,11 +667,12 @@ impl ServerControl {
 
     /// Whether recursive resolution is permitted for `peer`.
     pub fn recursion_allowed(&self, peer: IpAddr) -> bool {
-        match self.config.recursion.mode {
+        let runtime = self.runtime.load();
+        match runtime.recursion.mode {
             RecursionMode::Allow => true,
             RecursionMode::Deny => false,
             RecursionMode::AllowOnlyForPrivateNetworks => is_private_address(peer),
-            RecursionMode::UseSpecifiedNetworkAcl => self
+            RecursionMode::UseSpecifiedNetworkAcl => runtime
                 .recursion_acl
                 .as_ref()
                 .map(|acl| acl.is_allowed(peer))
@@ -392,7 +686,7 @@ impl ServerControl {
 
     /// Whether `peer` may request a zone transfer.
     pub fn axfr_allowed(&self, peer: IpAddr) -> bool {
-        self.axfr_acl.is_allowed(peer)
+        self.runtime.load().axfr_acl.is_allowed(peer)
     }
 
     /// Whether `peer` may send dynamic updates for `origin`.
@@ -400,7 +694,7 @@ impl ServerControl {
     /// Allowed when the peer matches the global `zones.allow_update_from` ACL
     /// or the zone's own `update_acl` metadata. An empty ACL denies.
     pub fn update_allowed(&self, peer: IpAddr, origin: &Name) -> bool {
-        if self.update_acl.is_allowed(peer) {
+        if self.runtime.load().update_acl.is_allowed(peer) {
             return true;
         }
         let Some(zone) = self.zones.find_zone(origin) else {
@@ -422,9 +716,9 @@ impl ServerControl {
         }
     }
 
-    /// Configured TSIG keys.
-    pub fn tsig_keys(&self) -> &[Arc<TsigKey>] {
-        &self.tsig_keys
+    /// Configured TSIG keys (a snapshot of the live set).
+    pub fn tsig_keys(&self) -> Vec<Arc<TsigKey>> {
+        self.runtime.load().tsig_keys.clone()
     }
 
     /// Enabled DNS apps, in execution order.
@@ -434,7 +728,9 @@ impl ServerControl {
 
     /// Find a TSIG key by DNS name.
     pub fn tsig_key(&self, name: &Name) -> Option<Arc<TsigKey>> {
-        self.tsig_keys
+        self.runtime
+            .load()
+            .tsig_keys
             .iter()
             .find(|key| key.name().canonical() == name.canonical())
             .cloned()
@@ -442,7 +738,9 @@ impl ServerControl {
 
     /// Find a TSIG key by its configured (string) name.
     pub fn tsig_key_by_str(&self, name: &str) -> Option<Arc<TsigKey>> {
-        self.tsig_keys
+        self.runtime
+            .load()
+            .tsig_keys
             .iter()
             .find(|key| key.matches_name(name))
             .cloned()
@@ -1058,5 +1356,244 @@ mod tests {
             anchors.contains_key(&LowerName::new(&origin)),
             "a signed primary zone must contribute a local trust anchor"
         );
+    }
+
+    /// A TSIG secret: base64 of 32 bytes ("0123456789abcdef0123456789abcdef").
+    const TSIG_SECRET: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
+    fn test_control() -> (tempfile::TempDir, Arc<ServerControl>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.recursion.mode = RecursionMode::Deny;
+        let auth = Arc::new(AuthService::load(&config.api).unwrap().service);
+        let control = ServerControl::new(config, auth).unwrap();
+        (dir, control)
+    }
+
+    #[test]
+    fn runtime_recursion_settings_take_effect() {
+        let (_dir, control) = test_control();
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(!control.recursion_allowed(peer));
+
+        let mut recursion = control.runtime().recursion().clone();
+        recursion.mode = RecursionMode::Allow;
+        let changed = control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                recursion: Some(recursion.clone()),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+        assert!(changed);
+        assert!(control.recursion_allowed(peer));
+        assert_eq!(
+            control.effective_config().recursion.mode,
+            RecursionMode::Allow
+        );
+
+        recursion.mode = RecursionMode::UseSpecifiedNetworkAcl;
+        recursion.network_acl = vec!["198.51.100.0/24".into()];
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                recursion: Some(recursion),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+        assert!(
+            control.recursion_allowed("198.51.100.7".parse().unwrap()),
+            "a peer inside the ACL is allowed"
+        );
+        assert!(!control.recursion_allowed(peer), "others are denied");
+
+        // An invalid ACL is rejected and changes nothing.
+        let before = control.effective_config().recursion;
+        let bad = RecursionConfig {
+            mode: RecursionMode::UseSpecifiedNetworkAcl,
+            network_acl: vec!["not-a-network".into()],
+            ..before.clone()
+        };
+        assert!(
+            control
+                .apply_runtime_settings(&RuntimeSettingsUpdate {
+                    recursion: Some(bad),
+                    ..RuntimeSettingsUpdate::default()
+                })
+                .is_err()
+        );
+        assert_eq!(control.effective_config().recursion, before);
+    }
+
+    #[test]
+    fn runtime_tsig_keys_are_replaced() {
+        let (_dir, control) = test_control();
+        let old = TsigKeyConfig {
+            name: "old-key.".into(),
+            secret_base64: TSIG_SECRET.into(),
+        };
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                tsig_keys: Some(vec![old.clone()]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+        assert!(control.tsig_key_by_str("old-key").is_some());
+        assert_eq!(control.tsig_keys().len(), 1);
+
+        let new = TsigKeyConfig {
+            name: "new-key.".into(),
+            secret_base64: TSIG_SECRET.into(),
+        };
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                tsig_keys: Some(vec![new]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+        assert!(control.tsig_key_by_str("old-key").is_none());
+        assert!(control.tsig_key_by_str("new-key").is_some());
+        assert_eq!(
+            control.effective_config().zones.tsig_keys[0].name,
+            "new-key."
+        );
+
+        // A duplicate name is rejected and the current set survives.
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                tsig_keys: Some(vec![old.clone(), old]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap_err();
+        assert_eq!(control.tsig_keys().len(), 1);
+        assert!(control.tsig_key_by_str("new-key").is_some());
+    }
+
+    #[test]
+    fn runtime_forwarder_is_swapped() {
+        let (_dir, control) = test_control();
+        assert!(!control.forwarder().is_configured());
+
+        let mut recursion = control.runtime().recursion().clone();
+        let upstream: SocketAddr = "192.0.2.53:5353".parse().unwrap();
+        recursion.forwarders = vec![upstream];
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                recursion: Some(recursion),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+
+        // The pipeline reads `control.forwarder()` on every query, so the
+        // swapped instance is the one it uses.
+        let forwarder = control.forwarder();
+        assert!(forwarder.is_configured());
+        assert_eq!(forwarder.upstreams(), [upstream]);
+    }
+
+    #[test]
+    fn runtime_acls_take_effect() {
+        let (_dir, control) = test_control();
+        let peer: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(!control.axfr_allowed(peer));
+
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                allow_axfr_from: Some(vec!["198.51.100.0/24".into()]),
+                allow_update_from: Some(vec!["198.51.100.0/24".into()]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+        assert!(control.axfr_allowed(peer));
+        let origin = Name::from_ascii("example.com.").unwrap();
+        assert!(control.update_allowed(peer, &origin));
+        assert!(!control.axfr_allowed("203.0.113.9".parse().unwrap()));
+        assert_eq!(
+            control.effective_config().zones.allow_axfr_from,
+            ["198.51.100.0/24"]
+        );
+    }
+
+    #[test]
+    fn runtime_blocklist_settings_take_effect() {
+        let (_dir, control) = test_control();
+        assert!(!control.blocklist().enabled());
+
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                blocklist: Some(BlocklistConfig {
+                    enabled: true,
+                    mode: crate::config::BlockingMode::Address,
+                    ..BlocklistConfig::default()
+                }),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+        // The running block list and the effective configuration agree.
+        assert!(control.blocklist().enabled());
+        assert_eq!(
+            control.effective_config().blocklist.mode,
+            crate::config::BlockingMode::Address
+        );
+    }
+
+    #[test]
+    fn invalid_runtime_settings_change_nothing() {
+        let (_dir, control) = test_control();
+        let before = control.effective_config();
+
+        // Cache bounds.
+        assert!(
+            control
+                .apply_runtime_settings(&RuntimeSettingsUpdate {
+                    cache: Some(CacheConfig {
+                        min_ttl: 600,
+                        max_ttl: 60,
+                        ..CacheConfig::default()
+                    }),
+                    ..RuntimeSettingsUpdate::default()
+                })
+                .is_err()
+        );
+        // Forwarder parameters: a zero timeout with upstreams.
+        assert!(
+            control
+                .apply_runtime_settings(&RuntimeSettingsUpdate {
+                    recursion: Some(RecursionConfig {
+                        forwarders: vec!["192.0.2.53:53".parse().unwrap()],
+                        timeout_ms: 0,
+                        ..RecursionConfig::default()
+                    }),
+                    ..RuntimeSettingsUpdate::default()
+                })
+                .is_err()
+        );
+        // TSIG secret too short.
+        assert!(
+            control
+                .apply_runtime_settings(&RuntimeSettingsUpdate {
+                    tsig_keys: Some(vec![TsigKeyConfig {
+                        name: "short.".into(),
+                        secret_base64: "AAECAwQFBgcICQ==".into(),
+                    }]),
+                    ..RuntimeSettingsUpdate::default()
+                })
+                .is_err()
+        );
+        // AXFR ACL syntax.
+        assert!(
+            control
+                .apply_runtime_settings(&RuntimeSettingsUpdate {
+                    allow_axfr_from: Some(vec!["not-a-network".into()]),
+                    ..RuntimeSettingsUpdate::default()
+                })
+                .is_err()
+        );
+
+        let after = control.effective_config();
+        assert_eq!(after.recursion, before.recursion);
+        assert_eq!(after.cache, before.cache);
+        assert_eq!(after.zones.tsig_keys, before.zones.tsig_keys);
+        assert_eq!(after.zones.allow_axfr_from, before.zones.allow_axfr_from);
     }
 }

@@ -54,7 +54,9 @@ impl BlocklistData {
 
 #[derive(Debug)]
 pub struct BlockList {
-    config: BlocklistConfig,
+    /// Hot-swappable settings; the loaded rules in `data` are replaced only
+    /// by [`BlockList::reload`].
+    config: ArcSwap<BlocklistConfig>,
     data: ArcSwap<BlocklistData>,
     stats: RwLock<BlocklistStats>,
     client: reqwest::Client,
@@ -68,24 +70,35 @@ impl BlockList {
             .build()
             .map_err(|error| Error::Config(format!("cannot create HTTP client: {error}")))?;
         Ok(Self {
-            config,
+            config: ArcSwap::from_pointee(config),
             data: ArcSwap::from_pointee(BlocklistData::default()),
             stats: RwLock::new(BlocklistStats::default()),
             client,
         })
     }
 
-    pub fn config(&self) -> &BlocklistConfig {
-        &self.config
+    pub fn config(&self) -> Arc<BlocklistConfig> {
+        self.config.load_full()
+    }
+
+    /// Replace the block-list settings of a running list.
+    ///
+    /// The `enabled` flag, blocking mode and response settings apply to the
+    /// next query immediately. Sources (`files`, `urls`), `allowlist` and the
+    /// refresh interval only affect the next [`reload`](Self::reload): the
+    /// loaded rules are kept until then, so a failed fetch never empties a
+    /// working block list.
+    pub fn reconfigure(&self, config: BlocklistConfig) {
+        self.config.store(Arc::new(config));
     }
 
     pub fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config.load().enabled
     }
 
     /// Check `name` against the current rules. Allow rules take precedence.
     pub fn check(&self, name: &Name) -> Option<BlockMatch> {
-        if !self.config.enabled {
+        if !self.config.load().enabled {
             return None;
         }
         let data = self.data.load();
@@ -115,17 +128,19 @@ impl BlockList {
 
     /// Fetch and parse every configured source, then atomically swap the rules.
     pub async fn reload(&self) -> Result<BlocklistStats> {
+        // A full Arc (not a Guard) so the future stays Send across awaits.
+        let config = self.config.load_full();
         let mut data = BlocklistData::default();
         let mut errors = Vec::new();
         let mut sources = 0usize;
 
-        for entry in &self.config.allowlist {
+        for entry in &config.allowlist {
             if let Some(domain) = normalize_domain(entry) {
                 data.allow_suffix.insert(domain);
             }
         }
 
-        for path in &self.config.files {
+        for path in &config.files {
             let metadata = match tokio::fs::metadata(path).await {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -147,7 +162,7 @@ impl BlockList {
             }
         }
 
-        for url in &self.config.urls {
+        for url in &config.urls {
             match self.fetch(url).await {
                 Ok(text) => {
                     sources += 1;
@@ -504,5 +519,35 @@ mod tests {
             data
         }));
         assert!(list.check(&name("example.com.")).is_none());
+    }
+
+    #[test]
+    fn reconfigure_takes_effect_immediately() {
+        let list = blocklist(BlocklistConfig {
+            enabled: true,
+            ..BlocklistConfig::default()
+        });
+        list.data.store(Arc::new({
+            let mut data = BlocklistData::default();
+            data.block_suffix
+                .insert("example.com".into(), "test".into());
+            data
+        }));
+        assert!(list.check(&name("example.com.")).is_some());
+
+        // Disabling stops matching without dropping the loaded rules.
+        list.reconfigure(BlocklistConfig {
+            enabled: false,
+            ..BlocklistConfig::default()
+        });
+        assert!(!list.enabled());
+        assert!(list.check(&name("example.com.")).is_none());
+
+        // Re-enabling with the rules still loaded blocks again.
+        list.reconfigure(BlocklistConfig {
+            enabled: true,
+            ..BlocklistConfig::default()
+        });
+        assert!(list.check(&name("example.com.")).is_some());
     }
 }

@@ -3,8 +3,8 @@
 //! Two replication mechanisms exist:
 //!
 //! - this module: the primary serves a configuration snapshot over the
-//!   authenticated HTTP API and a secondary polls it and imports the zones it
-//!   contains;
+//!   authenticated HTTP API and a secondary polls it and imports the zones,
+//!   settings, users it contains;
 //! - [`crate::catalog`] (RFC 9432): the primary maintains a catalog zone that
 //!   secondaries transfer and reconcile into member zones, selected with
 //!   `cluster.zone_sync = "catalog"`.
@@ -17,24 +17,31 @@
 //! What is synced:
 //! - zone files (BIND text) and their metadata, including role and TSIG ACLs,
 //! - the DNS settings exported in the snapshot: recursion, cache, blocklist,
-//!   the AXFR ACL and the TSIG keys.
+//!   the AXFR/UPDATE ACLs and the TSIG keys. Secondaries apply them to the
+//!   running node through [`ServerControl::apply_runtime_settings`]: the
+//!   fields in [`RuntimeSettings`](crate::control::RuntimeSettings) take
+//!   effect immediately, the rest keeps requiring a restart,
+//! - the API user table (snapshot v2): usernames, password hashes, groups,
+//!   permissions and TOTP secrets, applied with
+//!   [`AuthService::replace_users`](crate::auth::AuthService::replace_users).
+//!   Sessions and the API token of the secondary are kept.
+//!
+//! SECURITY: a v2 snapshot carries credential material (password hashes and
+//! TOTP secrets of every API user, plus TSIG secrets). It must only travel
+//! over an authenticated cluster link, and ideally over TLS: the cluster token
+//! authenticates the peers but does not encrypt the transfer.
 //!
 //! What is excluded (documented deviations from the upstream zip):
 //! - the `[cluster]` section itself, the API listener and web-service
 //!   settings,
 //! - logs, statistics and DHCP scopes (upstream also excludes DHCP),
-//! - API users, sessions and API tokens: a secondary keeps its own auth
-//!   file; operators sync credentials out of band,
+//! - API sessions and API tokens: a user-table sync keeps both on the
+//!   secondary,
 //! - runtime zone freshness (`last_success_unix`/`last_serial`), which
 //!   belongs to the node that transferred a zone,
 //! - DNSSEC signing keys: transferred DNSSEC records travel inside the zone
 //!   text, but locally generated keys are not in the snapshot (and a replaced
 //!   zone loses its old key directory, as with a local delete).
-//!
-//! Only the zones are applied to a running node in v1: the settings are part
-//! of the snapshot (and of its hash) but changing them requires an operator
-//! edit plus a restart, because [`Config`](crate::config::Config) is immutable
-//! once the server is running.
 //!
 //! With `cluster.secondary_read_only` (default true) the secondary's API
 //! rejects mutating calls with 409; upstream instead proxies primary-only
@@ -63,16 +70,21 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::{
+    auth::UserRecord,
     config::{
         BlocklistConfig, CacheConfig, ClusterConfig, ClusterRole, RecursionConfig, TsigKeyConfig,
     },
-    control::ServerControl,
+    control::{RuntimeSettingsUpdate, ServerControl},
     error::{Error, Result},
     zone::ZoneMeta,
 };
 
 /// Version of the snapshot format served by `/api/cluster/transferConfig`.
-pub const SNAPSHOT_VERSION: u32 = 1;
+///
+/// Version 2 added the top-level `users` table and the UPDATE ACL in the
+/// settings; a version 1 snapshot still decodes (missing fields default) and
+/// is applied without touching users.
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Result of applying one snapshot (or of a sync that found nothing new).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -81,7 +93,13 @@ pub struct SyncOutcome {
     pub imported: usize,
     /// Cluster-managed zones deleted because the primary no longer has them.
     pub removed: usize,
-    /// Nothing changed: no zone was imported or removed.
+    /// Live runtime settings were changed by the snapshot.
+    pub settings_changed: bool,
+    /// Users replaced by the snapshot (0 when nothing was applied).
+    pub users_replaced: usize,
+    /// Nothing changed: no zone was imported or removed. Settings and users
+    /// are reported separately because a secondary always starts with a
+    /// different auth file, so a first sync that only aligns users is normal.
     pub unchanged: bool,
 }
 
@@ -99,7 +117,7 @@ pub struct SnapshotZone {
 }
 
 /// Full configuration snapshot transferred from a primary to a secondary.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterSnapshot {
     pub version: u32,
     /// Unix time of the export. Not part of the hash.
@@ -107,6 +125,12 @@ pub struct ClusterSnapshot {
     pub zones: Vec<SnapshotZone>,
     /// DNS settings as JSON (see the module documentation for what is in it).
     pub settings: Value,
+    /// API users exactly as stored in the primary's auth file, including
+    /// password hashes and TOTP secrets. Absent (empty) in v1 snapshots.
+    ///
+    /// SECURITY: credential material; see the module documentation.
+    #[serde(default)]
+    pub users: Vec<UserRecord>,
 }
 
 /// Settings included in a snapshot. API/auth, cluster, DHCP, listener and
@@ -122,7 +146,50 @@ struct SnapshotSettings<'a> {
 #[derive(Serialize)]
 struct SnapshotZonesSettings<'a> {
     allow_axfr_from: &'a [String],
+    allow_update_from: &'a [String],
     tsig_keys: &'a [TsigKeyConfig],
+}
+
+/// Settings decoded from a snapshot for applying. Every field is optional so
+/// a partial (older or hand-built) snapshot only changes what it carries.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SnapshotSettingsIn {
+    recursion: Option<RecursionConfig>,
+    cache: Option<CacheConfig>,
+    blocklist: Option<BlocklistConfig>,
+    zones: SnapshotZonesIn,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SnapshotZonesIn {
+    allow_axfr_from: Option<Vec<String>>,
+    allow_update_from: Option<Vec<String>>,
+    tsig_keys: Option<Vec<TsigKeyConfig>>,
+}
+
+impl SnapshotSettingsIn {
+    fn into_update(self) -> RuntimeSettingsUpdate {
+        RuntimeSettingsUpdate {
+            recursion: self.recursion,
+            allow_axfr_from: self.zones.allow_axfr_from,
+            allow_update_from: self.zones.allow_update_from,
+            tsig_keys: self.zones.tsig_keys,
+            cache: self.cache,
+            blocklist: self.blocklist,
+        }
+    }
+}
+
+/// Decode the settings JSON of a snapshot. A `null` settings value (never
+/// produced by us) decodes as "nothing to apply".
+fn decode_settings(settings: &Value) -> Result<SnapshotSettingsIn> {
+    if settings.is_null() {
+        return Ok(SnapshotSettingsIn::default());
+    }
+    serde_json::from_value(settings.clone())
+        .map_err(|error| Error::Config(format!("invalid cluster snapshot settings: {error}")))
 }
 
 fn unix_now() -> u64 {
@@ -165,14 +232,17 @@ pub fn build_snapshot(control: &ServerControl) -> Result<ClusterSnapshot> {
     }
     zones.sort_by(|a, b| a.origin.cmp(&b.origin));
 
-    let config = control.config();
+    // The snapshot announces what this node actually runs, so it reads the
+    // live runtime overlay rather than the startup configuration.
+    let runtime = control.runtime();
     let settings = serde_json::to_value(SnapshotSettings {
-        recursion: &config.recursion,
-        cache: &config.cache,
-        blocklist: &config.blocklist,
+        recursion: runtime.recursion(),
+        cache: runtime.cache(),
+        blocklist: runtime.blocklist(),
         zones: SnapshotZonesSettings {
-            allow_axfr_from: &config.zones.allow_axfr_from,
-            tsig_keys: &config.zones.tsig_keys,
+            allow_axfr_from: runtime.allow_axfr_from(),
+            allow_update_from: runtime.allow_update_from(),
+            tsig_keys: runtime.tsig_key_configs(),
         },
     })
     .map_err(|error| Error::Config(format!("cannot encode cluster snapshot settings: {error}")))?;
@@ -182,18 +252,25 @@ pub fn build_snapshot(control: &ServerControl) -> Result<ClusterSnapshot> {
         exported_unix: unix_now(),
         zones,
         settings,
+        // Credential material: see the module documentation.
+        users: control.auth().export_users(),
     })
 }
 
 /// Content hash of a snapshot: SHA-256 over canonical JSON of the version,
-/// the zones (sorted by origin) and the settings. `exported_unix` is excluded
-/// so an unchanged configuration keeps the same hash.
+/// the zones (sorted by origin), the settings and the users. `exported_unix`
+/// is excluded so an unchanged configuration keeps the same hash.
+///
+/// The users field is skipped when empty, so the hash of a v1 snapshot is
+/// byte-identical to what a v1 primary computed for it.
 pub fn snapshot_hash(snapshot: &ClusterSnapshot) -> String {
     #[derive(Serialize)]
     struct Canonical<'a> {
         version: u32,
         zones: Vec<&'a SnapshotZone>,
         settings: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        users: Option<Value>,
     }
 
     let mut zones: Vec<&SnapshotZone> = snapshot.zones.iter().collect();
@@ -202,6 +279,14 @@ pub fn snapshot_hash(snapshot: &ClusterSnapshot) -> String {
         version: snapshot.version,
         zones,
         settings: canonical_value(&snapshot.settings),
+        // User records contain maps (`permissions`, `zone_permissions`), so
+        // they are canonicalized like the settings: their in-memory iteration
+        // order must not leak into the hash.
+        users: (!snapshot.users.is_empty()).then(|| {
+            serde_json::to_value(&snapshot.users)
+                .map(|value| canonical_value(&value))
+                .unwrap_or(Value::Null)
+        }),
     };
     // Serializing JSON values cannot fail; an empty hash is never compared
     // against a real snapshot in that impossible case.
@@ -227,13 +312,41 @@ fn canonical_value(value: &Value) -> Value {
     }
 }
 
-/// Apply a snapshot to `control`'s zone store.
+/// Apply a snapshot to `control`: users, zones and live settings.
 ///
-/// Zones in the snapshot are imported (or replaced when their text or
-/// metadata changed) and marked `cluster_managed`. Zones that disappeared
-/// from the snapshot are deleted only when they carry that mark, so locally
-/// created zones survive.
+/// Ordering: the version and the settings JSON are checked first (nothing is
+/// changed if either is invalid), then the user table is replaced (it is
+/// validated atomically by
+/// [`AuthService::replace_users`](crate::auth::AuthService::replace_users)),
+/// then zones are imported (or replaced when their text or metadata changed)
+/// and marked `cluster_managed`, and finally the settings are applied. Zones
+/// that disappeared from the snapshot are deleted only when they carry that
+/// mark, so locally created zones survive.
+///
+/// Users are applied only for version 2+ snapshots with a non-empty list
+/// (an empty list would wipe every account of the node) and only when they
+/// differ from the local table, so an unchanged snapshot causes no auth-file
+/// churn. The same applies to the settings.
 pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Result<SyncOutcome> {
+    if snapshot.version > SNAPSHOT_VERSION {
+        return Err(Error::Config(format!(
+            "cluster snapshot version {} is newer than this node supports ({SNAPSHOT_VERSION})",
+            snapshot.version
+        )));
+    }
+    // Decode before changing anything: a payload from a newer/unknown
+    // producer must not leave the node half-updated.
+    let settings = decode_settings(&snapshot.settings)?;
+
+    let mut users_replaced = 0usize;
+    if snapshot.version >= 2 && !snapshot.users.is_empty() {
+        let current = control.auth().export_users();
+        if !same_users(&current, &snapshot.users) {
+            users_replaced = control.auth().replace_users(snapshot.users.clone())?;
+            info!(users = users_replaced, "cluster user table applied");
+        }
+    }
+
     let store = control.zones();
     let mut wanted: HashSet<Name> = HashSet::new();
     let mut imported = 0usize;
@@ -282,11 +395,28 @@ pub fn apply_snapshot(control: &ServerControl, snapshot: &ClusterSnapshot) -> Re
         }
     }
 
+    let settings_changed = control.apply_runtime_settings(&settings.into_update())?;
+    if settings_changed {
+        info!("cluster runtime settings applied");
+    }
+
     Ok(SyncOutcome {
         imported,
         removed,
+        settings_changed,
+        users_replaced,
         unchanged: !changed,
     })
+}
+
+/// Whether two user tables are identical, compared through their JSON form
+/// (`UserRecord` exposes no `PartialEq`). A serialization failure counts as
+/// different so the caller applies (and thereby validates) the table.
+fn same_users(a: &[UserRecord], b: &[UserRecord]) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn parse_origin(value: &str) -> Result<Name> {
@@ -493,7 +623,23 @@ pub async fn sync_once(
             actual,
         });
     }
+    let blocklist_before = control.blocklist().config();
     let outcome = apply_snapshot(control, &snapshot)?;
+    // New block-list sources only take effect on a reload; do it here (the
+    // periodic refresh may not be running if the list was enabled by the
+    // snapshot). A failure keeps the previously loaded rules.
+    if control.blocklist().enabled() && *control.blocklist().config() != *blocklist_before {
+        match control.reload_blocklist().await {
+            Ok(stats) => info!(
+                rules = stats.blocked_rules,
+                errors = stats.errors.len(),
+                "block list reloaded after a cluster settings change"
+            ),
+            Err(error) => {
+                warn!(%error, "cannot reload the block list after a cluster settings change");
+            }
+        }
+    }
     Ok((outcome, Some(state.config_hash)))
 }
 
@@ -565,10 +711,15 @@ impl ServerControl {
                             if hash.is_some() {
                                 last_hash = hash;
                             }
-                            if !outcome.unchanged {
+                            if !outcome.unchanged
+                                || outcome.settings_changed
+                                || outcome.users_replaced > 0
+                            {
                                 info!(
                                     imported = outcome.imported,
                                     removed = outcome.removed,
+                                    settings_changed = outcome.settings_changed,
+                                    users_replaced = outcome.users_replaced,
                                     "cluster configuration applied"
                                 );
                             }
@@ -637,7 +788,12 @@ mod tests {
                 "cache": { "enabled": true, "max_entries": 1000 },
                 "zones": { "allow_axfr_from": [] },
             }),
+            users: Vec::new(),
         }
+    }
+
+    fn users_json(users: &[UserRecord]) -> serde_json::Value {
+        serde_json::to_value(users).unwrap()
     }
 
     #[test]
@@ -673,6 +829,156 @@ mod tests {
             "zones": { "allow_axfr_from": [] },
         });
         assert_ne!(snapshot_hash(&snapshot), snapshot_hash(&changed_settings));
+    }
+
+    #[test]
+    fn cluster_snapshot_roundtrip_includes_users_and_hash_covers_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = test_control(&dir);
+        let mut snapshot = sample_snapshot();
+        snapshot.users = control.auth().export_users();
+        assert!(!snapshot.users.is_empty(), "the auth file has an admin");
+
+        // JSON roundtrip keeps the users (and therefore the hash).
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: ClusterSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.users.len(), snapshot.users.len());
+        assert_eq!(snapshot_hash(&decoded), snapshot_hash(&snapshot));
+
+        // Users are covered by the hash.
+        let mut changed = snapshot.clone();
+        changed.users[0].display_name = Some("changed".into());
+        assert_ne!(snapshot_hash(&snapshot), snapshot_hash(&changed));
+
+        // An empty user list contributes nothing, so a v1 snapshot (which
+        // has no users) hashes as it did before v2.
+        let mut empty = snapshot.clone();
+        empty.users.clear();
+        assert_eq!(snapshot_hash(&empty), snapshot_hash(&sample_snapshot()));
+    }
+
+    #[test]
+    fn cluster_apply_snapshot_v2_replaces_users() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        let before = users_json(&secondary.auth().export_users());
+
+        // A distinguishable user table on the primary.
+        let mut users = primary.auth().export_users();
+        users[0].username = "cluster-admin".into();
+        users[0].display_name = Some("Synced Admin".into());
+        primary.auth().replace_users(users).unwrap();
+
+        let snapshot = build_snapshot(&primary).unwrap();
+        assert_eq!(snapshot.version, SNAPSHOT_VERSION);
+        assert_eq!(snapshot.users.len(), 1);
+        assert_eq!(snapshot.users[0].username, "cluster-admin");
+
+        let outcome = apply_snapshot(&secondary, &snapshot).unwrap();
+        assert_eq!(outcome.users_replaced, 1);
+        let after = secondary.auth().export_users();
+        assert_eq!(after[0].username, "cluster-admin");
+        assert_eq!(after[0].display_name.as_deref(), Some("Synced Admin"));
+        assert_ne!(users_json(&after), before);
+
+        // The same table again is not rewritten.
+        let outcome = apply_snapshot(&secondary, &snapshot).unwrap();
+        assert_eq!(outcome.users_replaced, 0);
+    }
+
+    #[test]
+    fn cluster_apply_snapshot_v1_leaves_users_untouched() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        let before = users_json(&secondary.auth().export_users());
+
+        // Simulate a v1 primary: version 1 and no users field at all.
+        let mut value = serde_json::to_value(build_snapshot(&primary).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("users");
+        value["version"] = serde_json::json!(1);
+        let snapshot: ClusterSnapshot = serde_json::from_value(value).unwrap();
+        assert!(snapshot.users.is_empty());
+
+        let outcome = apply_snapshot(&secondary, &snapshot).unwrap();
+        assert_eq!(outcome.users_replaced, 0);
+        assert_eq!(users_json(&secondary.auth().export_users()), before);
+
+        // A v2 snapshot with an empty list is refused the same way: it would
+        // wipe every account.
+        let mut empty = snapshot.clone();
+        empty.version = SNAPSHOT_VERSION;
+        let outcome = apply_snapshot(&secondary, &empty).unwrap();
+        assert_eq!(outcome.users_replaced, 0);
+        assert_eq!(users_json(&secondary.auth().export_users()), before);
+    }
+
+    #[test]
+    fn cluster_apply_snapshot_rejects_users_without_administrator() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        let before = users_json(&secondary.auth().export_users());
+
+        let mut snapshot = build_snapshot(&primary).unwrap();
+        assert!(!snapshot.users.is_empty());
+        // Disable every account: no enabled administrator is left.
+        for user in &mut snapshot.users {
+            user.disabled = true;
+        }
+        let error = apply_snapshot(&secondary, &snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("administrator"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(users_json(&secondary.auth().export_users()), before);
+    }
+
+    #[test]
+    fn cluster_apply_snapshot_rejects_a_newer_version() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+
+        let mut snapshot = build_snapshot(&primary).unwrap();
+        snapshot.version = SNAPSHOT_VERSION + 1;
+        let error = apply_snapshot(&secondary, &snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("version"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn cluster_apply_snapshot_applies_runtime_settings() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let primary = test_control(&primary_dir);
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let secondary = test_control(&secondary_dir);
+        assert_eq!(secondary.runtime().recursion().mode, RecursionMode::Deny);
+
+        let mut recursion = primary.runtime().recursion().clone();
+        recursion.mode = RecursionMode::Allow;
+        primary
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                recursion: Some(recursion),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+
+        let outcome = apply_snapshot(&secondary, &build_snapshot(&primary).unwrap()).unwrap();
+        assert!(outcome.settings_changed);
+        assert_eq!(secondary.runtime().recursion().mode, RecursionMode::Allow);
+        assert!(secondary.recursion_allowed("203.0.113.9".parse().unwrap()));
+        assert_eq!(
+            secondary.effective_config().recursion.mode,
+            RecursionMode::Allow
+        );
     }
 
     #[test]

@@ -1131,7 +1131,7 @@ async fn cluster_state_etag_transfer_and_secondary_sync() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let snapshot: Value = body_json(&body);
-    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["version"], tdns_core::cluster::SNAPSHOT_VERSION);
     assert_eq!(snapshot["zones"].as_array().expect("zones").len(), 1);
     assert_eq!(snapshot["zones"][0]["origin"], "example.com.");
     assert!(

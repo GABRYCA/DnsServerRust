@@ -269,7 +269,8 @@ async fn resolve_after_builtin(
     // Derive EDNS Client Subnet once per query (RFC 7871): it keys the cache
     // and is attached to every upstream query. When ECS is disabled this is
     // `None`, so responses are shared regardless of the client's subnet.
-    let derived_ecs = derive_ecs(&control.config().recursion, peer, request.client_subnet());
+    let runtime = control.runtime();
+    let derived_ecs = derive_ecs(runtime.recursion(), peer, request.client_subnet());
     let key = DnsCache::key_for_with_ecs(request, derived_ecs);
 
     // Stub and forwarder zones resolve through their own upstream set. Both
@@ -349,7 +350,7 @@ async fn resolve_after_builtin(
                         return build_app_message(builder, reply);
                     }
                 }
-                let mut forwarder_config = control.config().recursion.clone();
+                let mut forwarder_config = runtime.recursion().clone();
                 forwarder_config.forwarders = targets.iter().map(|target| target.socket).collect();
                 // Mixed target protocols use UDP for all of them (v1).
                 forwarder_config.forwarder_protocol = if !targets.is_empty()
@@ -425,9 +426,10 @@ async fn resolve_after_builtin(
         return finish(control, request, peer, message, QuerySource::Cache);
     }
 
+    let forwarder = control.forwarder();
     let upstream = fetch_upstream(
         control.cache(),
-        control.forwarder(),
+        &forwarder,
         control.recursor().map(AsRef::as_ref),
         request,
         &key,
@@ -754,7 +756,7 @@ fn spawn_refresh(control: &ServerControl, query: Message, key: CacheKey, reason:
     let cache = control.cache_handle();
     let forwarder = control.forwarder_handle();
     let recursor = control.recursor_handle();
-    let reset_secs = control.config().cache.serve_stale_reset_ttl_secs;
+    let reset_secs = control.runtime().cache().serve_stale_reset_ttl_secs;
     tokio::spawn(async move {
         // Held until the refresh finishes so waiters are woken afterwards.
         let _guard = guard;
@@ -779,7 +781,8 @@ fn spawn_refresh(control: &ServerControl, query: Message, key: CacheKey, reason:
 
 /// Prefetch a fresh entry that is about to expire.
 async fn maybe_prefetch(control: &ServerControl, request: &RequestView<'_>, key: &CacheKey) {
-    let config = &control.config().cache;
+    let runtime = control.runtime();
+    let config = runtime.cache();
     if !config.prefetch_enabled || config.prefetch_trigger_secs == 0 {
         return;
     }
@@ -832,7 +835,7 @@ async fn serve_stale(
         key.clone(),
         RefreshReason::Stale,
     );
-    let max_wait = Duration::from_millis(control.config().cache.serve_stale_max_wait_ms);
+    let max_wait = Duration::from_millis(control.runtime().cache().serve_stale_max_wait_ms);
     control.refresh().wait(key, max_wait).await;
 
     // The refresh may have produced a fresh entry in the meantime.
@@ -851,7 +854,7 @@ async fn serve_stale(
     }
 
     control.stats().record_stale_served();
-    let answer_ttl = control.config().cache.serve_stale_answer_ttl_secs;
+    let answer_ttl = control.runtime().cache().serve_stale_answer_ttl_secs;
     let security = stale.security;
     let mut message = stale.message;
     for record in message
@@ -979,7 +982,8 @@ fn blocked(
     mut builder: ResponseBuilder,
     matched: &BlockMatch,
 ) -> Message {
-    let config = &control.config().blocklist;
+    let runtime = control.runtime();
+    let config = runtime.blocklist();
     match config.mode {
         BlockingMode::NxDomain => builder.rcode(ResponseCode::NXDomain).message(),
         BlockingMode::Refused => builder.rcode(ResponseCode::Refused).message(),

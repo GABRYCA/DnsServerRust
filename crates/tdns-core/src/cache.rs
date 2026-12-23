@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use tokio::time::Instant;
 
 use hickory_proto::rr::rdata::opt::ClientSubnet;
@@ -77,7 +78,10 @@ pub struct CacheStats {
 #[derive(Debug)]
 pub struct DnsCache {
     inner: Cache<CacheKey, Arc<CacheEntry>>,
-    config: CacheConfig,
+    /// Behaviour settings, hot-swappable through [`DnsCache::reconfigure`].
+    /// The moka capacity is fixed at construction, so `max_entries` and
+    /// `max_bytes` never change after [`DnsCache::new`].
+    config: ArcSwap<CacheConfig>,
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
@@ -91,11 +95,31 @@ impl DnsCache {
             .build();
         Self {
             inner,
-            config,
+            config: ArcSwap::from_pointee(config),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
         }
+    }
+
+    /// Replace the behaviour settings of a running cache.
+    ///
+    /// `max_entries` and `max_bytes` are startup-only (moka cannot resize a
+    /// built cache), so they are kept from construction; every other field
+    /// (enabled, TTL bounds, serve-stale, prefetch) applies to the next
+    /// lookup/insert. Entries already stored keep the expiry they were
+    /// inserted with.
+    pub fn reconfigure(&self, config: CacheConfig) {
+        let current = self.config.load();
+        let mut next = config;
+        next.max_entries = current.max_entries;
+        next.max_bytes = current.max_bytes;
+        self.config.store(Arc::new(next));
+    }
+
+    /// The behaviour settings currently in force.
+    pub fn config(&self) -> Arc<CacheConfig> {
+        self.config.load_full()
     }
 
     pub fn key_for(request: &RequestView<'_>) -> CacheKey {
@@ -137,11 +161,11 @@ impl DnsCache {
     }
 
     pub fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config.load().enabled
     }
 
     pub async fn get(&self, key: &CacheKey) -> Option<(Message, SecurityStatus)> {
-        if !self.config.enabled {
+        if !self.config.load().enabled {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -172,7 +196,7 @@ impl DnsCache {
     /// inside the serve-stale window. Counters are not touched: this is a
     /// side channel used for serve-stale and prefetch decisions.
     pub async fn get_stale(&self, key: &CacheKey) -> Option<StaleHit> {
-        if !self.config.enabled {
+        if !self.config.load().enabled {
             return None;
         }
         let entry = self.inner.get(key).await?;
@@ -198,7 +222,7 @@ impl DnsCache {
     /// Remaining lifetime of `key` without cloning the response:
     /// `(remaining_secs, original_ttl_secs, is_stale)`.
     pub(crate) async fn lifetime(&self, key: &CacheKey) -> Option<(i64, u64, bool)> {
-        if !self.config.enabled {
+        if !self.config.load().enabled {
             return None;
         }
         let entry = self.inner.get(key).await?;
@@ -219,7 +243,8 @@ impl DnsCache {
     /// keep being served with zeroed TTLs. Returns `false` when the entry is
     /// gone, already fresh again or past the serve-stale window.
     pub async fn reset_ttl(&self, key: &CacheKey, secs: u64) -> bool {
-        if !self.config.enabled || secs == 0 {
+        let config = self.config.load_full();
+        if !config.enabled || secs == 0 {
             return false;
         }
         let Some(entry) = self.inner.get(key).await else {
@@ -240,8 +265,8 @@ impl DnsCache {
             record.ttl = ttl;
         }
         let expires = now + Duration::from_secs(secs);
-        let stale_until = if self.config.serve_stale {
-            expires + Duration::from_secs(self.config.serve_stale_ttl_secs)
+        let stale_until = if config.serve_stale {
+            expires + Duration::from_secs(config.serve_stale_ttl_secs)
         } else {
             expires
         };
@@ -258,10 +283,11 @@ impl DnsCache {
     }
 
     pub async fn insert(&self, key: CacheKey, message: &Message, security: SecurityStatus) {
-        if !self.config.enabled || !Self::is_cacheable(message) {
+        let config = self.config.load_full();
+        if !config.enabled || !Self::is_cacheable(message) {
             return;
         }
-        let Some(ttl) = self.effective_ttl(message) else {
+        let Some(ttl) = Self::effective_ttl(message, &config) else {
             return;
         };
         if ttl == 0 {
@@ -278,7 +304,7 @@ impl DnsCache {
             .chain(stored.authorities.iter_mut())
             .chain(stored.additionals.iter_mut())
         {
-            record.ttl = record.ttl.clamp(self.config.min_ttl, self.config.max_ttl);
+            record.ttl = record.ttl.clamp(config.min_ttl, config.max_ttl);
         }
         if stored.answers.is_empty() {
             for record in &mut stored.authorities {
@@ -290,8 +316,8 @@ impl DnsCache {
 
         let now = Instant::now();
         let expires = now + Duration::from_secs(u64::from(ttl));
-        let stale_until = if self.config.serve_stale {
-            expires + Duration::from_secs(self.config.serve_stale_ttl_secs)
+        let stale_until = if config.serve_stale {
+            expires + Duration::from_secs(config.serve_stale_ttl_secs)
         } else {
             expires
         };
@@ -303,7 +329,7 @@ impl DnsCache {
             stale_until,
             original_ttl_secs: u64::from(ttl),
         };
-        if self.inner.entry_count() >= self.config.max_entries {
+        if self.inner.entry_count() >= config.max_entries {
             return;
         }
         self.inner.insert(key, Arc::new(entry)).await;
@@ -324,7 +350,7 @@ impl DnsCache {
         }
     }
 
-    fn effective_ttl(&self, message: &Message) -> Option<u32> {
+    fn effective_ttl(message: &Message, config: &CacheConfig) -> Option<u32> {
         let qtype = message
             .queries
             .first()
@@ -350,9 +376,9 @@ impl DnsCache {
                     _ => None,
                 })
                 .unwrap_or(0);
-            soa_ttl.min(self.config.negative_ttl)
+            soa_ttl.min(config.negative_ttl)
         };
-        Some(raw.clamp(self.config.min_ttl, self.config.max_ttl))
+        Some(raw.clamp(config.min_ttl, config.max_ttl))
     }
 }
 
@@ -793,5 +819,36 @@ mod tests {
         let hit = cache.get_stale(&key).await.expect("stale hit");
         assert!(hit.is_stale);
         assert_eq!(hit.security, SecurityStatus::Secure);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconfigure_updates_behaviour_but_keeps_capacity() {
+        let cache = DnsCache::new(config());
+        cache.reconfigure(CacheConfig {
+            max_ttl: 120,
+            max_entries: 5,
+            serve_stale: false,
+            ..config()
+        });
+
+        // The TTL clamp follows the new settings...
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
+        cache
+            .insert(
+                key.clone(),
+                &positive("example.com.", 9999),
+                SecurityStatus::Insecure,
+            )
+            .await;
+        assert_eq!(cache.get(&key).await.unwrap().0.answers[0].ttl, 120);
+
+        // ...while the capacity fields keep their startup values (moka cannot
+        // resize a built cache).
+        assert_eq!(cache.config().max_entries, 100);
+        assert_eq!(cache.config().max_bytes, 1024 * 1024);
+
+        // New inserts are not retained for serve-stale any more.
+        tokio::time::advance(Duration::from_secs(121)).await;
+        assert!(cache.get_stale(&key).await.is_none());
     }
 }

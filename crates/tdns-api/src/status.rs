@@ -22,7 +22,8 @@ pub async fn status(
 ) -> Result<Json<Value>, ApiError> {
     require(&principal, Section::Dashboard, Permissions::VIEW)?;
     let control = state.control();
-    let config = control.config();
+    // The runtime overlay, so a cluster-synced recursion policy shows up.
+    let config = control.effective_config();
     let cache = control.cache().stats();
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -50,14 +51,15 @@ pub async fn dashboard_stats(
     Ok(Json(control.stats().snapshot(control.cache().stats())))
 }
 
-/// `GET /api/settings` - the full configuration; secrets (TSIG keys, LDAP
-/// bind password, SSO client secret, cluster token) are redacted.
+/// `GET /api/settings` - the effective configuration (startup values with the
+/// live runtime overlay); secrets (TSIG keys, LDAP bind password, SSO client
+/// secret, cluster token) are redacted.
 pub async fn settings(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Config>, ApiError> {
     require(&principal, Section::Settings, Permissions::VIEW)?;
-    Ok(Json(state.control().config().redacted()))
+    Ok(Json(state.control().effective_config().redacted()))
 }
 
 /// `GET /metrics` - Prometheus text exposition.
@@ -75,4 +77,54 @@ pub async fn metrics(
         )],
         text,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Extension, State};
+    use tdns_core::{
+        auth::AuthService,
+        config::{Config, RecursionMode, TsigKeyConfig},
+        control::{RuntimeSettingsUpdate, ServerControl},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn settings_reflects_runtime_values_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.recursion.mode = RecursionMode::Deny;
+        let auth = Arc::new(AuthService::load(&config.api).unwrap().service);
+        let token = auth.rotate_api_token().unwrap();
+        let control = ServerControl::new(config, auth).unwrap();
+        let principal = control.auth().authenticate(&token).unwrap();
+
+        let mut recursion = control.runtime().recursion().clone();
+        recursion.mode = RecursionMode::Allow;
+        control
+            .apply_runtime_settings(&RuntimeSettingsUpdate {
+                recursion: Some(recursion),
+                tsig_keys: Some(vec![TsigKeyConfig {
+                    name: "sync-key.".into(),
+                    // base64 of 32 bytes.
+                    secret_base64: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into(),
+                }]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .unwrap();
+
+        let Json(effective) = settings(State(ApiState::new(control)), Extension(principal))
+            .await
+            .unwrap();
+        // The runtime overlay is visible...
+        assert_eq!(effective.recursion.mode, RecursionMode::Allow);
+        assert_eq!(effective.zones.tsig_keys[0].name, "sync-key.");
+        // ...but its secrets stay redacted.
+        assert_eq!(effective.zones.tsig_keys[0].secret_base64, "************");
+    }
 }
