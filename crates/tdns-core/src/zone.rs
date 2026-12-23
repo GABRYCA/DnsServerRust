@@ -280,6 +280,11 @@ pub(crate) struct ZoneData {
     /// NSEC3 chain index when this (secondary) zone holds transferred NSEC3
     /// records; primary zones keep the chain in their signing overlay.
     pub(crate) nsec3: Option<Arc<crate::dnssec::Nsec3Index>>,
+    /// At least one NS RRset below the apex: the delegation walk can be
+    /// skipped entirely otherwise (the common case).
+    pub(crate) has_delegations: bool,
+    /// At least one APP record: the closest-APP walk is skipped otherwise.
+    pub(crate) has_app_records: bool,
     pub(crate) soa: Option<Record>,
     pub(crate) serial: u32,
 }
@@ -323,6 +328,13 @@ impl ZoneData {
         }
         existing.insert(origin.clone());
         self.existing = existing;
+        self.has_delegations = self.records.iter().any(|(owner, types)| {
+            owner != origin && types.contains_key(&RecordType::NS)
+        });
+        self.has_app_records = self
+            .records
+            .values()
+            .any(|types| types.contains_key(&APP_RECORD_TYPE));
         self.nsec3 =
             crate::dnssec::Nsec3Index::from_zone_records(origin, &self.records).map(Arc::new);
     }
@@ -761,7 +773,9 @@ impl Zone {
         let mut answer = self.query_authoritative_base(&qname, qtype, dnssec_ok);
         if answer.authoritative && answer.answers.is_empty() && answer.app.is_none() {
             let data = self.data.load();
-            answer.app = self.find_app(&data, &qname);
+            if data.has_app_records {
+                answer.app = self.find_app(&data, &qname);
+            }
         }
         answer
     }
@@ -835,6 +849,9 @@ impl Zone {
     }
 
     /// RFC 1034/4592 lookup within this zone's data.
+    ///
+    /// `qname` must already be canonical: the public entry points canonicalize
+    /// once and the nested helpers rely on it.
     fn query_authoritative_base(
         &self,
         qname: &Name,
@@ -842,24 +859,27 @@ impl Zone {
         dnssec_ok: bool,
     ) -> ZoneAnswer {
         let data = self.data.load();
-        let qname = qname.canonical();
 
-        if qname == self.origin {
+        if qname == &self.origin {
             return self.query_apex(&data, qtype, dnssec_ok);
         }
 
-        // Delegation: the closest NS below the apex wins.
-        let mut node = qname.clone();
-        while node != self.origin {
-            if let Some(ns) = data.rrset(&node, RecordType::NS) {
-                if qtype == RecordType::DS && node == qname {
-                    return self.query_ds(&data, &qname, dnssec_ok);
+        // Delegation: the closest NS below the apex wins. Most zones have no
+        // delegation at all, in which case the whole ancestor walk (a hash
+        // lookup and a `Name` allocation per label) is skipped.
+        if data.has_delegations {
+            let mut node = qname.clone();
+            while &node != &self.origin {
+                if let Some(ns) = data.rrset(&node, RecordType::NS) {
+                    if qtype == RecordType::DS && node == *qname {
+                        return self.query_ds(&data, qname, dnssec_ok);
+                    }
+                    return self.referral(&data, &node, ns, dnssec_ok);
                 }
-                return self.referral(&data, &node, ns, dnssec_ok);
-            }
-            match node.parent_name() {
-                Some(parent) => node = parent,
-                None => break,
+                match node.parent_name() {
+                    Some(parent) => node = parent,
+                    None => break,
+                }
             }
         }
 
@@ -993,7 +1013,8 @@ impl Zone {
         dnssec_ok: bool,
         wildcard: bool,
     ) -> Option<ZoneAnswer> {
-        let lookup = lookup.canonical();
+        // `lookup` is canonical: every caller walks down from a canonical
+        // query name (or the zone origin).
         let signing = self.signing();
         let owner = |record: &Record| {
             if wildcard {
@@ -1009,14 +1030,14 @@ impl Zone {
             ..ZoneAnswer::default()
         };
 
-        if let Some(rrsets) = data.records.get(&lookup) {
+        if let Some(rrsets) = data.records.get(lookup) {
             if qtype != RecordType::CNAME
                 && qtype != RecordType::ANY
                 && let Some(cnames) = rrsets.get(&RecordType::CNAME)
             {
                 return Some(self.chase_cname(
                     data,
-                    &lookup,
+                    lookup,
                     response_name,
                     cnames,
                     qtype,
@@ -1043,7 +1064,7 @@ impl Zone {
                     if let Some(signing) = &signing {
                         answer.answers.extend(
                             signing
-                                .records_at(&lookup)
+                                .records_at(lookup)
                                 .filter(|record| record.record_type() != RecordType::RRSIG)
                                 .map(owner),
                         );
@@ -1051,7 +1072,7 @@ impl Zone {
                     self.push_rrsigs(
                         data,
                         signing.as_deref(),
-                        &lookup,
+                        lookup,
                         response_name,
                         None,
                         &mut answer.answers,
@@ -1066,7 +1087,7 @@ impl Zone {
                     self.push_rrsigs(
                         data,
                         signing.as_deref(),
-                        &lookup,
+                        lookup,
                         response_name,
                         Some(qtype),
                         &mut answer.answers,
@@ -1094,7 +1115,7 @@ impl Zone {
             return None;
         }
         let mut found = false;
-        for record in signing.records_at(&lookup) {
+        for record in signing.records_at(lookup) {
             if record.record_type() == qtype {
                 found = true;
                 answer.answers.push(owner(record));
@@ -1107,7 +1128,7 @@ impl Zone {
             self.push_rrsigs(
                 data,
                 Some(signing),
-                &lookup,
+                lookup,
                 response_name,
                 Some(qtype),
                 &mut answer.answers,
@@ -2047,25 +2068,42 @@ impl ZoneStore {
     /// or when the covering zone is a stub/forwarder zone (the pipeline
     /// resolves those through their servers).
     pub fn query(&self, qname: &Name, qtype: RecordType, dnssec_ok: bool) -> Option<ZoneAnswer> {
-        let qname = qname.canonical();
-        let zones = self.zones.read().ok()?;
-        let zone = zones
-            .values()
-            .filter(|zone| qname.is_subdomain_of(&zone.origin))
-            .max_by_key(|zone| zone.origin.num_labels())?;
-        zone.query(&qname, qtype, dnssec_ok)
+        let zone = self.longest_match(qname)?;
+        zone.query(qname, qtype, dnssec_ok)
     }
 
     /// Longest-suffix zone lookup that also returns stub and forwarder zones,
     /// with their kind. The pipeline uses it after the authoritative check.
     pub fn find_kind_zone(&self, name: &Name) -> Option<(Arc<Zone>, ZoneKind)> {
-        let name = name.canonical();
+        let zone = self.longest_match(name)?;
+        Some((Arc::clone(&zone), zone.meta.kind.clone()))
+    }
+
+    /// Most specific zone whose origin covers `name`.
+    ///
+    /// Small zone sets are scanned (one cheap suffix comparison per zone);
+    /// large ones walk the ancestors of `name` and hash them, which is
+    /// O(labels) instead of O(zones) - a 1000-zone store used to compare
+    /// every zone on every query.
+    fn longest_match(&self, name: &Name) -> Option<Arc<Zone>> {
         let zones = self.zones.read().ok()?;
-        let zone = zones
-            .values()
-            .filter(|zone| name.is_subdomain_of(&zone.origin))
-            .max_by_key(|zone| zone.origin.num_labels())?;
-        Some((Arc::clone(zone), zone.meta.kind.clone()))
+        if zones.len() <= 8 {
+            return zones
+                .values()
+                .filter(|zone| name.is_subdomain_of(&zone.origin))
+                .max_by_key(|zone| zone.origin.num_labels())
+                .map(Arc::clone);
+        }
+        let mut candidate = name.canonical();
+        loop {
+            if let Some(zone) = zones.get(&candidate) {
+                return Some(Arc::clone(zone));
+            }
+            if candidate.is_root() {
+                return None;
+            }
+            candidate = candidate.base_name();
+        }
     }
 
     /// Create a primary zone with default settings.

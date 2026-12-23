@@ -848,7 +848,7 @@ impl ServerControl {
             None => ResponseBuilder::from_request(request, self.recursion_allowed(peer))
                 .with_max_payload(self.config.server.max_udp_payload)
                 .rcode(ResponseCode::Refused)
-                .message(),
+                .into_message(),
         }
     }
 
@@ -885,7 +885,7 @@ impl ServerControl {
                     ResponseBuilder::from_request(request, self.recursion_allowed(peer))
                         .with_max_payload(self.config.server.max_udp_payload)
                         .rcode(ResponseCode::ServFail)
-                        .message(),
+                        .into_message(),
                 )
             }
         }

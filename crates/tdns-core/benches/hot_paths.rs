@@ -5,10 +5,17 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use hickory_proto::op::Query;
+use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
-use tdns_core::{blocklist::BlockList, config::BlocklistConfig, zone::ZoneStore};
-use tdns_proto::{dns::Message, wire};
+use tdns_core::{
+    auth::AuthService,
+    blocklist::BlockList,
+    config::{BlocklistConfig, Config, RecursionMode},
+    control::ServerControl,
+    server::handle_packet,
+    zone::ZoneStore,
+};
+use tdns_proto::{message::Transport, wire};
 
 const ZONE: &str = r"
 $ORIGIN example.com.
@@ -36,6 +43,73 @@ fn zone_lookup(criterion: &mut Criterion) {
     });
     criterion.bench_function("zone lookup MX (nodata)", |bencher| {
         bencher.iter(|| store.query(black_box(&qname), RecordType::MX, false))
+    });
+}
+
+fn zone_lookup_many_zones(criterion: &mut Criterion) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+    for index in 0..1000 {
+        let origin = name(&format!("zone{index}.example."));
+        let text = format!(
+            "$ORIGIN {origin}\n$TTL 300\n\
+             @ IN SOA ns1.{origin} hostmaster.{origin} 1 3600 600 604800 300\n\
+             @ IN NS ns1.{origin}\n\
+             ns1 IN A 192.0.2.1\n\
+             www IN A 192.0.2.10\n"
+        );
+        store.import(&origin, &text).unwrap();
+    }
+    let qname = name("www.zone500.example.");
+    criterion.bench_function("zone lookup A (hit, 1000 zones)", |bencher| {
+        bencher.iter(|| store.query(black_box(&qname), RecordType::A, false))
+    });
+}
+
+fn packet_path(criterion: &mut Criterion) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.zones.dir = dir.path().join("zones");
+    config.api.auth_file = dir.path().join("auth.json");
+    config.server.qpm_enabled = false;
+    config.blocklist.enabled = false;
+    config.recursion.mode = RecursionMode::Deny;
+    let auth = std::sync::Arc::new(AuthService::load(&config.api).unwrap().service);
+    let control = ServerControl::new(config, auth).unwrap();
+
+    let origin = name("bench.example.");
+    control.zones().create(&origin).unwrap();
+    let mut text = String::new();
+    for index in 0..10_000 {
+        text.push_str(&format!(
+            "host{index} 60 IN A 10.{}.{}.{}\n",
+            (index >> 16) as u8,
+            (index >> 8) as u8,
+            index as u8
+        ));
+    }
+    let records = tdns_core::zone::parse_records(&origin, &text).unwrap();
+    control.zones().add_records(&origin, &records).unwrap();
+
+    let mut query = Message::query();
+    query.metadata.recursion_desired = true;
+    query.add_query(Query::query(
+        name("host5000.bench.example."),
+        RecordType::A,
+    ));
+    let packet = wire::encode(&query).unwrap();
+    let peer = "127.0.0.1".parse().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    criterion.bench_function("handle_packet authoritative A hit", |bencher| {
+        bencher.iter(|| {
+            runtime.block_on(handle_packet(
+                black_box(&control),
+                black_box(&packet),
+                black_box(peer),
+                Transport::Udp,
+            ))
+        })
     });
 }
 
@@ -79,5 +153,12 @@ fn wire_codec(criterion: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, zone_lookup, blocklist_check, wire_codec);
+criterion_group!(
+    benches,
+    zone_lookup,
+    zone_lookup_many_zones,
+    packet_path,
+    blocklist_check,
+    wire_codec
+);
 criterion_main!(benches);

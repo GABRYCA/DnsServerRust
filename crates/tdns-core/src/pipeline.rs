@@ -9,7 +9,7 @@ use std::{
 
 use hickory_proto::rr::rdata::opt::ClientSubnet;
 use tdns_proto::{
-    dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
+    dns::{DNSClass, Message, OpCode, Record, RecordType, ResponseCode},
     message::{RequestView, ResponseBuilder, Transport},
     name::NameExt,
     record as rr, wire,
@@ -70,7 +70,7 @@ pub async fn resolve(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::BADVERS).message(),
+            builder.rcode(ResponseCode::BADVERS).into_message(),
             QuerySource::Error,
         ));
     }
@@ -90,7 +90,7 @@ pub async fn resolve(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::NotImp).message(),
+            builder.rcode(ResponseCode::NotImp).into_message(),
             QuerySource::Error,
         ));
     }
@@ -101,7 +101,7 @@ pub async fn resolve(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::Refused).message(),
+            builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         ));
     }
@@ -112,7 +112,7 @@ pub async fn resolve(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::Refused).message(),
+            builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         ));
     }
@@ -123,7 +123,7 @@ pub async fn resolve(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::Refused).message(),
+            builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         ));
     }
@@ -144,7 +144,7 @@ pub async fn resolve(
                         control,
                         request,
                         peer,
-                        builder.rcode(ResponseCode::Refused).message(),
+                        builder.rcode(ResponseCode::Refused).into_message(),
                         QuerySource::Refused,
                     ),
                 );
@@ -196,7 +196,7 @@ async fn resolve_after_builtin(
                 control,
                 request,
                 peer,
-                builder.rcode(ResponseCode::Refused).message(),
+                builder.rcode(ResponseCode::Refused).into_message(),
                 QuerySource::Refused,
             );
         }
@@ -226,7 +226,7 @@ async fn resolve_after_builtin(
             control,
             request,
             peer,
-            builder.message(),
+            builder.into_message(),
             QuerySource::Authoritative,
         );
     }
@@ -261,7 +261,7 @@ async fn resolve_after_builtin(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::Refused).message(),
+            builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         );
     }
@@ -286,7 +286,7 @@ async fn resolve_after_builtin(
                         control,
                         request,
                         peer,
-                        builder.rcode(ResponseCode::ServFail).message(),
+                        builder.rcode(ResponseCode::ServFail).into_message(),
                         QuerySource::Error,
                     );
                 };
@@ -296,7 +296,7 @@ async fn resolve_after_builtin(
                         control,
                         request,
                         peer,
-                        builder.rcode(ResponseCode::ServFail).message(),
+                        builder.rcode(ResponseCode::ServFail).into_message(),
                         QuerySource::Error,
                     );
                 }
@@ -335,7 +335,7 @@ async fn resolve_after_builtin(
                             control,
                             request,
                             peer,
-                            builder.rcode(ResponseCode::ServFail).message(),
+                            builder.rcode(ResponseCode::ServFail).into_message(),
                             QuerySource::Error,
                         );
                     }
@@ -393,7 +393,7 @@ async fn resolve_after_builtin(
                             control,
                             request,
                             peer,
-                            builder.rcode(ResponseCode::ServFail).message(),
+                            builder.rcode(ResponseCode::ServFail).into_message(),
                             QuerySource::Error,
                         );
                     }
@@ -454,7 +454,7 @@ async fn resolve_after_builtin(
                 control,
                 request,
                 peer,
-                builder.rcode(ResponseCode::ServFail).message(),
+                builder.rcode(ResponseCode::ServFail).into_message(),
                 QuerySource::Error,
             )
         }
@@ -500,7 +500,7 @@ fn handle_notify(
                 control,
                 request,
                 peer,
-                builder.rcode(ResponseCode::Refused).message(),
+                builder.rcode(ResponseCode::Refused).into_message(),
                 QuerySource::Refused,
             );
         }
@@ -512,7 +512,7 @@ fn handle_notify(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::Refused).message(),
+            builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         );
     };
@@ -528,7 +528,7 @@ fn handle_notify(
             control,
             request,
             peer,
-            builder.rcode(ResponseCode::Refused).message(),
+            builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         );
     }
@@ -549,7 +549,7 @@ fn handle_notify(
             builder
                 .authoritative(true)
                 .rcode(ResponseCode::NoError)
-                .message(),
+                .into_message(),
             QuerySource::Authoritative,
         );
     }
@@ -561,7 +561,7 @@ fn handle_notify(
         builder
             .authoritative(true)
             .rcode(ResponseCode::NoError)
-            .message(),
+            .into_message(),
         QuerySource::Authoritative,
     )
 }
@@ -688,7 +688,7 @@ fn update_response(
     rcode: ResponseCode,
     tsig_auth: Option<(Arc<TsigKey>, Vec<u8>)>,
 ) -> Message {
-    let mut response = builder.rcode(rcode).authoritative(true).message();
+    let mut response = builder.rcode(rcode).authoritative(true).into_message();
     if let Some((key, mac)) = tsig_auth {
         // RFC 8945: the response is signed with the request's key, chained to
         // the request MAC.
@@ -908,7 +908,7 @@ fn from_records(
     {
         builder.add_additional(record);
     }
-    builder.message()
+    builder.into_message()
 }
 
 /// Hide DNSSEC records from clients that did not ask for them.
@@ -925,13 +925,17 @@ fn builtin(
     peer: IpAddr,
     builder: ResponseBuilder,
 ) -> BuiltinOutcome {
-    let qname = request.question().name().canonical();
+    let original = request.question().name();
+    let qname = original.canonical();
     let qtype = request.question().query_type();
-    let Some(localhost) = Name::from_ascii("localhost.").ok() else {
+
+    // A name is below a single-label zone exactly when its last label is that
+    // zone's label, compared case-insensitively without building a `Name` per
+    // query (the previous code parsed four constant names on every query).
+    let Some(last) = original.iter().last() else {
         return BuiltinOutcome::NotHandled(builder);
     };
-
-    if qname.is_subdomain_of(&localhost) {
+    if last.eq_ignore_ascii_case(b"localhost") {
         let mut builder = builder.authoritative(true);
         match qtype {
             RecordType::A => {
@@ -950,23 +954,20 @@ fn builtin(
             control,
             request,
             peer,
-            builder.message(),
+            builder.into_message(),
             QuerySource::Authoritative,
         ));
     }
 
-    for special in ["invalid.", "onion.", "local."] {
-        if let Ok(zone) = Name::from_ascii(special)
-            && qname.is_subdomain_of(&zone)
-        {
-            return BuiltinOutcome::Answered(finish(
-                control,
-                request,
-                peer,
-                builder.rcode(ResponseCode::NXDomain).message(),
-                QuerySource::Authoritative,
-            ));
-        }
+    let special = [b"invalid".as_slice(), b"onion", b"local"];
+    if special.iter().any(|zone| last.eq_ignore_ascii_case(zone)) {
+        return BuiltinOutcome::Answered(finish(
+            control,
+            request,
+            peer,
+            builder.rcode(ResponseCode::NXDomain).into_message(),
+            QuerySource::Authoritative,
+        ));
     }
     BuiltinOutcome::NotHandled(builder)
 }
@@ -985,8 +986,8 @@ fn blocked(
     let runtime = control.runtime();
     let config = runtime.blocklist();
     match config.mode {
-        BlockingMode::NxDomain => builder.rcode(ResponseCode::NXDomain).message(),
-        BlockingMode::Refused => builder.rcode(ResponseCode::Refused).message(),
+        BlockingMode::NxDomain => builder.rcode(ResponseCode::NXDomain).into_message(),
+        BlockingMode::Refused => builder.rcode(ResponseCode::Refused).into_message(),
         BlockingMode::Address => {
             let qname = request.question().name().clone();
             match request.question().query_type() {
@@ -1014,7 +1015,7 @@ fn blocked(
                     format!("Blocked by rule: {}", matched.rule),
                 ));
             }
-            builder.message()
+            builder.into_message()
         }
     }
 }
@@ -1075,7 +1076,7 @@ fn build_app_message(builder: ResponseBuilder, reply: AppRecordReply) -> Message
     for record in reply.additionals {
         builder.add_additional(record);
     }
-    builder.message()
+    builder.into_message()
 }
 
 /// Dispatch one APP record to its `(app name, class path)` handler.

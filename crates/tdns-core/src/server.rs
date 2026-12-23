@@ -846,7 +846,7 @@ pub async fn handle_packet(
                 debug!(%error, "invalid DNS request");
                 tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::FormErr)
                     .with_max_payload(control.config().server.max_udp_payload)
-                    .message()
+                    .into_message()
             }
         },
         QpmDecision::SlipTc => {
@@ -854,7 +854,7 @@ pub async fn handle_packet(
             let mut response =
                 tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::NoError)
                     .with_max_payload(control.config().server.max_udp_payload)
-                    .message();
+                    .into_message();
             response.metadata.truncation = true;
             response
         }

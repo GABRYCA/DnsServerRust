@@ -16,31 +16,28 @@ pub trait NameExt {
 
 impl NameExt for Name {
     fn canonical(&self) -> Name {
-        Name::from_labels(
-            self.iter()
-                .map(|label| label.to_ascii_lowercase())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap_or_else(|_| self.clone())
+        // Fast path: names from the wire and from zone files are almost
+        // always already lowercase, and `Name` is inline for short names, so
+        // the clone is a memcpy with no heap allocation.
+        if self
+            .iter()
+            .all(|label| !label.iter().any(u8::is_ascii_uppercase))
+        {
+            return self.clone();
+        }
+        Name::from_labels(self.iter().map(|label| label.to_ascii_lowercase()))
+            .unwrap_or_else(|_| self.clone())
     }
 
     fn is_subdomain_of(&self, zone: &Name) -> bool {
-        let labels: Vec<_> = self.iter().collect();
-        let zone_labels: Vec<_> = zone.iter().collect();
-        labels.len() >= zone_labels.len()
-            && labels[labels.len() - zone_labels.len()..]
-                .iter()
-                .zip(zone_labels.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        // hickory compares the trailing labels case-insensitively without
+        // allocating (the previous implementation collected both names into
+        // `Vec`s on every call).
+        zone.zone_of(self)
     }
 
     fn parent_name(&self) -> Option<Name> {
-        let mut labels: Vec<_> = self.iter().collect();
-        if labels.is_empty() {
-            return None;
-        }
-        labels.remove(0);
-        Name::from_labels(labels).ok()
+        (!self.is_root()).then(|| self.base_name())
     }
 }
 

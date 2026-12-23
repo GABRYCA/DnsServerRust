@@ -271,7 +271,10 @@ impl ResponseBuilder {
     }
 
     /// Materialize the response message.
-    pub fn message(&self) -> Message {
+    ///
+    /// Consumes the builder so the question and the record sections are
+    /// moved, not cloned: the builder is always terminal in the pipeline.
+    pub fn into_message(self) -> Message {
         let mut metadata = crate::dns::Metadata::response_from_request(&self.request_metadata());
         metadata.recursion_available = self.recursion_available;
         metadata.authoritative = self.authoritative;
@@ -280,10 +283,10 @@ impl ResponseBuilder {
 
         let mut message = Message::new(self.id, MessageType::Response, self.op_code);
         message.metadata = metadata;
-        message.queries = self.question.clone().into_iter().collect();
-        message.answers = self.answers.clone();
-        message.authorities = self.authorities.clone();
-        message.additionals = self.additionals.clone();
+        message.queries = self.question.into_iter().collect();
+        message.answers = self.answers;
+        message.authorities = self.authorities;
+        message.additionals = self.additionals;
 
         if self.edns_requested {
             let mut edns = Edns::new();
@@ -309,7 +312,8 @@ impl ResponseBuilder {
 
     /// Encode the response, truncating it for the given transport if needed.
     pub fn build(self, transport: Transport) -> Result<Vec<u8>> {
-        encode_truncated(&self.message(), transport, self.max_payload)
+        let max_payload = self.max_payload;
+        encode_truncated(&self.into_message(), transport, max_payload)
     }
 }
 
@@ -522,7 +526,7 @@ mod tests {
         let view = RequestView::new(&message).unwrap();
         let mut builder = ResponseBuilder::from_request(&view, true);
         builder.set_client_subnet_echo(view.client_subnet());
-        let response = builder.message();
+        let response = builder.into_message();
         let echoed = response
             .edns
             .as_ref()
@@ -545,7 +549,7 @@ mod tests {
             24,
             0,
         )));
-        assert!(builder.message().edns.is_none());
+        assert!(builder.into_message().edns.is_none());
     }
 
     #[test]

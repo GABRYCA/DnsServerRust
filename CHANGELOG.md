@@ -6,6 +6,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- UDP hot path: allocation-free `Name` canonicalization (already-lowercase
+  names are a cheap clone), allocation-free subdomain checks, no per-query
+  parsing of the built-in zone names, no repeated canonicalization inside a
+  zone lookup, delegation and APP-record walks skipped when a zone has none,
+  and response materialization that moves the record sections instead of
+  cloning them. Longest-suffix zone matching is O(labels) for large zone sets.
+  Criterion hot-path benchmarks improved 2.6x (full packet path) to 165x
+  (1000-zone lookup).
+
 ### Added
 
 - End-to-end performance comparison against Technitium DNS Server 15.6.2
