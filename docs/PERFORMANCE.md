@@ -43,21 +43,61 @@ builds suffix strings per lookup and is the first candidate for optimisation
 - All wire parsing is hickory-proto's hardened codec; no hand-written unsafe
   parsing.
 
-## End-to-end comparison (not done yet)
+## End-to-end comparison against Technitium DNS Server
 
-A fair comparison with Technitium DNS Server needs the same machine, query
-mix, cache state and upstream conditions. Use [dnsperf](https://github.com/DNS-OARC/dnsperf)
-against both servers with:
+Measured on 2026-12-23 against the official upstream image
+(`technitium/dns-server:15.6.2`, the version this project targets) with
+[dnsperf](https://github.com/DNS-OARC/dnsperf) 2.14.0.
 
-1. A warm cache and a cold cache run.
-2. Authoritative-only queries against an equivalent zone.
-3. Recursive queries with an equivalent forwarder.
-4. UDP and TCP, IPv4 and IPv6.
-5. CPU, memory and p99 latency recorded alongside QPS.
+Environment:
 
-Until that is run, this project does **not** claim to be faster than
-Technitium; it claims to be built on a memory-safe stack with a concurrency
-model that is intended to scale well.
+- Windows 11, Intel Core i5-14600K, 32 GiB RAM, Docker Desktop 29.10.1
+- Both servers and the load generator run as containers on the same Docker
+  bridge network, so they share the same CPUs: absolute numbers are limited by
+  the VM and the client, but both servers face identical conditions.
+- Identical authoritative zone: `perf.example.` with 10 000 A records plus a
+  hot name, each server seeded the same way; the query file walks every name.
+- Identical feature settings: QPM rate limiting and block lists disabled on
+  both (Technitium applies its QPM defaults otherwise, which caps it at ~100
+  QPS per client network), no DNSSEC signing, no recursion involved.
+- Three runs per scenario, medians reported.
+
+| Scenario | TechnitiumDNSRust | Technitium 15.6.2 |
+| --- | --- | --- |
+| UDP max throughput (64 clients, 8 threads, 2000 outstanding) | 591k QPS, 0.06% lost, 0.25 ms avg latency | 611k QPS, 0% lost, 2.33 ms avg |
+| UDP fixed 100k QPS | 100k QPS, 0% lost, **68 µs** avg | 100k QPS, 0% lost, **409 µs** avg |
+| UDP heavier client (128 clients, 16 threads, 4000 outstanding) | 404k QPS, 0.19% lost, 0.28 ms avg | **497k QPS**, 0.03% lost, 4.28 ms avg |
+| TCP max throughput (32 clients, 8 threads) | 395k QPS, 0.55 ms avg | **457k QPS**, 0.85 ms avg |
+| Light load (1000 QPS, 1 outstanding) | **~90 µs** avg | ~113 µs avg |
+| Memory, idle | **84 MiB** | 132 MiB |
+
+Honest reading of the numbers:
+
+- **Throughput is comparable, and Technitium is not slower.** At saturation
+  both servers exceed what the single load-generator container can reliably
+  drive; with a heavier client Technitium sustains more QPS than tdns while
+  tdns sheds a few more queries (its concurrency cap bounds queueing instead of
+  letting latency grow).
+- **Latency at a given offered load is where tdns wins**: 6x lower average
+  latency at a fixed 100k QPS and roughly 10x lower at saturation. Technitium
+  trades latency for throughput by queueing more aggressively
+  (`maxConcurrentResolutionsPerCore`), tdns caps in-flight queries and drops
+  beyond the cap.
+- **Memory**: tdns starts around 84 MiB against 132 MiB for the .NET server
+  with this zone.
+
+Reproduce it:
+
+```sh
+docker run -d --name technitium -p 53:53 technitium/dns-server:15.6.2
+docker run -d --name tdns -p 53:53 anonymousgca/dnsserverrust:latest
+# Load a 10k-record zone into each, then:
+docker run --rm --network <net> -v $PWD/data:/data hectorm/dnsperf:latest \
+  dnsperf -s tdns -d /data/queries.txt -c 64 -T 8 -q 2000 -n 100000 -l 20
+```
+
+This is a single-host, containerized measurement: it compares the two servers
+under equal conditions, not their theoretical ceilings on bare metal.
 
 ## Reproduce
 

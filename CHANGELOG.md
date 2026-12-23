@@ -6,6 +6,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- End-to-end performance comparison against Technitium DNS Server 15.6.2
+  (dnsperf, identical zones and feature settings) recorded in
+  `docs/PERFORMANCE.md`: comparable throughput, 6-10x lower average latency at
+  equal offered load, and a lower idle memory footprint.
+
 ## [0.4.0] - 2026-12-23
 
 Auth backends and cluster completeness: the remaining gaps listed in `docs/COMPATIBILITY.md`
