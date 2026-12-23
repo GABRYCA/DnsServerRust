@@ -173,11 +173,7 @@ impl DnsServer {
                             if transports.doq_enabled {
                                 let quic = quic_server_config(Arc::clone(&tls))?;
                                 for address in &transports.doq_listen {
-                                    let endpoint = Endpoint::server(quic.clone(), *address)
-                                        .map_err(|source| Error::Bind {
-                                            address: *address,
-                                            source,
-                                        })?;
+                                    let endpoint = bind_quic_endpoint(*address, quic.clone())?;
                                     let local = endpoint.local_addr().unwrap_or(*address);
                                     info!(address = %local, "DoQ listener bound");
                                     doq.push(endpoint);
@@ -320,7 +316,7 @@ impl DnsServer {
     }
 }
 
-fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+fn bind_std_udp(address: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let domain = if address.is_ipv4() {
         Domain::IPV4
     } else {
@@ -335,8 +331,30 @@ fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     socket.set_reuse_address(true)?;
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
-    let socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(socket)
+    Ok(socket.into())
+}
+
+fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(bind_std_udp(address)?)
+}
+
+/// Bind a QUIC endpoint on `address` with an explicit `IPV6_V6ONLY` socket
+/// policy (the same policy as [`bind_udp`]; `Endpoint::server` would bind a
+/// dual-stack socket on Windows and collide with the IPv4 listener).
+pub fn bind_quic_endpoint(
+    address: SocketAddr,
+    config: QuinnServerConfig,
+) -> Result<quinn::Endpoint> {
+    let socket = bind_std_udp(address).map_err(|source| Error::Bind { address, source })?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| Error::internal("no async runtime for QUIC endpoint"))?;
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(config),
+        socket,
+        runtime,
+    )
+    .map_err(|source| Error::Bind { address, source })
 }
 
 fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
@@ -358,8 +376,8 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-/// Build the rustls server configuration shared by DoT and DoQ.
-fn load_tls_server_config(
+/// Build the rustls server configuration shared by DoT, DoQ and DoH3.
+pub fn load_tls_server_config(
     certificate: &Path,
     private_key: &Path,
 ) -> Result<Arc<rustls::ServerConfig>> {
@@ -433,6 +451,33 @@ fn quic_server_config(tls: Arc<rustls::ServerConfig>) -> Result<QuinnServerConfi
     transport.max_concurrent_uni_streams(VarInt::from_u32(0));
     let idle_timeout = quinn::IdleTimeout::try_from(DOQ_IDLE_TIMEOUT)
         .map_err(|error| Error::Config(format!("invalid DoQ idle timeout: {error}")))?;
+    transport.max_idle_timeout(Some(idle_timeout));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+/// Maximum concurrent HTTP/3 connections served by the DoH3 listener.
+pub const DOH3_MAX_CONNECTIONS: usize = 1024;
+/// Maximum concurrent streams per HTTP/3 connection (mirrors DoQ).
+pub const DOH3_MAX_CONCURRENT_STREAMS: u32 = 100;
+/// Idle timeout for DoH3 connections (mirrors DoQ).
+pub const DOH3_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Build the QUIC server configuration for DoH3 (RFC 9114): ALPN `h3`, up to
+/// 100 bidirectional streams and enough unidirectional streams for HTTP/3's
+/// control and QPACK streams (which DoQ's zero-uni configuration forbids).
+pub fn doh3_quic_server_config(tls: Arc<rustls::ServerConfig>) -> Result<QuinnServerConfig> {
+    let mut tls = (*tls).clone();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = QuicServerConfig::try_from(tls)
+        .map_err(|error| Error::Config(format!("invalid QUIC TLS configuration: {error}")))?;
+    let mut config = QuinnServerConfig::with_crypto(Arc::new(crypto));
+
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(DOH3_MAX_CONCURRENT_STREAMS));
+    transport.max_concurrent_uni_streams(VarInt::from_u32(16));
+    let idle_timeout = quinn::IdleTimeout::try_from(DOH3_IDLE_TIMEOUT)
+        .map_err(|error| Error::Config(format!("invalid DoH3 idle timeout: {error}")))?;
     transport.max_idle_timeout(Some(idle_timeout));
     config.transport_config(Arc::new(transport));
     Ok(config)

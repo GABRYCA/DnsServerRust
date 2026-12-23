@@ -21,6 +21,10 @@ repository = "https://github.com/GABRYCA/DnsServerRust"
 tdns-api = { path = "crates/tdns-api" }
 tdns-core = { path = "crates/tdns-core" }
 tdns-proto = { path = "crates/tdns-proto" }
+# Shared QUIC/TLS stack: one definition keeps the crypto provider and
+# feature set identical between tdns-core (DoT/DoQ) and tdns-api (DoH3).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = "0.23"
 
 [profile.release]
 lto = "thin"

@@ -164,6 +164,12 @@ impl Config {
         if let Some(value) = env_str("TDNS_DOQ_LISTEN") {
             self.transports.doq_listen = parse_csv(&value)?;
         }
+        if let Some(value) = env_str("TDNS_DOH3_ENABLED") {
+            self.transports.doh3_enabled = parse_value(&value, "TDNS_DOH3_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_DOH3_LISTEN") {
+            self.transports.doh3_listen = parse_csv(&value)?;
+        }
         if let Some(value) = env_str("TDNS_TLS_CERTIFICATE") {
             self.transports.tls_certificate = Some(PathBuf::from(value));
         }
@@ -846,8 +852,10 @@ pub struct TransportsConfig {
     pub doq_enabled: bool,
     /// Addresses bound for DNS-over-QUIC.
     pub doq_listen: Vec<SocketAddr>,
-    /// Accepted for forward compatibility; DNS-over-HTTP/3 is not served yet.
+    /// Whether DNS-over-HTTPS/3 (RFC 9114 carrying RFC 8484) is served.
     pub doh3_enabled: bool,
+    /// Addresses bound for DNS-over-HTTPS/3 (QUIC/UDP, ALPN `h3`).
+    pub doh3_listen: Vec<SocketAddr>,
     /// PEM certificate chain. Compatibility note: upstream Technitium uses a
     /// single PKCS#12 file (`certificate.pfx`) plus a password; we accept a
     /// PEM certificate and key instead because RustCrypto's PKCS#12 support
@@ -880,11 +888,36 @@ impl TransportsConfig {
                 }
             }
         }
-        if (self.dot_enabled || self.doq_enabled)
+        if self.doh3_enabled {
+            for address in &self.doh3_listen {
+                if address.port() == 53 {
+                    return Err(Error::Config(format!(
+                        "transports.doh3_listen {address} must not use port 53 (plain DNS)"
+                    )));
+                }
+                if address.port() == 853 {
+                    return Err(Error::Config(format!(
+                        "transports.doh3_listen {address} must not use port 853 (upstream reserves it for DoT/DoQ)"
+                    )));
+                }
+            }
+            if self.doq_enabled
+                && let Some(overlap) = self
+                    .doh3_listen
+                    .iter()
+                    .find(|address| self.doq_listen.contains(address))
+            {
+                return Err(Error::Config(format!(
+                    "transports.doh3_listen {overlap} overlaps transports.doq_listen; \
+                     DoH3 and DoQ need distinct QUIC addresses"
+                )));
+            }
+        }
+        if (self.dot_enabled || self.doq_enabled || self.doh3_enabled)
             && (self.tls_certificate.is_none() || self.tls_private_key.is_none())
         {
             return Err(Error::Config(
-                "transports.tls_certificate and transports.tls_private_key are required when DoT or DoQ is enabled"
+                "transports.tls_certificate and transports.tls_private_key are required when DoT, DoQ or DoH3 is enabled"
                     .into(),
             ));
         }
@@ -906,6 +939,10 @@ impl Default for TransportsConfig {
                 "[::]:853".parse().expect("valid default"),
             ],
             doh3_enabled: false,
+            doh3_listen: vec![
+                "0.0.0.0:443".parse().expect("valid default"),
+                "[::]:443".parse().expect("valid default"),
+            ],
             tls_certificate: None,
             tls_private_key: None,
         }
@@ -1286,6 +1323,10 @@ mod tests {
             config.transports.doq_listen[0],
             "0.0.0.0:853".parse().unwrap()
         );
+        assert_eq!(
+            config.transports.doh3_listen[0],
+            "0.0.0.0:443".parse().unwrap()
+        );
         assert!(config.transports.tls_certificate.is_none());
         assert!(config.transports.tls_private_key.is_none());
     }
@@ -1305,6 +1346,40 @@ mod tests {
         config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
         config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn doh3_validates_listen_addresses() {
+        let mut config = Config::default();
+        config.transports.doh3_enabled = true;
+        config.transports.doh3_listen = vec!["127.0.0.1:53".parse().unwrap()];
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        assert!(config.validate().is_err(), "port 53 is plain DNS");
+
+        let mut config = Config::default();
+        config.transports.doh3_enabled = true;
+        config.transports.doh3_listen = vec!["127.0.0.1:853".parse().unwrap()];
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        assert!(config.validate().is_err(), "port 853 is reserved");
+
+        // DoH3 and DoQ are both QUIC/UDP: overlapping addresses must fail.
+        let mut config = Config::default();
+        config.transports.doh3_enabled = true;
+        config.transports.doh3_listen = vec!["127.0.0.1:9443".parse().unwrap()];
+        config.transports.doq_enabled = true;
+        config.transports.doq_listen = vec!["127.0.0.1:9443".parse().unwrap()];
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        assert!(config.validate().is_err(), "DoQ/DoH3 address overlap");
+
+        let mut config = Config::default();
+        config.transports.doh3_enabled = true;
+        assert!(config.validate().is_err(), "certificate is required");
+        config.transports.tls_certificate = Some(PathBuf::from("cert.pem"));
+        config.transports.tls_private_key = Some(PathBuf::from("key.pem"));
+        config.validate().unwrap();
     }
 
     #[test]

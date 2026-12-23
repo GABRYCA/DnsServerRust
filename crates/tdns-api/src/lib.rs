@@ -16,6 +16,7 @@ mod apps;
 mod cluster;
 mod dhcp;
 mod doh;
+mod doh3;
 mod error;
 mod listener;
 mod public;
@@ -38,6 +39,7 @@ use tokio::sync::Semaphore;
 use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
 use tower_http::trace::TraceLayer;
 
+pub use doh3::Doh3Listener;
 pub use error::ApiError;
 
 /// Largest body accepted by the JSON API (zone imports can be large).

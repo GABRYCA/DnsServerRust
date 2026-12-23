@@ -19,7 +19,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -120,11 +120,6 @@ async fn run(cli: Cli) -> Result<()> {
 async fn serve(config_path: Option<&Path>) -> Result<()> {
     let config = Config::load(config_path)?;
     let _logging_guard = init_logging(&config.logging)?;
-    if config.transports.doh3_enabled {
-        warn!(
-            "DoH3 deferred: DNS-over-HTTP/3 is not implemented; transports.doh3_enabled is ignored"
-        );
-    }
 
     let api_enabled = config.api.enabled;
     let api_listen = config.api.listen;
@@ -185,6 +180,29 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
                 .await
                 .map_err(anyhow::Error::from)
         });
+    }
+
+    // DNS-over-HTTPS/3: its own QUIC listener sharing the DoT/DoQ TLS
+    // certificate and the DoH request path. Bind failures are fatal, like
+    // the other listeners; a certificate load failure disables it.
+    if control.config().transports.doh3_enabled {
+        match tdns_api::Doh3Listener::bind(&control) {
+            Ok(listener) => {
+                for address in listener.local_addresses() {
+                    info!(address = %address, "DoH3 listener bound");
+                }
+                let control = Arc::clone(&control);
+                tasks.spawn(
+                    async move { listener.serve(control).await.map_err(anyhow::Error::from) },
+                );
+            }
+            Err(error) => {
+                control.shutdown().cancel();
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Err(anyhow::Error::from(error).context("cannot bind DoH3 listener"));
+            }
+        }
     }
 
     if control.config().zones.auto_reload {

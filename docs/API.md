@@ -855,8 +855,9 @@ primary: `409`.
 - Authentication is a bearer header only. Because no cookies are used, there is no CSRF surface.
 - No CORS layer is configured: the bundled console is same-origin, and cross-origin browser
   clients are blocked by the browser unless a reverse proxy adds CORS headers.
-- There is no TLS in-process. Put a reverse proxy in front for HTTPS; DoH is served over plain
-  HTTP on this listener.
+- There is no TLS in-process on the API listener. Put a reverse proxy in front for HTTPS; DoH is
+  served over plain HTTP there. DoH3 is the exception: when `transports.doh3_enabled` is set it
+  serves `/dns-query` over HTTP/3 with in-process TLS on `transports.doh3_listen` (default 443).
 - Request bodies are bounded (8 MiB JSON, 4 KiB login, 65,535 bytes DoH).
 - Zone import only creates non-existing zones, and `$INCLUDE` is rejected in all zone/record text
   received over the API, so API input cannot read arbitrary files.

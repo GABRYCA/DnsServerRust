@@ -118,8 +118,10 @@ dot_enabled = false
 dot_listen = ["0.0.0.0:853", "[::]:853"]
 doq_enabled = false
 doq_listen = ["0.0.0.0:853", "[::]:853"]
-# DoH3 is accepted but not served yet (upstream parity pending HTTP/3 stack).
+# DoH3 (RFC 8484 over HTTP/3, RFC 9114) shares the DoT/DoQ certificate. It
+# needs its own QUIC/UDP address (default 443, matching upstream's DoH port).
 doh3_enabled = false
+doh3_listen = ["0.0.0.0:443", "[::]:443"]
 tls_certificate = "/etc/tdns/tls-cert.pem"
 tls_private_key = "/etc/tdns/tls-key.pem"
 
