@@ -1,7 +1,7 @@
 # Compatibility with Technitium DNS Server
 
 Reference: Technitium DNS Server **15.6.2** (GPL-3.0), the upstream C# project. This document maps
-feature areas to their status in TechnitiumDNSRust. It describes `0.2.0` and is deliberately
+feature areas to their status in TechnitiumDNSRust. It describes `0.3.0` and is deliberately
 conservative: something is only marked **Implemented** when it works and is tested in this
 repository.
 

@@ -6,6 +6,10 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+Catalog-zone clustering, dynamic app loading and DoH3: the remaining 0.2.0 parity gaps listed in `docs/COMPATIBILITY.md` are closed except auth backends (LDAP/SSO/TOTP), cluster auth/user sync and runtime application of synced settings.
+
 ### Added
 
 - DNSSEC NSEC3 signing (RFC 5155) for primary zones: per-zone proof mode
@@ -184,5 +188,6 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.3.0
 [0.1.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.1.0
