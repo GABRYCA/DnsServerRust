@@ -60,6 +60,7 @@ const DHCPDECLINE: u8 = 4;
 const DHCPACK: u8 = 5;
 const DHCPNAK: u8 = 6;
 const DHCPRELEASE: u8 = 7;
+const DHCPINFORM: u8 = 8;
 
 const OPT_PAD: u8 = 0;
 const OPT_END: u8 = 255;
@@ -76,6 +77,13 @@ const OPT_PARAMETER_REQUEST_LIST: u8 = 55;
 const OPT_MAX_MESSAGE_SIZE: u8 = 57;
 const OPT_DOMAIN_SEARCH: u8 = 119;
 /// RFC 3442 classless static routes (option 121).
+const OPT_BROADCAST_ADDRESS: u8 = 28;
+const OPT_NTP_SERVERS: u8 = 42;
+const OPT_WINS_SERVERS: u8 = 44;
+const OPT_NETBIOS_NODE_TYPE: u8 = 46;
+const OPT_RENEWAL_TIME: u8 = 58;
+const OPT_REBINDING_TIME: u8 = 59;
+const OPT_BOOT_FILE: u8 = 67;
 const OPT_CLASSLESS_STATIC_ROUTES: u8 = 121;
 
 // ---------------------------------------------------------------------------
@@ -333,7 +341,7 @@ fn parse_options(data: &[u8]) -> std::result::Result<Vec<(u8, Vec<u8>)>, DhcpErr
 
 /// Options eligible for parameter-request-list filtering (RFC 2132 §9.8).
 /// Message type, server identifier and lease time are always included.
-const FILTERABLE_OPTIONS: [u8; 7] = [
+const FILTERABLE_OPTIONS: [u8; 14] = [
     OPT_SUBNET_MASK,
     OPT_ROUTER,
     OPT_DNS_SERVERS,
@@ -341,6 +349,13 @@ const FILTERABLE_OPTIONS: [u8; 7] = [
     OPT_DOMAIN_SEARCH,
     OPT_CLASSLESS_STATIC_ROUTES,
     OPT_HOSTNAME,
+    OPT_BROADCAST_ADDRESS,
+    OPT_NTP_SERVERS,
+    OPT_WINS_SERVERS,
+    OPT_NETBIOS_NODE_TYPE,
+    OPT_RENEWAL_TIME,
+    OPT_REBINDING_TIME,
+    OPT_BOOT_FILE,
 ];
 
 /// Encode option 119 (RFC 3397 domain search list).
@@ -400,6 +415,20 @@ pub struct ReplyOptions {
     pub domain_search: Vec<String>,
     /// Option 121 classless static routes.
     pub static_routes: Vec<DhcpStaticRoute>,
+    /// Option 28 broadcast address.
+    pub broadcast_address: Option<Ipv4Addr>,
+    /// Option 42 NTP servers.
+    pub ntp_servers: Vec<Ipv4Addr>,
+    /// Option 44 NetBIOS name servers.
+    pub wins_servers: Vec<Ipv4Addr>,
+    /// Option 46 NetBIOS node type.
+    pub netbios_node_type: Option<u8>,
+    /// Option 58 renewal time (T1).
+    pub renewal_time: Option<u32>,
+    /// Option 59 rebinding time (T2).
+    pub rebinding_time: Option<u32>,
+    /// Option 67 boot file name.
+    pub boot_file: Option<String>,
 }
 
 impl Default for ReplyOptions {
@@ -414,6 +443,13 @@ impl Default for ReplyOptions {
             domain_name: None,
             domain_search: Vec::new(),
             static_routes: Vec::new(),
+            broadcast_address: None,
+            ntp_servers: Vec::new(),
+            wins_servers: Vec::new(),
+            netbios_node_type: None,
+            renewal_time: None,
+            rebinding_time: None,
+            boot_file: None,
         }
     }
 }
@@ -470,6 +506,52 @@ pub fn build_reply(
             OPT_CLASSLESS_STATIC_ROUTES,
             encode_classless_static_routes(&options.static_routes),
         ));
+    }
+    if wanted(OPT_BROADCAST_ADDRESS)
+        && let Some(broadcast) = options.broadcast_address
+    {
+        reply_options.push((OPT_BROADCAST_ADDRESS, broadcast.octets().to_vec()));
+    }
+    if wanted(OPT_NTP_SERVERS) && !options.ntp_servers.is_empty() {
+        reply_options.push((
+            OPT_NTP_SERVERS,
+            options
+                .ntp_servers
+                .iter()
+                .flat_map(|server| server.octets())
+                .collect(),
+        ));
+    }
+    if wanted(OPT_WINS_SERVERS) && !options.wins_servers.is_empty() {
+        reply_options.push((
+            OPT_WINS_SERVERS,
+            options
+                .wins_servers
+                .iter()
+                .flat_map(|server| server.octets())
+                .collect(),
+        ));
+    }
+    if wanted(OPT_NETBIOS_NODE_TYPE)
+        && let Some(node_type) = options.netbios_node_type
+    {
+        reply_options.push((OPT_NETBIOS_NODE_TYPE, vec![node_type]));
+    }
+    if wanted(OPT_RENEWAL_TIME)
+        && let Some(renewal) = options.renewal_time
+    {
+        reply_options.push((OPT_RENEWAL_TIME, renewal.to_be_bytes().to_vec()));
+    }
+    if wanted(OPT_REBINDING_TIME)
+        && let Some(rebinding) = options.rebinding_time
+    {
+        reply_options.push((OPT_REBINDING_TIME, rebinding.to_be_bytes().to_vec()));
+    }
+    if wanted(OPT_BOOT_FILE)
+        && let Some(boot_file) = &options.boot_file
+        && !boot_file.is_empty()
+    {
+        reply_options.push((OPT_BOOT_FILE, boot_file.as_bytes().to_vec()));
     }
 
     DhcpMessage {
@@ -661,8 +743,49 @@ impl ScopeRuntime {
                     })
                 })
                 .collect(),
+            broadcast_address: self.broadcast_address(),
+            ntp_servers: self.config.ntp_servers.clone(),
+            wins_servers: self.config.wins_servers.clone(),
+            netbios_node_type: self.config.netbios_node_type,
+            renewal_time: Some(self.renewal_time()),
+            rebinding_time: Some(self.rebinding_time()),
+            boot_file: self.config.boot_file.clone(),
         }
     }
+
+    /// Broadcast address of the scope: configured value, else the pool's
+    /// network with the host bits set for the configured mask.
+    fn broadcast_address(&self) -> Option<Ipv4Addr> {
+        if let Some(configured) = self.config.broadcast_address {
+            return Some(configured);
+        }
+        let mask = u32::from(self.config.subnet_mask);
+        let network = u32::from(self.config.starting_address) & mask;
+        Some(Ipv4Addr::from(network | !mask))
+    }
+
+    /// Renewal time (T1): configured value, else half the lease time.
+    fn renewal_time(&self) -> u32 {
+        seconds_u32(
+            self.config
+                .renewal_time_secs
+                .unwrap_or(self.config.lease_time_secs / 2),
+        )
+    }
+
+    /// Rebinding time (T2): configured value, else 87.5 % of the lease time.
+    fn rebinding_time(&self) -> u32 {
+        seconds_u32(
+            self.config
+                .rebinding_time_secs
+                .unwrap_or(self.config.lease_time_secs * 7 / 8),
+        )
+    }
+}
+
+/// Clamp a configured duration into the 32-bit field DHCP uses.
+fn seconds_u32(seconds: u64) -> u32 {
+    u32::try_from(seconds).unwrap_or(u32::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1111,24 @@ impl DhcpServer {
             DHCPRELEASE => {
                 self.release(request);
                 None
+            }
+            DHCPINFORM => {
+                // RFC 2131 §4.3.5: the client already has an address (in
+                // `ciaddr`) and only asks for configuration parameters. The
+                // reply is an ACK carrying the scope options, without an
+                // address assignment or a lease time.
+                let mut options = scope.reply_options(DHCPACK, server_id);
+                options.lease_time = None;
+                options.subnet_mask = None;
+                debug!(
+                    ciaddr = %request.ciaddr,
+                    mac = %hex::encode(mac),
+                    "DHCP INFORM"
+                );
+                Some(Reply {
+                    bytes: build_reply(request, Ipv4Addr::UNSPECIFIED, server_id, &options),
+                    destination: reply_destination(request, sender, request.ciaddr, false),
+                })
             }
             _ => None,
         }
@@ -1522,6 +1663,7 @@ mod tests {
             domain_name: Some("example.test".into()),
             domain_search: vec!["example.test".into()],
             static_routes: Vec::new(),
+            ..ReplyOptions::default()
         };
         let bytes = build_reply(&prl_request, ip("192.168.1.100"), ip("127.0.0.1"), &options);
         let reply = DhcpMessage::parse(&bytes).unwrap();
@@ -1930,6 +2072,129 @@ domain_name = "lan.test"
         let reply = server.process(scope, &request_msg, sender).unwrap();
         let nak = DhcpMessage::parse(&reply.bytes).unwrap();
         assert_eq!(nak.message_type(), Some(DHCPNAK));
+    }
+
+    #[test]
+    fn inform_acks_with_options_and_no_lease() {
+        let mut config = test_scope();
+        config.router = Some(ip("192.168.1.1"));
+        config.dns_servers = vec![ip("192.168.1.53")];
+        let server = test_server(config);
+        let scope = &server.scopes[0];
+        let sender: SocketAddr = "192.168.1.2:68".parse().unwrap();
+
+        // The client already owns an address and just wants parameters.
+        let mut inform = request(DHCPINFORM, 0x55, MAC_A, &[]);
+        inform.ciaddr = ip("192.168.1.50");
+        inform.flags = 0;
+        let reply = server.process(scope, &inform, sender).unwrap();
+        assert_eq!(
+            reply.destination,
+            SocketAddr::from((ip("192.168.1.50"), 68))
+        );
+
+        let ack = DhcpMessage::parse(&reply.bytes).unwrap();
+        assert_eq!(ack.message_type(), Some(DHCPACK));
+        // RFC 2131 §4.3.5: no address assignment and no lease timing.
+        assert_eq!(ack.yiaddr, Ipv4Addr::UNSPECIFIED);
+        assert!(ack.option(OPT_LEASE_TIME).is_none());
+        assert!(ack.option(OPT_SUBNET_MASK).is_none());
+        // The configuration parameters are still there.
+        assert!(ack.option(OPT_SERVER_ID).is_some());
+        assert!(ack.option(OPT_ROUTER).is_some());
+        assert!(ack.option(OPT_DNS_SERVERS).is_some());
+        // An INFORM never allocates a lease.
+        assert!(server.leases().is_empty());
+    }
+
+    #[test]
+    fn extended_options_encode_and_respect_the_prl() {
+        let mut config = test_scope();
+        config.broadcast_address = Some(ip("192.168.1.255"));
+        config.ntp_servers = vec![ip("192.168.1.10"), ip("192.168.1.11")];
+        config.wins_servers = vec![ip("192.168.1.20")];
+        config.netbios_node_type = Some(8);
+        config.renewal_time_secs = Some(1800);
+        config.rebinding_time_secs = Some(3150);
+        config.boot_file = Some("pxelinux.0".into());
+        let server = test_server(config);
+        let scope = &server.scopes[0];
+        let sender: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+
+        // Without a PRL every configured option is sent.
+        let discover = request(DHCPDISCOVER, 0x60, MAC_A, &[]);
+        let reply = server.process(scope, &discover, sender).unwrap();
+        let offer = DhcpMessage::parse(&reply.bytes).unwrap();
+        assert_eq!(
+            offer.option(OPT_BROADCAST_ADDRESS),
+            Some(ip("192.168.1.255").octets().as_slice())
+        );
+        assert_eq!(
+            offer.option(OPT_NTP_SERVERS),
+            Some([192u8, 168, 1, 10, 192, 168, 1, 11].as_slice())
+        );
+        assert_eq!(
+            offer.option(OPT_WINS_SERVERS),
+            Some([192u8, 168, 1, 20].as_slice())
+        );
+        assert_eq!(offer.option(OPT_NETBIOS_NODE_TYPE), Some([8u8].as_slice()));
+        assert_eq!(
+            offer.option(OPT_RENEWAL_TIME),
+            Some(1800u32.to_be_bytes().as_slice())
+        );
+        assert_eq!(
+            offer.option(OPT_REBINDING_TIME),
+            Some(3150u32.to_be_bytes().as_slice())
+        );
+        assert_eq!(offer.option(OPT_BOOT_FILE), Some(b"pxelinux.0".as_slice()));
+
+        // A PRL naming one option suppresses the others.
+        let discover = request(
+            DHCPDISCOVER,
+            0x61,
+            MAC_A,
+            &[(OPT_PARAMETER_REQUEST_LIST, vec![OPT_NTP_SERVERS])],
+        );
+        let reply = server.process(scope, &discover, sender).unwrap();
+        let offer = DhcpMessage::parse(&reply.bytes).unwrap();
+        assert!(offer.option(OPT_NTP_SERVERS).is_some());
+        for code in [
+            OPT_BROADCAST_ADDRESS,
+            OPT_WINS_SERVERS,
+            OPT_NETBIOS_NODE_TYPE,
+            OPT_RENEWAL_TIME,
+            OPT_REBINDING_TIME,
+            OPT_BOOT_FILE,
+        ] {
+            assert!(
+                offer.option(code).is_none(),
+                "option {code} was sent without being requested"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_and_timers_are_derived_when_unset() {
+        // test_scope(): 192.168.1.100/24 with the default 86400 s lease.
+        let server = test_server(test_scope());
+        let scope = &server.scopes[0];
+        let sender: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let discover = request(DHCPDISCOVER, 0x62, MAC_A, &[]);
+        let reply = server.process(scope, &discover, sender).unwrap();
+        let offer = DhcpMessage::parse(&reply.bytes).unwrap();
+        assert_eq!(
+            offer.option(OPT_BROADCAST_ADDRESS),
+            Some(ip("192.168.1.255").octets().as_slice())
+        );
+        assert_eq!(
+            offer.option(OPT_RENEWAL_TIME),
+            Some(43_200u32.to_be_bytes().as_slice())
+        );
+        // 86400 * 7 / 8 = 75600.
+        assert_eq!(
+            offer.option(OPT_REBINDING_TIME),
+            Some(75_600u32.to_be_bytes().as_slice())
+        );
     }
 
     #[test]

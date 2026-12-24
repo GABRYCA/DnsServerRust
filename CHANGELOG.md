@@ -8,6 +8,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- DHCPINFORM (RFC 2131 §4.3.5): clients that already own an address and
+  only ask for configuration parameters get an ACK carrying the scope's
+  options without an address assignment or a lease time, so static-IP hosts
+  receive DNS, gateway, NTP and WINS settings without taking a lease.
+- Extended DHCP options: broadcast address (28), NTP servers (42), WINS
+  servers (44), NetBIOS node type (46), renewal/T1 (58), rebinding/T2 (59)
+  and boot file (67). Broadcast is derived from the pool's network address
+  and subnet mask when unset, T1/T2 default to 50 % and 87.5 % of the lease
+  time, and all of them honour the client's parameter request list. A
+  configured T1/T2 pair must satisfy `0 < T1 < T2 < lease time` and the
+  NetBIOS node type must be 1, 2, 4 or 8; both are refused at startup
+  otherwise.
 - Runtime settings API: `POST /api/settings` accepts a settings patch (or a
   whole effective-settings document) and applies everything a running server
   can change — recursion mode/ACLs/forwarders, AXFR and dynamic-update ACLs,

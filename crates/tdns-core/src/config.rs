@@ -1419,6 +1419,29 @@ pub struct DhcpScopeConfig {
     pub domain_search_list: Vec<String>,
     /// Classless static routes handed out via option 121 (RFC 3442).
     pub static_routes: Vec<DhcpStaticRouteConfig>,
+    /// Broadcast address handed out via option 28. When unset it is derived
+    /// from `starting_address` and `subnet_mask`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broadcast_address: Option<Ipv4Addr>,
+    /// NTP servers handed out via option 42.
+    pub ntp_servers: Vec<Ipv4Addr>,
+    /// NetBIOS name servers handed out via option 44.
+    pub wins_servers: Vec<Ipv4Addr>,
+    /// NetBIOS node type handed out via option 46 (1=B, 2=P, 4=M, 8=H);
+    /// `None` omits the option.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub netbios_node_type: Option<u8>,
+    /// Renewal time (T1) handed out via option 58; defaults to half the
+    /// lease time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renewal_time_secs: Option<u64>,
+    /// Rebinding time (T2) handed out via option 59; defaults to 87.5 % of
+    /// the lease time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebinding_time_secs: Option<u64>,
+    /// Boot file name handed out via option 67.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_file: Option<String>,
     /// Addresses inside the range that are never leased.
     pub exclusions: Vec<Ipv4Addr>,
     /// MAC address (e.g. `aa:bb:cc:dd:ee:ff`) to fixed address mappings.
@@ -1449,6 +1472,13 @@ impl Default for DhcpScopeConfig {
             server_address: None,
             domain_search_list: Vec::new(),
             static_routes: Vec::new(),
+            broadcast_address: None,
+            ntp_servers: Vec::new(),
+            wins_servers: Vec::new(),
+            netbios_node_type: None,
+            renewal_time_secs: None,
+            rebinding_time_secs: None,
+            boot_file: None,
             exclusions: Vec::new(),
             reservations: std::collections::HashMap::new(),
             allow_only_reserved_leases: false,
@@ -1547,6 +1577,32 @@ impl DhcpScopeConfig {
                     self.name, route.destination
                 )));
             }
+        }
+        if let Some(node_type) = self.netbios_node_type
+            && !matches!(node_type, 1 | 2 | 4 | 8)
+        {
+            return Err(Error::Config(format!(
+                "dhcp scope {:?}: netbios_node_type {node_type} must be 1 (B), 2 (P), 4 (M) or 8 (H)",
+                self.name
+            )));
+        }
+        let renewal = self.renewal_time_secs.unwrap_or(self.lease_time_secs / 2);
+        let rebinding = self
+            .rebinding_time_secs
+            .unwrap_or(self.lease_time_secs * 7 / 8);
+        if !(renewal > 0 && renewal < rebinding && rebinding < self.lease_time_secs) {
+            return Err(Error::Config(format!(
+                "dhcp scope {:?}: renewal ({renewal}s) and rebinding ({rebinding}s) times must satisfy 0 < T1 < T2 < lease time ({}s)",
+                self.name, self.lease_time_secs
+            )));
+        }
+        if let Some(boot_file) = &self.boot_file
+            && boot_file.is_empty()
+        {
+            return Err(Error::Config(format!(
+                "dhcp scope {:?}: boot_file must not be empty when set",
+                self.name
+            )));
         }
         Ok(())
     }
@@ -2024,6 +2080,53 @@ mod tests {
         let mut config = Config::default();
         config.server.max_udp_payload = 128;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn dhcp_scope_timers_and_node_type_are_validated() {
+        let mut scope = DhcpScopeConfig {
+            name: "lan".into(),
+            starting_address: "192.168.1.100".parse().unwrap(),
+            ending_address: "192.168.1.200".parse().unwrap(),
+            subnet_mask: "255.255.255.0".parse().unwrap(),
+            lease_time_secs: 3600,
+            ..DhcpScopeConfig::default()
+        };
+        // Defaults derive 1800 < 3150 < 3600.
+        scope.validate().unwrap();
+
+        // T2 must stay below the lease time.
+        scope.rebinding_time_secs = Some(3600);
+        assert!(scope.validate().is_err());
+        // T1 must stay below T2.
+        scope.rebinding_time_secs = Some(1800);
+        scope.renewal_time_secs = Some(1800);
+        assert!(scope.validate().is_err());
+        // A zero renewal time is refused.
+        scope.renewal_time_secs = Some(0);
+        scope.rebinding_time_secs = Some(3000);
+        assert!(scope.validate().is_err());
+        // A sane pair is accepted.
+        scope.renewal_time_secs = Some(900);
+        scope.rebinding_time_secs = Some(2700);
+        scope.validate().unwrap();
+
+        // NetBIOS node types are 1 (B), 2 (P), 4 (M) or 8 (H).
+        for valid in [1u8, 2, 4, 8] {
+            scope.netbios_node_type = Some(valid);
+            scope.validate().unwrap();
+        }
+        for invalid in [0u8, 3, 16] {
+            scope.netbios_node_type = Some(invalid);
+            assert!(scope.validate().is_err(), "{invalid} was accepted");
+        }
+        scope.netbios_node_type = None;
+
+        // An empty boot file is a configuration mistake.
+        scope.boot_file = Some(String::new());
+        assert!(scope.validate().is_err());
+        scope.boot_file = Some("pxelinux.0".into());
+        scope.validate().unwrap();
     }
 
     #[test]
