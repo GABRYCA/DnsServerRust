@@ -479,8 +479,12 @@ async fn provider_metadata(
 
 /// Build a client with the authorization and token endpoints configured.
 ///
-/// The ID token verifier keeps the crate's secure default of accepting RS256
-/// only, which is what the overwhelming majority of providers use.
+/// The ID token verifier accepts the algorithms mainstream providers sign
+/// with: RS256 (the crate default), plus the ECDSA pair the crate can
+/// actually verify (ES256/P-256, ES384/P-384). HMAC, RSA-PSS and EdDSA
+/// remain disabled, so an attacker cannot downgrade the token signature or
+/// use a symmetric algorithm with a public client. ES512/P-521 stays
+/// unsupported because the verifier has no P-521 implementation.
 fn build_client(
     metadata: &CoreProviderMetadata,
     config: &SsoConfig,
@@ -546,7 +550,11 @@ async fn complete_login(
     let id_token = token_response
         .id_token()
         .ok_or_else(|| CallbackFailure::Internal("token response has no ID token".into()))?;
-    let verifier = client.id_token_verifier();
+    let verifier = client.id_token_verifier().set_allowed_algs([
+        CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+        CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+        CoreJwsSigningAlgorithm::EcdsaP384Sha384,
+    ]);
     // Checks signature (JWKS), issuer, audience, expiry and the nonce.
     let claims = id_token
         .claims(&verifier, &pending.nonce)

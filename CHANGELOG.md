@@ -76,6 +76,10 @@ sync - plus a hot-path performance pass on the UDP query path.
   loop for 10 ms.
 - QPM limiter: the state mutex is taken once per query instead of once per
   matching rule, and the wall clock is not read when the limiter is disabled.
+- OpenID Connect SSO accepts ES256 (P-256) and ES384 (P-384) signed ID
+  tokens in addition to RS256, matching the algorithms mainstream providers
+  use by default. HMAC, RSA-PSS and EdDSA stay refused; ES512/P-521 is not
+  supported by the verifier.
 
 ## [0.4.0] - 2026-12-23
 
