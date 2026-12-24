@@ -8,6 +8,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- DNSSEC manual pre-publish ZSK rollover (RFC 6781 §4.1.1.1):
+  `POST /api/zones/{zone}/dnssec/rollover` publishes a fresh ZSK beside the
+  active one, so the DNSKEY RRset carries both while the old key keeps
+  signing and validators learn the new key before it is used.
+  `.../rollover/switch` moves signing to the new key with both still
+  published, `.../rollover/retire` drops the old key once its RRSIGs have
+  expired, and `DELETE .../rollover` aborts before the switch. `GET
+  .../rollover` reports the current phase. The phase is stored in the zone's
+  key metadata, so it survives a restart and the zone keeps signing with the
+  right key; every step re-signs the zone. Timer-driven automatic rollover is
+  not implemented.
 - DNSSEC signing algorithms ECDSAP384SHA384 (14) and RSASHA256 (8), alongside
   the existing Ed25519 (15) and ECDSAP256SHA256 (13). The algorithm is chosen
   with `algorithm` on `POST /api/zones/{zone}/dnssec/sign` (`ed25519`,

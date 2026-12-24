@@ -24,7 +24,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::{
     apps::record::{APP_RECORD_TYPE, AppRecordData, extract_app_records, is_app_type},
-    dnssec::{DnssecAlgorithm, DnssecStatus, SigningOverlay},
+    dnssec::{DnssecAlgorithm, DnssecStatus, RolloverStatus, SigningOverlay},
     error::{Error, Result},
     update::UpdateError,
 };
@@ -3100,6 +3100,83 @@ impl ZoneStore {
             Some(overlay) => overlay.status(),
             None => DnssecStatus::unsigned(),
         })
+    }
+
+    /// Current ZSK rollover state of `origin`, if one is in progress.
+    pub fn dnssec_rollover(&self, origin: &Name) -> Result<Option<RolloverStatus>> {
+        let zone = self
+            .find_zone(origin)
+            .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        if !zone.meta.kind.is_primary() {
+            return Err(Error::zone(format!(
+                "zone {origin} is a {} zone; only primary zones can roll keys",
+                zone.meta.kind.as_str()
+            )));
+        }
+        crate::dnssec::load_rollover(&crate::dnssec::key_dir(&self.dir, &zone.origin))
+    }
+
+    /// Publish a fresh ZSK for a pre-publish rollover and re-sign the zone so
+    /// both keys appear in the DNSKEY RRset.
+    pub fn start_dnssec_rollover(&self, origin: &Name) -> Result<RolloverStatus> {
+        self.rollover_step(origin, crate::dnssec::start_zsk_rollover)
+    }
+
+    /// Switch signing to the pre-published ZSK (both keys stay published).
+    pub fn switch_dnssec_rollover(&self, origin: &Name) -> Result<RolloverStatus> {
+        self.rollover_step(origin, crate::dnssec::switch_zsk_rollover)
+    }
+
+    /// Retire the old ZSK and promote the rolled-in key.
+    pub fn retire_dnssec_rollover(&self, origin: &Name) -> Result<RolloverStatus> {
+        self.rollover_step(origin, crate::dnssec::retire_zsk_rollover)
+    }
+
+    /// Abort a rollover that has not switched yet, discarding the new key.
+    pub fn abort_dnssec_rollover(&self, origin: &Name) -> Result<RolloverStatus> {
+        self.rollover_step(origin, crate::dnssec::abort_zsk_rollover)
+    }
+
+    /// Run one rollover transition and re-sign the zone from the refreshed
+    /// keys, so the served overlay always matches the persisted state.
+    fn rollover_step(
+        &self,
+        origin: &Name,
+        step: fn(&Path, &Name) -> Result<RolloverStatus>,
+    ) -> Result<RolloverStatus> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        let zone = self
+            .find_zone(origin)
+            .ok_or_else(|| Error::zone(format!("zone {origin} not found")))?;
+        if !zone.meta.kind.is_primary() {
+            return Err(Error::zone(format!(
+                "zone {origin} is a {} zone; only primary zones can roll keys",
+                zone.meta.kind.as_str()
+            )));
+        }
+        if zone.signing().is_none() {
+            return Err(Error::zone(format!(
+                "zone {origin} is not signed; sign it before rolling keys"
+            )));
+        }
+        let key_dir = crate::dnssec::key_dir(&self.dir, &zone.origin);
+        let status = step(&key_dir, &zone.origin)?;
+        let keys = crate::dnssec::load_keys(&key_dir, &zone.origin)?
+            .ok_or_else(|| Error::zone(format!("zone {origin} has no DNSSEC keys")))?;
+        let params = crate::dnssec::load_nsec3_params(&key_dir)?;
+        let data = zone.data.load_full();
+        let overlay = crate::dnssec::sign_zone_with(
+            &zone.origin,
+            &data,
+            &keys,
+            params.as_ref(),
+            unix_serial(),
+        )?;
+        zone.signing.store(Arc::new(Some(Arc::new(overlay))));
+        Ok(status)
     }
 
     fn zone_path(&self, origin: &Name) -> PathBuf {

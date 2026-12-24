@@ -114,6 +114,20 @@ pub fn router(state: ApiState) -> Router {
             "/api/zones/{zone}/dnssec/unsigned",
             post(zones::dnssec_unsigned),
         )
+        .route(
+            "/api/zones/{zone}/dnssec/rollover",
+            get(zones::dnssec_rollover_status)
+                .post(zones::dnssec_rollover_start)
+                .delete(zones::dnssec_rollover_abort),
+        )
+        .route(
+            "/api/zones/{zone}/dnssec/rollover/switch",
+            post(zones::dnssec_rollover_switch),
+        )
+        .route(
+            "/api/zones/{zone}/dnssec/rollover/retire",
+            post(zones::dnssec_rollover_retire),
+        )
         .route("/api/zones/{zone}/enable", post(zones::enable))
         .route("/api/zones/{zone}/disable", post(zones::disable))
         .route("/api/zones/{zone}/resync", post(zones::resync))

@@ -866,3 +866,84 @@ pub async fn dnssec_unsigned(
     state.control().zones().unsigned_zone(&name)?;
     Ok(Json(json!({ "status": "unsigned" })))
 }
+
+/// `GET /api/zones/{zone}/dnssec/rollover` - current ZSK rollover state.
+pub async fn dnssec_rollover_status(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::VIEW, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    let status = state.control().zones().dnssec_rollover(&name)?;
+    serde_json::to_value(status)
+        .map(Json)
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+/// `POST /api/zones/{zone}/dnssec/rollover` - publish a fresh ZSK for a
+/// pre-publish rollover (RFC 6781 §4.1.1.1).
+pub async fn dnssec_rollover_start(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
+    let status = state.control().zones().start_dnssec_rollover(&name)?;
+    to_json(status)
+}
+
+/// `POST /api/zones/{zone}/dnssec/rollover/switch` - sign with the new ZSK
+/// while the old one stays published.
+pub async fn dnssec_rollover_switch(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
+    let status = state.control().zones().switch_dnssec_rollover(&name)?;
+    to_json(status)
+}
+
+/// `POST /api/zones/{zone}/dnssec/rollover/retire` - drop the old ZSK once
+/// its signatures have expired.
+pub async fn dnssec_rollover_retire(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
+    let status = state.control().zones().retire_dnssec_rollover(&name)?;
+    to_json(status)
+}
+
+/// `DELETE /api/zones/{zone}/dnssec/rollover` - abort a rollover that has not
+/// switched yet, discarding the unpublished key.
+pub async fn dnssec_rollover_abort(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    require_zone_exists(&state, &name)?;
+    require_primary_zone(&state, &name)?;
+    let status = state.control().zones().abort_dnssec_rollover(&name)?;
+    to_json(status)
+}
+
+fn to_json(status: tdns_core::dnssec::RolloverStatus) -> Result<Json<Value>, ApiError> {
+    serde_json::to_value(status)
+        .map(Json)
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
