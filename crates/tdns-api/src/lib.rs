@@ -149,6 +149,16 @@ pub fn router(state: ApiState) -> Router {
             post(admin::set_user_password),
         )
         .route("/api/users/{username}/groups", post(admin::set_user_groups))
+        .route(
+            "/api/groups",
+            get(admin::list_groups).post(admin::create_group),
+        )
+        .route(
+            "/api/groups/{name}",
+            get(admin::get_group)
+                .patch(admin::patch_group)
+                .delete(admin::delete_group),
+        )
         .route("/api/dnsClient/resolve", get(admin::resolve))
         .route("/metrics", get(status::metrics));
 

@@ -293,6 +293,132 @@ pub async fn set_user_groups(
     Ok(Json(json!(user)))
 }
 
+/// `GET /api/groups` - built-in and custom groups with members.
+pub async fn list_groups(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::VIEW)?;
+    Ok(Json(json!({ "groups": state.control().auth().groups() })))
+}
+
+/// `GET /api/groups/{name}`
+pub async fn get_group(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::VIEW)?;
+    let group = state
+        .control()
+        .auth()
+        .group_view(&name)
+        .ok_or_else(|| ApiError::not_found(format!("group {name:?} not found")))?;
+    Ok(Json(json!(group)))
+}
+
+/// Permissions as the API accepts them: a map of section name to flag list.
+type PermissionMap = std::collections::HashMap<Section, Permissions>;
+type ZonePermissionMap = std::collections::HashMap<String, Permissions>;
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGroup {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    permissions: PermissionMap,
+    #[serde(default)]
+    zone_permissions: ZonePermissionMap,
+}
+
+/// `POST /api/groups`
+pub async fn create_group(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(body): ApiJson<CreateGroup>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let group = state.control().auth().create_group(
+        &body.name,
+        &body.description,
+        &body.permissions,
+        &body.zone_permissions,
+    )?;
+    Ok(Json(json!(group)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchGroup {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    permissions: Option<PermissionMap>,
+    #[serde(default)]
+    zone_permissions: Option<ZonePermissionMap>,
+    #[serde(default)]
+    members: Option<Vec<String>>,
+}
+
+/// `PATCH /api/groups/{name}` - rename, describe, re-permission or re-member
+/// a custom group. Each field is optional; only the given ones change.
+pub async fn patch_group(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+    ApiJson(body): ApiJson<PatchGroup>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let auth = state.control().auth();
+    let mut current = name;
+    if let Some(new_name) = body.name.as_deref()
+        && !new_name.trim().eq_ignore_ascii_case(&current)
+    {
+        auth.rename_group(&current, new_name)?;
+        current = new_name.trim().to_owned();
+    }
+    if let Some(description) = body.description.as_deref() {
+        auth.set_group_description(&current, description)?;
+    }
+    if let (Some(permissions), Some(zone_permissions)) =
+        (body.permissions.as_ref(), body.zone_permissions.as_ref())
+    {
+        auth.set_group_permissions(&current, permissions, zone_permissions)?;
+    } else if let Some(permissions) = body.permissions.as_ref() {
+        let zones = auth
+            .group_view(&current)
+            .map(|group| group.zone_permissions)
+            .unwrap_or_default();
+        auth.set_group_permissions(&current, permissions, &zones)?;
+    } else if let Some(zone_permissions) = body.zone_permissions.as_ref() {
+        let sections = auth
+            .group_view(&current)
+            .map(|group| group.permissions)
+            .unwrap_or_default();
+        auth.set_group_permissions(&current, &sections, zone_permissions)?;
+    }
+    if let Some(members) = body.members.as_deref() {
+        auth.set_group_members(&current, members)?;
+    }
+    let group = auth
+        .group_view(&current)
+        .ok_or_else(|| ApiError::not_found(format!("group {current:?} not found")))?;
+    Ok(Json(json!(group)))
+}
+
+/// `DELETE /api/groups/{name}`
+pub async fn delete_group(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::DELETE)?;
+    state.control().auth().delete_group(&name)?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
 /// `POST /api/cache/flush`
 pub async fn flush_cache(
     State(state): State<ApiState>,

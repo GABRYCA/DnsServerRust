@@ -44,10 +44,12 @@ const TOKEN_BYTES: usize = 32;
 const MAX_SESSIONS: usize = 1024;
 const MAX_FAILURES: u32 = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
-const AUTH_FILE_VERSION: u32 = 3;
+const AUTH_FILE_VERSION: u32 = 4;
 const DEFAULT_USER: &str = "admin";
 const MAX_USERNAME_CHARS: usize = 64;
 const MIN_PASSWORD_CHARS: usize = 8;
+const MAX_GROUP_NAME_CHARS: usize = 255;
+const MAX_GROUPS: usize = 255;
 
 /// Built-in group names. They are defined in code and cannot be renamed.
 pub const ADMINISTRATORS: &str = "Administrators";
@@ -272,17 +274,73 @@ pub fn is_builtin_group(name: &str) -> bool {
     builtin_group(name).is_some()
 }
 
+/// A custom (operator-defined) group and the permissions it grants.
+///
+/// Built-in groups live in code; custom groups are persisted in the auth
+/// file (version 4 and later) and can be created, renamed and deleted at
+/// runtime. Built-in names are reserved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRecord {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub permissions: HashMap<Section, Permissions>,
+    #[serde(default)]
+    pub zone_permissions: HashMap<String, Permissions>,
+}
+
+impl GroupRecord {
+    fn new(name: &str, description: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            permissions: HashMap::new(),
+            zone_permissions: HashMap::new(),
+        }
+    }
+
+    fn permissions(&self, section: Section) -> Permissions {
+        self.permissions.get(&section).copied().unwrap_or_default()
+    }
+}
+
+/// Public, resolved view of a group (built-in or custom).
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupView {
+    pub name: String,
+    pub description: String,
+    /// Built-in groups are defined in code and cannot be renamed or deleted.
+    pub builtin: bool,
+    pub permissions: HashMap<Section, Permissions>,
+    pub zone_permissions: HashMap<String, Permissions>,
+    /// Members that currently belong to this group.
+    pub members: Vec<String>,
+}
+
+/// Grants of one group by name: built-in rules first, then a custom record.
+fn group_grant(groups: &[GroupRecord], name: &str, section: Section) -> Permissions {
+    if let Some(builtin) = builtin_group(name) {
+        return builtin.permissions(section);
+    }
+    groups
+        .iter()
+        .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+        .map(|group| group.permissions(section))
+        .unwrap_or_default()
+}
+
 /// Union of a user's own overrides and every grant from their groups.
 fn effective(
     groups: &[String],
     overrides: &HashMap<Section, Permissions>,
+    custom: &[GroupRecord],
     section: Section,
 ) -> Permissions {
     let mut permissions = overrides.get(&section).copied().unwrap_or_default();
     for group in groups {
-        if let Some(group) = builtin_group(group) {
-            permissions |= group.permissions(section);
-        }
+        permissions |= group_grant(custom, group, section);
     }
     permissions
 }
@@ -385,14 +443,14 @@ impl UserRecord {
         }
     }
 
-    pub fn effective(&self, section: Section) -> Permissions {
-        effective(&self.groups, &self.permissions, section)
+    pub fn effective(&self, custom: &[GroupRecord], section: Section) -> Permissions {
+        effective(&self.groups, &self.permissions, custom, section)
     }
 
     /// A user counts as an administrator when they can modify the
     /// Administration section.
-    pub fn is_administrator(&self) -> bool {
-        self.effective(Section::Administration)
+    pub fn is_administrator(&self, custom: &[GroupRecord]) -> bool {
+        self.effective(custom, Section::Administration)
             .contains(Permissions::MODIFY)
     }
 }
@@ -442,13 +500,44 @@ pub struct Principal {
 }
 
 impl Principal {
+    #[cfg(test)]
     fn from_user(user: &UserRecord) -> Self {
+        Self::from_user_with_groups(user, &[])
+    }
+
+    /// Resolve the principal snapshot, unioning the user's own overrides with
+    /// the grants of every group they belong to (built-in and custom), so a
+    /// later group edit cannot silently widen an existing session.
+    fn from_user_with_groups(user: &UserRecord, custom: &[GroupRecord]) -> Self {
+        let permissions: HashMap<Section, Permissions> = Section::ALL
+            .into_iter()
+            .map(|section| (section, user.effective(custom, section)))
+            .collect();
+        // Zone-level grants from groups are unioned into the snapshot too, so
+        // the zone-scoped branch below sees the same effective rights.
+        let mut zone_permissions = user.zone_permissions.clone();
+        for name in &user.groups {
+            if let Some(group) = custom
+                .iter()
+                .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+            {
+                for (zone, granted) in &group.zone_permissions {
+                    let key = normalize_zone(zone);
+                    let merged = zone_permissions
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_default()
+                        .union(*granted);
+                    zone_permissions.insert(key, merged);
+                }
+            }
+        }
         Self {
             username: user.username.clone(),
             via_api_token: false,
             groups: user.groups.clone(),
-            permissions: user.permissions.clone(),
-            zone_permissions: user.zone_permissions.clone(),
+            permissions,
+            zone_permissions,
             full_access: false,
         }
     }
@@ -470,6 +559,11 @@ impl Principal {
 
     pub fn via_api_token(&self) -> bool {
         self.via_api_token
+    }
+
+    /// Group memberships of the authenticated user (empty for the API token).
+    pub fn groups(&self) -> &[String] {
+        &self.groups
     }
 
     /// True for the API token principal, which bypasses all checks.
@@ -497,7 +591,11 @@ impl Principal {
                 .find(|(name, _)| normalize_zone(name) == wanted)
                 .is_some_and(|(_, permissions)| permissions.contains(flag));
         }
-        effective(&self.groups, &self.permissions, section).contains(flag)
+        self.permissions
+            .get(&section)
+            .copied()
+            .unwrap_or_default()
+            .contains(flag)
     }
 }
 
@@ -539,6 +637,9 @@ struct AuthFile {
     api_token_hash: Option<String>,
     #[serde(default)]
     users: Vec<UserRecord>,
+    /// Custom groups (version 4+). Built-in groups live in code.
+    #[serde(default)]
+    groups: Vec<GroupRecord>,
 }
 
 impl Default for AuthFile {
@@ -548,7 +649,23 @@ impl Default for AuthFile {
             admin_password_hash: None,
             api_token_hash: None,
             users: Vec::new(),
+            groups: Vec::new(),
         }
+    }
+}
+
+impl AuthFile {
+    /// Look a group up by name, case-insensitively.
+    fn group(&self, name: &str) -> Option<&GroupRecord> {
+        let wanted = name.trim();
+        self.groups
+            .iter()
+            .find(|group| group.name.eq_ignore_ascii_case(wanted))
+    }
+
+    /// Whether `name` is a known group (built-in or custom).
+    fn has_group(&self, name: &str) -> bool {
+        is_builtin_group(name) || self.group(name).is_some()
     }
 }
 
@@ -944,7 +1061,7 @@ impl AuthService {
             if user.disabled {
                 return None;
             }
-            return Some(Principal::from_user(user));
+            return Some(Principal::from_user_with_groups(user, &file.groups));
         }
         self.api_token_valid(token).then(Principal::api_token)
     }
@@ -1031,6 +1148,253 @@ impl AuthService {
             .unwrap_or_default()
     }
 
+    /// All groups: the four built-ins (with their code-defined rules) followed
+    /// by custom groups, each listing its current members.
+    pub fn groups(&self) -> Vec<GroupView> {
+        let Ok(file) = self.file.read() else {
+            return Vec::new();
+        };
+        let members_of = |name: &str| -> Vec<String> {
+            file.users
+                .iter()
+                .filter(|user| user.groups.iter().any(|group| group == name))
+                .map(|user| user.username.clone())
+                .collect()
+        };
+        let mut views: Vec<GroupView> = GROUPS
+            .iter()
+            .map(|group| GroupView {
+                name: group.name.to_owned(),
+                description: builtin_description(group.name).to_owned(),
+                builtin: true,
+                permissions: Section::ALL
+                    .into_iter()
+                    .filter_map(|section| {
+                        let granted = group.permissions(section);
+                        (!granted.is_empty()).then_some((section, granted))
+                    })
+                    .collect(),
+                zone_permissions: HashMap::new(),
+                members: members_of(group.name),
+            })
+            .collect();
+        for group in &file.groups {
+            views.push(GroupView {
+                name: group.name.clone(),
+                description: group.description.clone(),
+                builtin: false,
+                permissions: group.permissions.clone(),
+                zone_permissions: group.zone_permissions.clone(),
+                members: members_of(&group.name),
+            });
+        }
+        views
+    }
+
+    /// One group by name (case-insensitive).
+    pub fn group_view(&self, name: &str) -> Option<GroupView> {
+        self.groups()
+            .into_iter()
+            .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// Create a custom group. Built-in names are reserved.
+    pub fn create_group(
+        &self,
+        name: &str,
+        description: &str,
+        permissions: &HashMap<Section, Permissions>,
+        zone_permissions: &HashMap<String, Permissions>,
+    ) -> Result<GroupView> {
+        let name = normalize_group_name(name)?;
+        self.mutate(|file| {
+            if file.has_group(&name) {
+                return Err(Error::Auth(format!("group {name} already exists")));
+            }
+            if file.groups.len() >= MAX_GROUPS {
+                return Err(Error::Auth(format!(
+                    "at most {MAX_GROUPS} custom groups are supported"
+                )));
+            }
+            let mut record = GroupRecord::new(&name, description.trim());
+            record.permissions = permissions.clone();
+            record.zone_permissions = normalize_zone_permissions(zone_permissions);
+            file.groups.push(record);
+            Ok(())
+        })?;
+        self.group_view(&name)
+            .ok_or_else(|| Error::Auth("group disappeared after creation".into()))
+    }
+
+    /// Rename a custom group and rewrite every membership. Built-in groups
+    /// cannot be renamed.
+    pub fn rename_group(&self, name: &str, new_name: &str) -> Result<GroupView> {
+        let new_name = normalize_group_name(new_name)?;
+        self.mutate(|file| {
+            if is_builtin_group(name) {
+                return Err(Error::Auth("built-in groups cannot be renamed".into()));
+            }
+            if is_builtin_group(&new_name) || file.has_group(&new_name) {
+                return Err(Error::Auth(format!("group {new_name} already exists")));
+            }
+            let record = file
+                .groups
+                .iter_mut()
+                .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| Error::Auth(format!("group {name:?} not found")))?;
+            let previous = std::mem::replace(&mut record.name, new_name.clone());
+            for user in &mut file.users {
+                for group in &mut user.groups {
+                    if group.eq_ignore_ascii_case(&previous) {
+                        *group = new_name.clone();
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.group_view(&new_name)
+            .ok_or_else(|| Error::Auth("group disappeared after rename".into()))
+    }
+
+    /// Delete a custom group and strip it from every user. Built-in groups
+    /// cannot be deleted, and the last administrator is protected.
+    pub fn delete_group(&self, name: &str) -> Result<()> {
+        self.mutate(|file| {
+            if is_builtin_group(name) {
+                return Err(Error::Auth("built-in groups cannot be deleted".into()));
+            }
+            let index = file
+                .groups
+                .iter()
+                .position(|group| group.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| Error::Auth(format!("group {name:?} not found")))?;
+            let removed = file.groups.remove(index);
+            for user in &mut file.users {
+                user.groups
+                    .retain(|group| !group.eq_ignore_ascii_case(&removed.name));
+            }
+            if !file
+                .users
+                .iter()
+                .any(|user| !user.disabled && user.is_administrator(&file.groups))
+            {
+                return Err(Error::Auth(
+                    "cannot delete a group that is the last source of administrator rights".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Replace a custom group's permissions (section and per-zone grants).
+    pub fn set_group_permissions(
+        &self,
+        name: &str,
+        permissions: &HashMap<Section, Permissions>,
+        zone_permissions: &HashMap<String, Permissions>,
+    ) -> Result<GroupView> {
+        self.mutate(|file| {
+            if is_builtin_group(name) {
+                return Err(Error::Auth("built-in groups have fixed permissions".into()));
+            }
+            let record = file
+                .groups
+                .iter_mut()
+                .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| Error::Auth(format!("group {name:?} not found")))?;
+            record.permissions = permissions
+                .iter()
+                .filter(|(_, granted)| !granted.is_empty())
+                .map(|(section, granted)| (*section, *granted))
+                .collect();
+            record.zone_permissions = normalize_zone_permissions(zone_permissions);
+            if !file
+                .users
+                .iter()
+                .any(|user| !user.disabled && user.is_administrator(&file.groups))
+            {
+                return Err(Error::Auth(
+                    "cannot remove the last source of administrator rights".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        self.group_view(name)
+            .ok_or_else(|| Error::Auth("group disappeared after update".into()))
+    }
+
+    /// Set a custom group's description.
+    pub fn set_group_description(&self, name: &str, description: &str) -> Result<GroupView> {
+        self.mutate(|file| {
+            if is_builtin_group(name) {
+                return Err(Error::Auth(
+                    "built-in groups have fixed descriptions".into(),
+                ));
+            }
+            let record = file
+                .groups
+                .iter_mut()
+                .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| Error::Auth(format!("group {name:?} not found")))?;
+            record.description = description.trim().to_owned();
+            Ok(())
+        })?;
+        self.group_view(name)
+            .ok_or_else(|| Error::Auth("group disappeared after update".into()))
+    }
+
+    /// Replace a custom group's member list, syncing it into every user
+    /// record. The last administrator is protected.
+    pub fn set_group_members(&self, name: &str, members: &[String]) -> Result<GroupView> {
+        let canonical = self
+            .group_view(name)
+            .ok_or_else(|| Error::Auth(format!("group {name:?} not found")))?;
+        let wanted: Vec<String> = {
+            let mut names = Vec::new();
+            for member in members {
+                let username = normalize_username(member)?;
+                if !names.contains(&username) {
+                    names.push(username);
+                }
+            }
+            names
+        };
+        self.mutate(|file| {
+            if canonical.builtin {
+                return Err(Error::Auth(
+                    "built-in group membership is derived from user records; use the user API"
+                        .into(),
+                ));
+            }
+            for user in &mut file.users {
+                let should_member = wanted.contains(&user.username);
+                let is_member = user
+                    .groups
+                    .iter()
+                    .any(|group| group.eq_ignore_ascii_case(&canonical.name));
+                match (should_member, is_member) {
+                    (true, false) => user.groups.push(canonical.name.clone()),
+                    (false, true) => user
+                        .groups
+                        .retain(|group| !group.eq_ignore_ascii_case(&canonical.name)),
+                    _ => {}
+                }
+            }
+            if !file
+                .users
+                .iter()
+                .any(|user| !user.disabled && user.is_administrator(&file.groups))
+            {
+                return Err(Error::Auth(
+                    "cannot remove the last source of administrator rights".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        self.group_view(&canonical.name)
+            .ok_or_else(|| Error::Auth("group disappeared after update".into()))
+    }
+
     pub fn user_view(&self, username: &str) -> Option<UserView> {
         let username = username.trim().to_ascii_lowercase();
         self.file
@@ -1055,9 +1419,9 @@ impl AuthService {
     ) -> Result<UserView> {
         let username = normalize_username(username)?;
         validate_password(password)?;
-        let groups = normalize_groups(groups)?;
         let hash = hash_password(password)?;
         self.mutate(|file| {
+            let groups = normalize_groups_with(groups, |name| file.has_group(name))?;
             if file.users.iter().any(|user| user.username == username) {
                 return Err(Error::Auth(format!("user {username} already exists")));
             }
@@ -1089,10 +1453,10 @@ impl AuthService {
                 .iter()
                 .enumerate()
                 .filter(|(candidate, user)| {
-                    *candidate != index && !user.disabled && user.is_administrator()
+                    *candidate != index && !user.disabled && user.is_administrator(&file.groups)
                 })
                 .count();
-            if !target.disabled && target.is_administrator() && other_admins == 0 {
+            if !target.disabled && target.is_administrator(&file.groups) && other_admins == 0 {
                 return Err(Error::Auth("cannot delete the last administrator".into()));
             }
             file.users.remove(index);
@@ -1102,8 +1466,8 @@ impl AuthService {
 
     pub fn set_user_groups(&self, username: &str, groups: &[String]) -> Result<UserView> {
         let username = normalize_username(username)?;
-        let groups = normalize_groups(groups)?;
         self.mutate(|file| {
+            let groups = normalize_groups_with(groups, |name| file.has_group(name))?;
             let index = file
                 .users
                 .iter()
@@ -1111,17 +1475,26 @@ impl AuthService {
                 .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
             let user = &file.users[index];
             let still_admin = !user.disabled
-                && effective(&groups, &user.permissions, Section::Administration)
-                    .contains(Permissions::MODIFY);
+                && effective(
+                    &groups,
+                    &user.permissions,
+                    &file.groups,
+                    Section::Administration,
+                )
+                .contains(Permissions::MODIFY);
             let other_admins = file
                 .users
                 .iter()
                 .enumerate()
                 .filter(|(candidate, user)| {
-                    *candidate != index && !user.disabled && user.is_administrator()
+                    *candidate != index && !user.disabled && user.is_administrator(&file.groups)
                 })
                 .count();
-            if !user.disabled && user.is_administrator() && !still_admin && other_admins == 0 {
+            if !user.disabled
+                && user.is_administrator(&file.groups)
+                && !still_admin
+                && other_admins == 0
+            {
                 return Err(Error::Auth("cannot remove the last administrator".into()));
             }
             file.users[index].groups = groups;
@@ -1255,15 +1628,20 @@ impl AuthService {
     /// new table on each request), and a set without an enabled administrator
     /// is refused so a bad snapshot cannot lock the node out.
     pub fn replace_users(&self, users: Vec<UserRecord>) -> Result<usize> {
+        let custom = self
+            .file
+            .read()
+            .map(|file| file.groups.clone())
+            .unwrap_or_default();
         let mut normalized: Vec<UserRecord> = Vec::with_capacity(users.len());
         for mut user in users {
             user.username = normalize_username(&user.username)?;
-            for group in &mut user.groups {
-                let name = builtin_group(group)
-                    .map(|group| group.name.to_owned())
-                    .ok_or_else(|| Error::Auth(format!("unknown group {group:?}")))?;
-                *group = name;
-            }
+            // Local memberships must exist: built-in groups or a custom group
+            // that is already defined on this node.
+            let known = |name: &str| {
+                is_builtin_group(name) || custom.iter().any(|group| group.name == name)
+            };
+            user.groups = normalize_groups_with(&user.groups, known)?;
             if normalized
                 .iter()
                 .any(|existing| existing.username == user.username)
@@ -1277,7 +1655,7 @@ impl AuthService {
         }
         if !normalized
             .iter()
-            .any(|user| !user.disabled && user.is_administrator())
+            .any(|user| !user.disabled && user.is_administrator(&custom))
         {
             return Err(Error::Auth(
                 "refusing to apply a user table without an enabled administrator".into(),
@@ -1395,15 +1773,29 @@ impl AuthService {
             .cloned()
     }
 
-    /// Apply `change` under the write lock and persist the result. Nothing is
-    /// written when the closure returns an error.
+    /// Apply `change` under the write lock and persist the result.
+    ///
+    /// The change is transactional: when the closure or the write fails the
+    /// in-memory state is rolled back to the pre-call snapshot, so a rejected
+    /// edit (for example one that would remove the last administrator) never
+    /// leaves a half-applied change behind.
     fn mutate<T>(&self, change: impl FnOnce(&mut AuthFile) -> Result<T>) -> Result<T> {
         let mut file = self
             .file
             .write()
             .map_err(|_| Error::Auth("auth state lock poisoned".into()))?;
-        let value = change(&mut file)?;
-        persist(&self.path, &file)?;
+        let snapshot = file.clone();
+        let value = match change(&mut file) {
+            Ok(value) => value,
+            Err(error) => {
+                *file = snapshot;
+                return Err(error);
+            }
+        };
+        if let Err(error) = persist(&self.path, &file) {
+            *file = snapshot;
+            return Err(error);
+        }
         Ok(value)
     }
 
@@ -1532,22 +1924,91 @@ fn validate_password(password: &str) -> Result<()> {
 }
 
 /// Canonicalize group names and reject unknown ones.
-fn normalize_groups(groups: &[String]) -> Result<Vec<String>> {
-    let mut normalized = Vec::new();
+/// Validate and canonicalize a group name: 1..=255 characters, no control
+/// characters, whitespace trimmed. Built-in names keep their code spelling and
+/// custom names are stored as given (lookup is case-insensitive).
+pub fn normalize_group_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    let valid = !name.is_empty()
+        && name.chars().count() <= MAX_GROUP_NAME_CHARS
+        && !name.chars().any(|character| character.is_control());
+    if !valid {
+        return Err(Error::Auth(format!("invalid group name {raw:?}")));
+    }
+    if let Some(builtin) = builtin_group(name) {
+        return Ok(builtin.name.to_owned());
+    }
+    Ok(name.to_owned())
+}
+
+/// Validate and canonicalize group memberships against the groups that exist
+/// (`known` decides). Built-in spellings are normalized; custom names are
+/// deduplicated case-insensitively while keeping the first spelling seen.
+fn normalize_groups_with(groups: &[String], known: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
     for group in groups {
-        let builtin =
-            builtin_group(group).ok_or_else(|| Error::Auth(format!("unknown group {group:?}")))?;
-        if !normalized.iter().any(|existing| existing == builtin.name) {
-            normalized.push(builtin.name.to_owned());
+        let name = normalize_group_name(group)?;
+        if !known(&name) {
+            return Err(Error::Auth(format!("unknown group {group:?}")));
+        }
+        if !normalized
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            normalized.push(name);
         }
     }
     Ok(normalized)
+}
+
+/// Memberships validated against the built-in groups only (used where no
+/// auth file is available, e.g. provider group maps).
+#[cfg(test)]
+fn normalize_groups(groups: &[String]) -> Result<Vec<String>> {
+    normalize_groups_with(groups, is_builtin_group)
 }
 
 /// Lowercase a zone name and drop the trailing dot so `example.com` and
 /// `Example.COM.` match.
 fn normalize_zone(zone: &str) -> String {
     zone.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Canonicalize a per-zone grant map: zone names lowercased without the
+/// trailing dot, duplicate spellings merged, empty grants dropped.
+fn normalize_zone_permissions(
+    zones: &HashMap<String, Permissions>,
+) -> HashMap<String, Permissions> {
+    let mut normalized: HashMap<String, Permissions> = HashMap::new();
+    for (zone, granted) in zones {
+        if granted.is_empty() {
+            continue;
+        }
+        let key = normalize_zone(zone);
+        if key.is_empty() {
+            continue;
+        }
+        let merged = normalized
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+            .union(*granted);
+        normalized.insert(key, merged);
+    }
+    normalized
+}
+
+/// Human description of a built-in group, shown next to its fixed rules.
+fn builtin_description(name: &str) -> &'static str {
+    if name.eq_ignore_ascii_case(ADMINISTRATORS) {
+        "Built-in: full access to every section."
+    } else if name.eq_ignore_ascii_case(DNS_ADMINISTRATORS) {
+        "Built-in: manages zones, cache, allowed/blocked lists and apps."
+    } else if name.eq_ignore_ascii_case(DHCP_ADMINISTRATORS) {
+        "Built-in: manages the DHCP server."
+    } else {
+        "Built-in: read-only access to dashboards and lists."
+    }
 }
 
 /// Upgrade an auth file to the current layout. Returns whether it changed.
@@ -1564,6 +2025,71 @@ fn migrate(file: &mut AuthFile) -> bool {
         }
     }
 
+    // Custom groups (v4): canonicalize names, refuse built-in collisions and
+    // merge case-insensitive duplicates. Zone names inside a group are
+    // normalized like user zone permissions.
+    let mut groups: Vec<GroupRecord> = Vec::new();
+    for mut group in std::mem::take(&mut file.groups) {
+        group.name = group.name.trim().to_owned();
+        if group.name.is_empty() {
+            changed = true;
+            continue;
+        }
+        if builtin_group(&group.name).is_some() {
+            // A persisted copy of a built-in group is redundant.
+            changed = true;
+            continue;
+        }
+        let mut zones: HashMap<String, Permissions> = HashMap::new();
+        for (zone, permissions) in &group.zone_permissions {
+            let key = normalize_zone(zone);
+            let merged = zones
+                .get(&key)
+                .copied()
+                .unwrap_or_default()
+                .union(*permissions);
+            zones.insert(key, merged);
+        }
+        if zones != group.zone_permissions {
+            group.zone_permissions = zones;
+            changed = true;
+        }
+        if let Some(existing) = groups
+            .iter_mut()
+            .find(|existing| existing.name.eq_ignore_ascii_case(&group.name))
+        {
+            for (section, permissions) in group.permissions {
+                let merged = existing
+                    .permissions
+                    .get(&section)
+                    .copied()
+                    .unwrap_or_default()
+                    .union(permissions);
+                existing.permissions.insert(section, merged);
+            }
+            for (zone, permissions) in group.zone_permissions {
+                let merged = existing
+                    .zone_permissions
+                    .get(&zone)
+                    .copied()
+                    .unwrap_or_default()
+                    .union(permissions);
+                existing.zone_permissions.insert(zone, merged);
+            }
+            changed = true;
+        } else {
+            groups.push(group);
+        }
+    }
+    if groups.len() > MAX_GROUPS {
+        groups.truncate(MAX_GROUPS);
+        changed = true;
+    }
+    file.groups = groups;
+
+    let known: Vec<String> = file.groups.iter().map(|group| group.name.clone()).collect();
+    let exists = |name: &str| is_builtin_group(name) || known.iter().any(|known| known == name);
+
     for user in &mut file.users {
         let username = user.username.trim().to_ascii_lowercase();
         if user.username != username {
@@ -1579,10 +2105,20 @@ fn migrate(file: &mut AuthFile) -> bool {
 
         let mut groups: Vec<String> = Vec::new();
         for group in &user.groups {
-            let name = builtin_group(group)
-                .map(|group| group.name.to_owned())
-                .unwrap_or_else(|| group.clone());
-            if !groups.contains(&name) {
+            // Unknown memberships (a group deleted outside the server) are
+            // dropped rather than silently granting nothing forever.
+            let name = match builtin_group(group) {
+                Some(builtin) => builtin.name.to_owned(),
+                None => group.trim().to_owned(),
+            };
+            if name.is_empty() || !exists(&name) {
+                changed = true;
+                continue;
+            }
+            if !groups
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
                 groups.push(name);
             }
         }
@@ -1692,6 +2228,17 @@ mod tests {
             session_ttl_secs: 3600,
             ..ApiConfig::default()
         }
+    }
+
+    /// Build the principal a logged-in user would get, without a session.
+    fn principal_for(service: &AuthService, username: &str) -> Principal {
+        let file = service.file.read().unwrap();
+        let user = file
+            .users
+            .iter()
+            .find(|user| user.username == username)
+            .expect("user exists");
+        Principal::from_user_with_groups(user, &file.groups)
     }
 
     async fn login(service: &AuthService, password: &str) -> Result<String> {
@@ -1859,7 +2406,7 @@ mod tests {
 
         let stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(stored["version"], 3);
+        assert_eq!(stored["version"], 4);
         assert!(stored.get("admin_password_hash").is_none());
         assert_eq!(stored["api_token_hash"], api_hash);
         assert!(
@@ -1907,18 +2454,223 @@ mod tests {
     }
 
     #[test]
+    fn normalize_groups_accepts_builtin_spellings_and_rejects_unknown() {
+        let groups = normalize_groups(&[
+            "administrators".to_owned(),
+            "ADMINISTRATORS".to_owned(),
+            "everyone".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(groups, vec![ADMINISTRATORS.to_owned(), EVERYONE.to_owned()]);
+        assert!(normalize_groups(&["not-a-group".to_owned()]).is_err());
+        assert!(normalize_groups(&["  ".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn custom_groups_crud_and_membership_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+
+        // Create with permissions.
+        let mut permissions = HashMap::new();
+        permissions.insert(Section::Cache, Permissions::VIEW);
+        let mut zones = HashMap::new();
+        zones.insert("Example.COM.".to_owned(), Permissions::MODIFY);
+        let group = service
+            .create_group("Cache Readers", " read only cache ", &permissions, &zones)
+            .unwrap();
+        assert_eq!(group.name, "Cache Readers");
+        assert_eq!(group.description, "read only cache");
+        assert!(!group.builtin);
+        // Zone names are canonicalized on the way in.
+        assert_eq!(
+            group.zone_permissions.get("example.com"),
+            Some(&Permissions::MODIFY)
+        );
+
+        // Duplicate names are rejected case-insensitively, as are built-ins.
+        assert!(
+            service
+                .create_group("cache readers", "", &parse_perms(), &parse_zones())
+                .is_err()
+        );
+        assert!(
+            service
+                .create_group(ADMINISTRATORS, "", &parse_perms(), &parse_zones())
+                .is_err()
+        );
+        // Invalid names are rejected.
+        assert!(
+            service
+                .create_group("   ", "", &parse_perms(), &parse_zones())
+                .is_err()
+        );
+
+        // A member of the custom group gains its grants.
+        service
+            .create_user(
+                "reader",
+                "password123",
+                &["Cache Readers".to_owned()],
+                false,
+            )
+            .unwrap();
+        let user = service.user_view("reader").unwrap();
+        assert_eq!(user.groups, vec!["Cache Readers".to_owned()]);
+        let principal = principal_for(&service, "reader");
+        assert!(principal.can(Section::Cache, Permissions::VIEW, None));
+        assert!(!principal.can(Section::Cache, Permissions::MODIFY, None));
+
+        // Member sync both adds and removes.
+        service
+            .set_group_members("Cache Readers", &["admin".to_owned()])
+            .unwrap();
+        let group = service.group_view("Cache Readers").unwrap();
+        let mut members = group.members.clone();
+        members.sort();
+        assert_eq!(members, vec!["admin".to_owned()]);
+        assert!(service.user_view("reader").unwrap().groups.is_empty());
+
+        // Rename rewrites every membership; built-in memberships are untouched.
+        let group = service
+            .rename_group("Cache Readers", "Cache Admins")
+            .unwrap();
+        assert_eq!(group.name, "Cache Admins");
+        let mut admin_groups = service.user_view("admin").unwrap().groups;
+        admin_groups.sort();
+        assert_eq!(
+            admin_groups,
+            vec!["Administrators".to_owned(), "Cache Admins".to_owned()]
+        );
+        // Built-ins cannot be renamed or deleted.
+        assert!(service.rename_group(ADMINISTRATORS, "Root").is_err());
+        assert!(service.delete_group(EVERYONE).is_err());
+        // Renaming onto an existing name is refused.
+        assert!(service.rename_group("Cache Admins", EVERYONE).is_err());
+
+        // Permission edits apply immediately to new principals.
+        let mut view_only = HashMap::new();
+        view_only.insert(Section::Cache, Permissions::VIEW);
+        let group = service
+            .set_group_permissions("Cache Admins", &view_only, &HashMap::new())
+            .unwrap();
+        assert_eq!(
+            group.permissions.get(&Section::Cache),
+            Some(&Permissions::VIEW)
+        );
+        assert!(group.zone_permissions.is_empty());
+
+        // Delete strips the membership from every user; built-in groups stay.
+        service.delete_group("Cache Admins").unwrap();
+        assert!(service.group_view("Cache Admins").is_none());
+        assert_eq!(
+            service.user_view("admin").unwrap().groups,
+            vec![ADMINISTRATORS.to_owned()]
+        );
+
+        // The built-in groups are always listed.
+        let names: Vec<String> = service.groups().into_iter().map(|g| g.name).collect();
+        for builtin in [
+            ADMINISTRATORS,
+            DNS_ADMINISTRATORS,
+            DHCP_ADMINISTRATORS,
+            EVERYONE,
+        ] {
+            assert!(
+                names.iter().any(|name| name == builtin),
+                "missing {builtin}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_the_last_administrator_group_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        let mut permissions = HashMap::new();
+        permissions.insert(Section::Administration, Permissions::MODIFY);
+        service
+            .create_group("Operators", "", &permissions, &HashMap::new())
+            .unwrap();
+        // Move the only administrator into the custom group.
+        service
+            .set_user_groups(DEFAULT_USER, &["Operators".to_owned()])
+            .unwrap();
+        // Deleting it would leave nobody able to administer the server.
+        assert!(service.delete_group("Operators").is_err());
+        // Removing the grant is refused for the same reason.
+        assert!(
+            service
+                .set_group_permissions("Operators", &HashMap::new(), &HashMap::new())
+                .is_err()
+        );
+        // Dropping the last member is refused too.
+        assert!(service.set_group_members("Operators", &[]).is_err());
+        // The group and the administrator still work.
+        assert!(service.group_view("Operators").is_some());
+        assert!(
+            service
+                .user_view(DEFAULT_USER)
+                .unwrap()
+                .groups
+                .contains(&"Operators".to_owned())
+        );
+    }
+
+    #[test]
+    fn custom_group_memberships_persist_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        let mut permissions = HashMap::new();
+        permissions.insert(Section::Logs, Permissions::VIEW);
+        service
+            .create_group("Auditors", "sees logs", &permissions, &HashMap::new())
+            .unwrap();
+        service
+            .create_user("auditor", "password123", &["Auditors".to_owned()], false)
+            .unwrap();
+        drop(service);
+
+        let reloaded = AuthService::load(&config(dir.path())).unwrap().service;
+        let group = reloaded.group_view("Auditors").expect("group persisted");
+        assert_eq!(group.description, "sees logs");
+        assert_eq!(group.members, vec!["auditor".to_owned()]);
+        assert_eq!(
+            group.permissions.get(&Section::Logs),
+            Some(&Permissions::VIEW)
+        );
+        let principal = principal_for(&reloaded, "auditor");
+        assert!(principal.can(Section::Logs, Permissions::VIEW, None));
+    }
+
+    /// Empty permission/zone maps, for tests that only care about names.
+    fn parse_perms() -> HashMap<Section, Permissions> {
+        HashMap::new()
+    }
+
+    fn parse_zones() -> HashMap<String, Permissions> {
+        HashMap::new()
+    }
+
+    #[test]
     fn user_overrides_are_or_ed_with_group_grants() {
         let mut user = UserRecord::new("alice", "hash".into(), vec![EVERYONE.to_owned()]);
         // Everyone grants View on the cache; an override adds Modify.
         user.permissions.insert(Section::Cache, Permissions::MODIFY);
         assert_eq!(
-            user.effective(Section::Cache),
+            user.effective(&[], Section::Cache),
             Permissions::VIEW.union(Permissions::MODIFY)
         );
-        assert!(user.effective(Section::Cache).contains(Permissions::VIEW));
-        assert!(user.effective(Section::Cache).contains(Permissions::MODIFY));
+        assert!(
+            user.effective(&[], Section::Cache)
+                .contains(Permissions::VIEW)
+        );
+        assert!(
+            user.effective(&[], Section::Cache)
+                .contains(Permissions::MODIFY)
+        );
         // No override and no group grant.
-        assert_eq!(user.effective(Section::Settings), Permissions::NONE);
+        assert_eq!(user.effective(&[], Section::Settings), Permissions::NONE);
     }
 
     #[test]
