@@ -34,6 +34,7 @@ pub async fn status(
         "api_listen": config.api.listen,
         "recursion_mode": config.recursion.mode,
         "forwarders": config.recursion.forwarders,
+        "upstream_endpoints": config.recursion.upstream_endpoints,
         "zones": control.zones().list().len(),
         "cache": cache,
         "blocklist": control.blocklist().stats(),

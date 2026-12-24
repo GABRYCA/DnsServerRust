@@ -78,7 +78,15 @@ mode = "allowOnlyForPrivateNetworks"
 network_acl = []
 # Upstream resolvers; leave empty for iterative resolution.
 forwarders = ["1.1.1.1:53", "9.9.9.9:53"]
-forwarder_protocol = "udp"           # udp | tcp
+forwarder_protocol = "udp"           # udp | tcp | tls | https (httpsJson coerces to https)
+# Encrypted/mixed upstreams use structured endpoints instead (mutually
+# exclusive with `forwarders`): each entry pins its own protocol, host and
+# optional dial IP; the port defaults to 53/853/443 per protocol and the
+# DoH path to /dns-query. SNI/certificate checks always use the host.
+# upstream_endpoints = [
+#   { protocol = "tls",   host = "cloudflare-dns.com", ip = "1.1.1.1" },
+#   { protocol = "https", host = "dns.quad9.net",      ip = "9.9.9.9" },
+# ]
 timeout_ms = 2000
 retries = 2
 prefer_ipv6 = false
@@ -137,7 +145,8 @@ query_log = false                   # privacy-sensitive
 | `TDNS_RECURSION` | `recursion.mode` |
 | `TDNS_RECURSION_NETWORK_ACL` | `recursion.network_acl` (comma-separated) |
 | `TDNS_FORWARDERS` | `recursion.forwarders` (comma-separated) |
-| `TDNS_FORWARDER_PROTOCOL` | `recursion.forwarder_protocol` |
+| `TDNS_FORWARDER_PROTOCOL` | `recursion.forwarder_protocol` (`udp`, `tcp`, `tls`, `https`) |
+| `TDNS_UPSTREAM_ENDPOINTS` | `recursion.upstream_endpoints` (comma-separated `host (ip:port)` / `https://host/path (ip)` entries) |
 | `TDNS_CACHE_ENABLED` | `cache.enabled` |
 | `TDNS_ZONES_DIR` | `zones.dir` |
 | `TDNS_BLOCKLIST_ENABLED` | `blocklist.enabled` |

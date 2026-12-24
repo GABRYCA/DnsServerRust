@@ -510,6 +510,7 @@ settings; edit the configuration file and restart the server.
     "network_acl": [],
     "forwarders": [],
     "forwarder_protocol": "udp",
+    "upstream_endpoints": [],
     "timeout_ms": 2000,
     "retries": 2,
     "prefer_ipv6": false

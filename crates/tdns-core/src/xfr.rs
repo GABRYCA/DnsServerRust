@@ -160,6 +160,15 @@ pub async fn soa_info_at(
         match protocol {
             ForwarderProtocol::Udp => client::exchange_udp(&query, server, PROBE_TIMEOUT).await,
             ForwarderProtocol::Tcp => client::exchange_tcp(&query, server, PROBE_TIMEOUT).await,
+            // Zone transfers and probes stay on plaintext UDP/TCP: encrypted
+            // transports have no pinned-IP/SNI context here (a secondary's
+            // primaries are plain socket addresses).
+            ForwarderProtocol::Tls | ForwarderProtocol::Https => {
+                debug!(%server, %zone, ?protocol, "encrypted transports are not used for probes");
+                Err(CoreError::Upstream(format!(
+                    "encrypted transports are not used for SOA probes to {server}"
+                )))
+            }
         }
     };
     let response = match exchange.await {

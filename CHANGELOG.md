@@ -8,6 +8,19 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Encrypted upstream forwarding: `recursion.forwarder_protocol` now accepts
+  `tls` (DoT, RFC 7858) and `https` (DoH, RFC 8484, POST), and the new
+  `recursion.upstream_endpoints` list gives every upstream its own protocol,
+  hostname identity, pinned dial IP, port (default 53/853/443), DoH path
+  (default `/dns-query`) and SNI override — the same model as upstream's
+  `NameServerAddress` (`cloudflare-dns.com (1.1.1.1:853)`). Encrypted
+  endpoints verify certificates against webpki roots and pinned IPs are
+  never used as SNI; a TLS/HTTPS failure fails over to the next endpoint and
+  never downgrades to plaintext. The legacy `httpsJson` spelling is coerced
+  to plain HTTPS wire format, exactly like upstream. DoT and DoH are also
+  available per target of a forwarder zone. `TDNS_UPSTREAM_ENDPOINTS`
+  configures the list from one environment variable, and
+  `GET /api/status` reports the effective endpoints.
 - IXFR journal persistence: zone deltas are journaled under
   `<zones.dir>/ixfr/` and replayed after a restart, so IXFR clients keep
   receiving deltas instead of falling back to AXFR. The journal is bounded

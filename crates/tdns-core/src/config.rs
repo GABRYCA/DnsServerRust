@@ -85,6 +85,20 @@ impl Config {
             self.recursion.forwarder_protocol = ForwarderProtocol::from_str(&value)
                 .map_err(|err| Error::Config(format!("TDNS_FORWARDER_PROTOCOL: {err}")))?;
         }
+        if let Some(value) = env_str("TDNS_UPSTREAM_ENDPOINTS") {
+            let mut endpoints = Vec::new();
+            for part in value.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                endpoints.push(parse_upstream_endpoint(
+                    part,
+                    self.recursion.forwarder_protocol,
+                )?);
+            }
+            self.recursion.upstream_endpoints = endpoints;
+        }
         if let Some(value) = env_str("TDNS_RECURSION_DNSSEC_VALIDATION") {
             self.recursion.dnssec_validation =
                 parse_value(&value, "TDNS_RECURSION_DNSSEC_VALIDATION")?;
@@ -340,6 +354,9 @@ impl Config {
                 "recursion.ecs_ipv6_prefix must be between 0 and 128".into(),
             ));
         }
+        // Endpoint syntax (SNI parse, path rules, list exclusivity) is
+        // checked so a typo is reported at startup, not per-query.
+        validate_upstream_endpoints(&self.recursion)?;
         if self.cache.enabled && self.cache.max_entries == 0 {
             return Err(Error::Config(
                 "cache.max_entries must be greater than zero when caching is enabled".into(),
@@ -519,12 +536,31 @@ impl FromStr for RecursionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum ForwarderProtocol {
     #[default]
     Udp,
     Tcp,
+    /// DNS-over-TLS (RFC 7858) to port 853 unless an endpoint pins a port.
+    Tls,
+    /// DNS-over-HTTPS (RFC 8484, wire format) to port 443 unless pinned.
+    /// Upstream coerces its legacy `HttpsJson` to `Https` at every config
+    /// boundary (`DnsServer.cs:566-567`); the alias keeps old config files
+    /// that say `httpsJson` loading as `Https`.
+    #[serde(alias = "httpsJson")]
+    Https,
+}
+
+impl ForwarderProtocol {
+    /// Default port when an endpoint does not pin one.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Udp | Self::Tcp => 53,
+            Self::Tls => 853,
+            Self::Https => 443,
+        }
+    }
 }
 
 impl FromStr for ForwarderProtocol {
@@ -534,9 +570,261 @@ impl FromStr for ForwarderProtocol {
         match value.trim().to_ascii_lowercase().as_str() {
             "udp" => Ok(Self::Udp),
             "tcp" => Ok(Self::Tcp),
+            "tls" | "dot" => Ok(Self::Tls),
+            // `httpsjson`/`doh-json` mirror upstream's coercion of the legacy
+            // JSON transport to plain HTTPS (see the enum docs above).
+            "https" | "doh" | "httpsjson" | "dohjson" | "doh-json" => Ok(Self::Https),
             other => Err(format!("unknown forwarder protocol {other:?}")),
         }
     }
+}
+
+/// One structured upstream resolver endpoint (upstream's `NameServerAddress`
+/// model): a protocol, a host (hostname or IP literal), an optional pinned
+/// IP to dial, and optional port/path/SNI overrides.
+///
+/// ```toml
+/// upstream_endpoints = [
+///   { protocol = "tls",   host = "cloudflare-dns.com", ip = "1.1.1.1" },
+///   { protocol = "https", host = "dns.quad9.net",      ip = "9.9.9.9" },
+/// ]
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamEndpointConfig {
+    /// Transport for this endpoint. Unlike the legacy `forwarders` list,
+    /// every endpoint carries its own protocol, so transports can be mixed.
+    pub protocol: ForwarderProtocol,
+    /// Hostname or IP literal. For `tls`/`https` this is the TLS identity
+    /// (SNI and certificate name) unless `sni` overrides it.
+    pub host: String,
+    /// Pinned dial address (upstream's `(1.1.1.1)` syntax). The connection
+    /// is made here while SNI/cert verification still use `host`/`sni`.
+    /// Only meaningful with a hostname `host`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<IpAddr>,
+    /// Listen port. `None` selects the protocol default (53/853/443).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// HTTPS only: request path. `None` selects `/dns-query`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// TLS server name (SNI). `None` uses `host`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+}
+
+impl Default for UpstreamEndpointConfig {
+    fn default() -> Self {
+        Self {
+            protocol: ForwarderProtocol::Udp,
+            host: String::new(),
+            ip: None,
+            port: None,
+            path: None,
+            sni: None,
+        }
+    }
+}
+
+/// Parse one upstream endpoint in upstream's string format
+/// (`APIDOCS.md`): `host[:port] [(pinned-ip[:port])]`, with `https://`,
+/// `tls://`/`dot://` scheme prefixes selecting the protocol and an
+/// optional `/path` for HTTPS. Scheme-less entries use
+/// `default_protocol`. IPv6 literals must be bracketed when a port is
+/// present. Plain `http://` is rejected: encrypted forwarding never
+/// downgrades to plaintext.
+pub(crate) fn parse_upstream_endpoint(
+    value: &str,
+    default_protocol: ForwarderProtocol,
+) -> Result<UpstreamEndpointConfig> {
+    let err = |msg: String| Error::Config(format!("invalid upstream endpoint {value:?}: {msg}"));
+    let mut rest = value.trim();
+
+    // Optional pinned dial address in trailing parentheses: "( 1.1.1.1:853 )".
+    let mut pin_ip: Option<IpAddr> = None;
+    let mut pin_port: Option<u16> = None;
+    if let Some(stripped) = rest.strip_suffix(')')
+        && let Some(open) = stripped.rfind('(')
+    {
+        let pin = stripped[open + 1..].trim();
+        if let Ok(socket) = pin.parse::<SocketAddr>() {
+            pin_ip = Some(socket.ip());
+            pin_port = Some(socket.port());
+        } else if let Ok(ip) = pin.parse::<IpAddr>() {
+            pin_ip = Some(ip);
+        } else {
+            return Err(err("bad pinned address in parentheses".into()));
+        }
+        rest = stripped[..open].trim_end();
+    }
+
+    let (protocol, authority_and_path) = if let Some(r) = rest.strip_prefix("https://") {
+        (ForwarderProtocol::Https, r)
+    } else if let Some(r) = rest.strip_prefix("tls://") {
+        (ForwarderProtocol::Tls, r)
+    } else if let Some(r) = rest.strip_prefix("dot://") {
+        (ForwarderProtocol::Tls, r)
+    } else if rest.starts_with("http://") {
+        return Err(err(
+            "plain http:// is not allowed; use https:// for DNS-over-HTTPS".into(),
+        ));
+    } else {
+        (default_protocol, rest)
+    };
+
+    let (authority, path) = if protocol == ForwarderProtocol::Https {
+        match authority_and_path.find('/') {
+            Some(index) => (
+                &authority_and_path[..index],
+                Some(authority_and_path[index..].to_owned()),
+            ),
+            None => (authority_and_path, None),
+        }
+    } else {
+        (authority_and_path, None)
+    };
+
+    let (host, authority_port) = parse_endpoint_authority(authority).map_err(err)?;
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || "/@#?\\".contains(ch))
+    {
+        return Err(err("bad host".into()));
+    }
+    let port = match (authority_port, pin_port) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(err(
+                "conflicting ports in authority and pinned address".into()
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
+    if pin_ip.is_some() && host.parse::<IpAddr>().is_ok() {
+        return Err(err(
+            "a pinned address requires a hostname host, not an IP literal".into(),
+        ));
+    }
+
+    Ok(UpstreamEndpointConfig {
+        protocol,
+        host,
+        ip: pin_ip,
+        port,
+        path,
+        sni: None,
+    })
+}
+
+/// Split an endpoint authority into `(host, port)`: `[v6]:port`, `[v6]`,
+/// `host:port`, `host`, an IPv4 literal, or a bare IPv6 literal (no port).
+fn parse_endpoint_authority(authority: &str) -> std::result::Result<(String, Option<u16>), String> {
+    let parse_port = |text: &str| -> std::result::Result<u16, String> {
+        text.parse::<u16>()
+            .map_err(|_| format!("bad port {text:?}"))
+    };
+    if let Some(inner) = authority.strip_prefix('[') {
+        let (host, tail) = inner
+            .split_once(']')
+            .ok_or_else(|| "unterminated '[' in host".to_owned())?;
+        return match tail.strip_prefix(':') {
+            Some(port) => Ok((host.to_owned(), Some(parse_port(port)?))),
+            None if tail.is_empty() => Ok((host.to_owned(), None)),
+            _ => Err("unexpected characters after ']' in host".into()),
+        };
+    }
+    if authority.parse::<IpAddr>().is_ok() {
+        // IPv4 or bare IPv6 literal without a port.
+        return Ok((authority.to_owned(), None));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok((host.to_owned(), Some(parse_port(port)?)))
+        }
+        _ => Ok((authority.to_owned(), None)),
+    }
+}
+
+/// Validate the upstream endpoint selection of a [`RecursionConfig`]:
+/// the legacy socket list and the structured endpoints are mutually
+/// exclusive, and every endpoint must be dialable and, for encrypted
+/// transports, present a parseable TLS identity. Used by startup
+/// validation and by the live settings reload, so a bad endpoint can
+/// never be installed into a running server.
+pub(crate) fn validate_upstream_endpoints(recursion: &RecursionConfig) -> Result<()> {
+    if !recursion.forwarders.is_empty() && !recursion.upstream_endpoints.is_empty() {
+        return Err(Error::Config(
+            "recursion.forwarders and recursion.upstream_endpoints are mutually exclusive; \
+             configure one upstream list or the other"
+                .into(),
+        ));
+    }
+    for endpoint in &recursion.upstream_endpoints {
+        let host = endpoint.host.trim().trim_end_matches('.');
+        if host.is_empty() {
+            return Err(Error::Config(
+                "recursion.upstream_endpoints: host must not be empty".into(),
+            ));
+        }
+        if endpoint.port == Some(0) {
+            return Err(Error::Config(
+                "recursion.upstream_endpoints: port 0 is invalid".into(),
+            ));
+        }
+        let host_is_ip = host.parse::<IpAddr>().is_ok();
+        if endpoint.ip.is_some() && host_is_ip {
+            return Err(Error::Config(
+                "recursion.upstream_endpoints: an ip pin requires a hostname host, not an IP literal"
+                    .into(),
+            ));
+        }
+        match endpoint.protocol {
+            ForwarderProtocol::Tls | ForwarderProtocol::Https => {
+                let server_name = endpoint
+                    .sni
+                    .as_deref()
+                    .unwrap_or(host)
+                    .trim()
+                    .trim_end_matches('.');
+                if server_name.parse::<IpAddr>().is_err() {
+                    // A DNS name must be acceptable to rustls as an SNI value
+                    // at startup, not fail per-query. (IP literals are fine:
+                    // webpki verifies them against iPAddress SANs.)
+                    rustls::pki_types::DnsName::try_from(server_name).map_err(|error| {
+                        Error::Config(format!(
+                            "recursion.upstream_endpoints: invalid TLS server name {server_name:?}: {error}"
+                        ))
+                    })?;
+                }
+            }
+            ForwarderProtocol::Udp | ForwarderProtocol::Tcp => {
+                if endpoint.sni.is_some() {
+                    return Err(Error::Config(
+                        "recursion.upstream_endpoints: sni is only valid for tls/https endpoints"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        if let Some(path) = &endpoint.path {
+            if endpoint.protocol != ForwarderProtocol::Https {
+                return Err(Error::Config(
+                    "recursion.upstream_endpoints: path is only valid for https endpoints".into(),
+                ));
+            }
+            if !path.starts_with('/')
+                || path.contains(['?', '#', '\\'])
+                || path.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(Error::Config(format!(
+                    "recursion.upstream_endpoints: invalid https path {path:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -545,9 +833,16 @@ pub struct RecursionConfig {
     pub mode: RecursionMode,
     /// Ordered ACL entries, only used with `useSpecifiedNetworkAcl`.
     pub network_acl: Vec<String>,
-    /// Upstream recursive resolvers. When empty, iterative resolution is used.
+    /// Upstream recursive resolvers as socket addresses, all spoken to with
+    /// `forwarder_protocol`. When empty (and no `upstream_endpoints`),
+    /// iterative resolution is used. Mutually exclusive with
+    /// `upstream_endpoints`.
     pub forwarders: Vec<SocketAddr>,
     pub forwarder_protocol: ForwarderProtocol,
+    /// Structured upstream endpoints (per-endpoint protocol, hostname pins).
+    /// Empty selects the legacy `forwarders` × `forwarder_protocol` list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_endpoints: Vec<UpstreamEndpointConfig>,
     pub timeout_ms: u64,
     pub retries: u8,
     /// Prefer AAAA upstream addresses when both are configured.
@@ -586,6 +881,7 @@ impl Default for RecursionConfig {
             network_acl: Vec::new(),
             forwarders: Vec::new(),
             forwarder_protocol: ForwarderProtocol::Udp,
+            upstream_endpoints: Vec::new(),
             timeout_ms: 2_000,
             retries: 2,
             prefer_ipv6: false,

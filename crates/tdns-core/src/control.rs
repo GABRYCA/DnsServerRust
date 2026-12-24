@@ -156,8 +156,9 @@ impl Drop for RefreshGuard {
 ///
 /// What applies live:
 /// - `recursion.mode` and `recursion.network_acl` (the recursion gate),
-/// - `recursion.forwarders`, `forwarder_protocol`, `timeout_ms`, `retries`,
-///   `prefer_ipv6` and `randomize_name` (the [`Forwarder`]),
+/// - `recursion.forwarders`, `forwarder_protocol`, `upstream_endpoints`,
+///   `timeout_ms`, `retries`, `prefer_ipv6` and `randomize_name` (the
+///   [`Forwarder`]),
 /// - `recursion.ecs_*` (EDNS Client Subnet derivation in the pipeline),
 /// - the AXFR and dynamic-update ACLs,
 /// - the TSIG keys,
@@ -548,6 +549,7 @@ impl ServerControl {
             recursion.network_acl = updated.network_acl.clone();
             recursion.forwarders = updated.forwarders.clone();
             recursion.forwarder_protocol = updated.forwarder_protocol;
+            recursion.upstream_endpoints = updated.upstream_endpoints.clone();
             recursion.timeout_ms = updated.timeout_ms;
             recursion.retries = updated.retries;
             recursion.prefer_ipv6 = updated.prefer_ipv6;

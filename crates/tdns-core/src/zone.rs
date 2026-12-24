@@ -96,14 +96,31 @@ pub enum FwdProtocol {
     #[default]
     Udp,
     Tcp,
+    Tls,
+    /// DNS-over-HTTPS. The legacy `httpsJson` spelling is accepted and
+    /// coerced to plain HTTPS, mirroring upstream.
+    #[serde(alias = "httpsJson")]
+    Https,
 }
 
-/// One upstream of a forwarder zone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// One upstream of a forwarder zone. `socket` is always the dial address;
+/// for encrypted transports a hostname identity can be pinned on top via
+/// `host` (the socket IP then becomes the pinned dial IP, while SNI/cert
+/// verification use `host`/`sni`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FwdTarget {
     pub socket: SocketAddr,
     #[serde(default)]
     pub protocol: FwdProtocol,
+    /// TLS/HTTPS identity hostname. `None` = use the socket IP literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// HTTPS request path. `None` selects `/dns-query`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// TLS server name (SNI) override. `None` uses `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
 }
 
 /// Persistent per-zone settings, stored as `<zonefile-stem>.meta.json` beside
@@ -4080,6 +4097,9 @@ b IN CNAME a
                         targets: vec![FwdTarget {
                             socket: "192.0.2.10:53".parse().unwrap(),
                             protocol: FwdProtocol::Tcp,
+                            host: None,
+                            path: None,
+                            sni: None,
                         }],
                     },
                     xfr_tsig_keys: Vec::new(),
@@ -4101,6 +4121,9 @@ b IN CNAME a
                 targets: vec![FwdTarget {
                     socket: "192.0.2.10:53".parse().unwrap(),
                     protocol: FwdProtocol::Tcp,
+                    host: None,
+                    path: None,
+                    sni: None,
                 }],
             }
         );

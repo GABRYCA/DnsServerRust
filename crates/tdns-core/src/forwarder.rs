@@ -1,51 +1,238 @@
-//! Upstream forwarder with UDP/TCP fallback and response validation.
+//! Upstream forwarder over UDP, TCP, DoT (TLS) or DoH (HTTPS), with
+//! response validation, configured-order failover and EDNS fallback.
+//!
+//! Endpoints come either from the legacy `recursion.forwarders` socket
+//! list (one `forwarder_protocol` for all) or from structured
+//! `recursion.upstream_endpoints` (per-endpoint protocol, hostname and
+//! pinned IP, mirroring upstream's `NameServerAddress`). Encrypted
+//! endpoints never downgrade: a TLS/HTTPS failure fails over to the next
+//! configured endpoint or errors, it never retries the same endpoint in
+//! plaintext.
 
 use std::{
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use tdns_proto::dns::{Edns, Message, ResponseCode};
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::{
-    config::{ForwarderProtocol, RecursionConfig},
+    config::{ForwarderProtocol, RecursionConfig, UpstreamEndpointConfig},
     error::{Error, Result},
     recursor::randomize_case,
 };
 
+/// Cached hostname resolutions: host -> (addresses, refresh deadline).
+type HostCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
+
+/// Default DoH request path when an endpoint does not pin one.
+const DEFAULT_DOH_PATH: &str = "/dns-query";
+/// How long a resolved upstream hostname is reused before re-resolving.
+const HOST_CACHE_TTL: Duration = Duration::from_secs(120);
+
+/// One dialable upstream: a transport, an identity host (hostname or IP
+/// literal — the SNI/URL host), an optional pinned dial IP, and the port.
+#[derive(Debug, Clone)]
+struct UpstreamEndpoint {
+    protocol: ForwarderProtocol,
+    /// Hostname or IP literal; the TLS identity and DoH URL host.
+    host: String,
+    /// Pinned dial address (`host (ip)` syntax). Never used as SNI.
+    pinned_ip: Option<IpAddr>,
+    port: u16,
+    /// DoH request path (/https only; constant elsewhere).
+    path: String,
+    /// SNI value for TLS; equals `host` unless overridden.
+    server_name: String,
+    /// Built DoH URL for https endpoints.
+    url: Option<reqwest::Url>,
+    /// HTTP client for https endpoints (per-endpoint so each pinned IP
+    /// gets its own resolver override). Redirects are disabled.
+    https: Option<reqwest::Client>,
+}
+
+impl UpstreamEndpoint {
+    fn from_socket(socket: SocketAddr, protocol: ForwarderProtocol) -> Result<Self> {
+        let host = socket.ip().to_string();
+        let mut endpoint = Self {
+            protocol,
+            host: host.clone(),
+            pinned_ip: None,
+            port: socket.port(),
+            path: DEFAULT_DOH_PATH.to_owned(),
+            server_name: host,
+            url: None,
+            https: None,
+        };
+        endpoint.finish()?;
+        Ok(endpoint)
+    }
+
+    fn from_config(config: &UpstreamEndpointConfig) -> Result<Self> {
+        let host = config.host.trim().trim_end_matches('.').to_owned();
+        let server_name = config
+            .sni
+            .as_deref()
+            .map(|sni| sni.trim().trim_end_matches('.').to_owned())
+            .unwrap_or_else(|| host.clone());
+        let mut endpoint = Self {
+            protocol: config.protocol,
+            host,
+            pinned_ip: config.ip,
+            port: config
+                .port
+                .unwrap_or_else(|| config.protocol.default_port()),
+            path: config
+                .path
+                .clone()
+                .unwrap_or_else(|| DEFAULT_DOH_PATH.to_owned()),
+            server_name,
+            url: None,
+            https: None,
+        };
+        endpoint.finish()?;
+        Ok(endpoint)
+    }
+
+    /// Build the per-endpoint HTTPS client/URL when the transport is HTTPS.
+    fn finish(&mut self) -> Result<()> {
+        if self.protocol != ForwarderProtocol::Https {
+            return Ok(());
+        }
+        self.url = Some(https_url(&self.host, self.port, &self.path)?);
+        self.https = Some(https_client(&self.host, self.port, self.pinned_ip)?);
+        Ok(())
+    }
+
+    /// Statically known dial socket (pinned IP or IP-literal host).
+    fn static_socket(&self) -> Option<SocketAddr> {
+        if let Some(ip) = self.pinned_ip {
+            Some(SocketAddr::new(ip, self.port))
+        } else if let Ok(ip) = self.host.parse::<IpAddr>() {
+            Some(SocketAddr::new(ip, self.port))
+        } else {
+            None
+        }
+    }
+
+    fn is_ipv6(&self) -> bool {
+        self.pinned_ip.is_some_and(|ip| ip.is_ipv6())
+            || self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6())
+    }
+
+    fn dedup_key(&self) -> (ForwarderProtocol, String, Option<IpAddr>, u16, String) {
+        (
+            self.protocol,
+            self.host.to_ascii_lowercase(),
+            self.pinned_ip,
+            self.port,
+            self.path.clone(),
+        )
+    }
+}
+
+/// `https://host:port/path` with IPv6 literals bracketed.
+fn https_url(host: &str, port: u16, path: &str) -> Result<reqwest::Url> {
+    let authority = match host.parse::<IpAddr>() {
+        Ok(ip) if ip.is_ipv6() => format!("[{ip}]"),
+        _ => host.to_owned(),
+    };
+    reqwest::Url::parse(&format!("https://{authority}:{port}{path}")).map_err(|error| {
+        Error::Config(format!(
+            "invalid DNS-over-HTTPS upstream for host {host:?}: {error}"
+        ))
+    })
+}
+
+/// HTTP client for one DoH endpoint: redirects disabled (a redirect would
+/// leak the query to an unconfigured origin) and, when the endpoint pins
+/// an IP, dialled there while SNI/cert verification keep using the URL
+/// host. Building fails closed at configuration time.
+fn https_client(host: &str, port: u16, pinned_ip: Option<IpAddr>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(ip) = pinned_ip {
+        builder = builder.resolve_to_addrs(host, &[SocketAddr::new(ip, port)]);
+    }
+    builder.build().map_err(|error| {
+        Error::Config(format!(
+            "cannot build DNS-over-HTTPS client for {host:?}: {error}"
+        ))
+    })
+}
+
 /// Forwards validated client queries to configured recursive resolvers.
 #[derive(Debug, Clone)]
 pub struct Forwarder {
-    upstreams: Arc<[SocketAddr]>,
-    protocol: ForwarderProtocol,
+    upstreams: Arc<[UpstreamEndpoint]>,
     timeout: Duration,
     retries: u8,
     /// Randomise question-name case upstream (0x20 encoding).
     randomize_name: bool,
+    /// Shared DoT client configuration (webpki roots); built only when a
+    /// TLS endpoint exists.
+    tls: Option<Arc<rustls::ClientConfig>>,
+    /// System-resolver cache for unpinned hostname endpoints, because
+    /// upstream resolves pinned names through its own recursor and
+    /// refreshes stale IPs there. TLS authentication still protects the
+    /// encrypted transports against poisoned answers (a wrong IP simply
+    /// fails certificate validation).
+    host_cache: HostCache,
+    prefer_ipv6: bool,
 }
 
 impl Forwarder {
     pub fn new(config: &RecursionConfig) -> Result<Self> {
-        let mut upstreams = config.forwarders.clone();
-        upstreams.sort_unstable();
-        upstreams.dedup();
-        if config.prefer_ipv6 {
-            upstreams.sort_by_key(|address| !address.is_ipv6());
+        crate::config::validate_upstream_endpoints(config)?;
+        let mut endpoints: Vec<UpstreamEndpoint> = Vec::new();
+        if !config.upstream_endpoints.is_empty() {
+            for endpoint in &config.upstream_endpoints {
+                endpoints.push(UpstreamEndpoint::from_config(endpoint)?);
+            }
+        } else {
+            for socket in &config.forwarders {
+                endpoints.push(UpstreamEndpoint::from_socket(
+                    *socket,
+                    config.forwarder_protocol,
+                )?);
+            }
         }
-        if !upstreams.is_empty() && config.timeout_ms == 0 {
+        // Exact duplicates collapse; configured order is preserved
+        // (upstream tries forwarders sequentially in order).
+        let mut seen = HashSet::new();
+        endpoints.retain(|endpoint| seen.insert(endpoint.dedup_key()));
+        // Stable: IPv6 endpoints first when both families are configured.
+        if config.prefer_ipv6 {
+            endpoints.sort_by_key(|endpoint| !endpoint.is_ipv6());
+        }
+        if !endpoints.is_empty() && config.timeout_ms == 0 {
             return Err(Error::Config(
                 "recursion.timeout_ms must be greater than zero".into(),
             ));
         }
+        // Encrypted-transport stacks are built once, here, so a broken
+        // TLS configuration fails at startup instead of degrading a
+        // running server to plaintext (which never happens anyway).
+        let tls = if endpoints
+            .iter()
+            .any(|endpoint| endpoint.protocol == ForwarderProtocol::Tls)
+        {
+            Some(crate::client::tls_client_config()?)
+        } else {
+            None
+        };
         Ok(Self {
-            upstreams: upstreams.into(),
-            protocol: config.forwarder_protocol,
+            upstreams: endpoints.into(),
             timeout: Duration::from_millis(config.timeout_ms.max(1)),
             retries: config.retries,
             randomize_name: config.randomize_name,
+            tls,
+            host_cache: Arc::new(Mutex::new(HashMap::new())),
+            prefer_ipv6: config.prefer_ipv6,
         })
     }
 
@@ -53,8 +240,14 @@ impl Forwarder {
         !self.upstreams.is_empty()
     }
 
-    pub fn upstreams(&self) -> &[SocketAddr] {
-        &self.upstreams
+    /// Statically addressed upstreams (pinned or IP-literal endpoints), in
+    /// configured order. Hostname-only endpoints have no static socket and
+    /// are omitted; this accessor exists for status reporting and tests.
+    pub fn upstreams(&self) -> Vec<SocketAddr> {
+        self.upstreams
+            .iter()
+            .filter_map(UpstreamEndpoint::static_socket)
+            .collect()
     }
 
     /// Resolve `request` using the configured upstreams.
@@ -79,8 +272,8 @@ impl Forwarder {
         loop {
             let query = build_query(request, use_edns, ecs, self.randomize_name);
             let mut edns_fallback = false;
-            for upstream in self.upstreams.iter().copied() {
-                match self.query_one(&query, upstream).await {
+            for endpoint in self.upstreams.iter() {
+                match self.query_one(&query, endpoint).await {
                     Ok(response) => {
                         if use_edns
                             && matches!(
@@ -100,7 +293,13 @@ impl Forwarder {
                         return Ok(response);
                     }
                     Err(error) => {
-                        debug!(%upstream, %error, "forwarder attempt failed");
+                        debug!(
+                            host = %endpoint.host,
+                            port = endpoint.port,
+                            protocol = ?endpoint.protocol,
+                            %error,
+                            "forwarder attempt failed"
+                        );
                         last_error = Some(error);
                     }
                 }
@@ -118,22 +317,109 @@ impl Forwarder {
         Err(last_error.unwrap_or_else(|| Error::Upstream("all forwarders failed".into())))
     }
 
-    async fn query_one(&self, query: &Message, upstream: SocketAddr) -> Result<Message> {
-        match (self.protocol, self.randomize_name) {
-            (ForwarderProtocol::Udp, false) => {
-                crate::client::exchange_udp(query, upstream, self.timeout).await
+    async fn query_one(&self, query: &Message, endpoint: &UpstreamEndpoint) -> Result<Message> {
+        let strict = self.randomize_name;
+        match endpoint.protocol {
+            ForwarderProtocol::Udp => {
+                let upstream = self.dial_addr(endpoint).await?;
+                if strict {
+                    crate::client::exchange_udp_strict_case(query, upstream, self.timeout).await
+                } else {
+                    crate::client::exchange_udp(query, upstream, self.timeout).await
+                }
             }
-            (ForwarderProtocol::Udp, true) => {
-                crate::client::exchange_udp_strict_case(query, upstream, self.timeout).await
+            ForwarderProtocol::Tcp => {
+                let upstream = self.dial_addr(endpoint).await?;
+                if strict {
+                    crate::client::exchange_tcp_strict_case(query, upstream, self.timeout).await
+                } else {
+                    crate::client::exchange_tcp(query, upstream, self.timeout).await
+                }
             }
-            (ForwarderProtocol::Tcp, false) => {
-                crate::client::exchange_tcp(query, upstream, self.timeout).await
+            ForwarderProtocol::Tls => {
+                let upstream = self.dial_addr(endpoint).await?;
+                let tls = endpoint_tls(self)?;
+                crate::client::exchange_tls(
+                    query,
+                    upstream,
+                    &endpoint.server_name,
+                    tls,
+                    self.timeout,
+                    strict,
+                )
+                .await
             }
-            (ForwarderProtocol::Tcp, true) => {
-                crate::client::exchange_tcp_strict_case(query, upstream, self.timeout).await
+            ForwarderProtocol::Https => {
+                let (client, url) = match (&endpoint.https, &endpoint.url) {
+                    (Some(client), Some(url)) => (client, url),
+                    _ => {
+                        return Err(Error::Upstream(format!(
+                            "DNS-over-HTTPS endpoint {} has no client configured",
+                            endpoint.host
+                        )));
+                    }
+                };
+                crate::client::exchange_https(query, client, url, self.timeout, strict).await
             }
         }
     }
+
+    /// Dial address for an endpoint: the pinned IP when present, the IP
+    /// literal for literal hosts, otherwise a (cached) system resolution
+    /// of the hostname.
+    async fn dial_addr(&self, endpoint: &UpstreamEndpoint) -> Result<SocketAddr> {
+        if let Some(socket) = endpoint.static_socket() {
+            return Ok(socket);
+        }
+        let now = Instant::now();
+        {
+            let cache = self.host_cache.lock().await;
+            if let Some((addresses, expires)) = cache.get(&endpoint.host)
+                && *expires > now
+                && let Some(ip) = pick_address(addresses, self.prefer_ipv6)
+            {
+                return Ok(SocketAddr::new(ip, endpoint.port));
+            }
+        }
+        let resolved: Vec<IpAddr> =
+            tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+                .await
+                .map_err(|error| {
+                    Error::Upstream(format!(
+                        "cannot resolve upstream host {}: {error}",
+                        endpoint.host
+                    ))
+                })?
+                .map(|socket| socket.ip())
+                .collect();
+        let ip = pick_address(&resolved, self.prefer_ipv6).ok_or_else(|| {
+            Error::Upstream(format!(
+                "upstream host {} resolved to no addresses",
+                endpoint.host
+            ))
+        })?;
+        self.host_cache
+            .lock()
+            .await
+            .insert(endpoint.host.clone(), (resolved, now + HOST_CACHE_TTL));
+        Ok(SocketAddr::new(ip, endpoint.port))
+    }
+}
+
+/// The shared DoT configuration, built whenever a TLS endpoint exists.
+fn endpoint_tls(forwarder: &Forwarder) -> Result<&Arc<rustls::ClientConfig>> {
+    forwarder
+        .tls
+        .as_ref()
+        .ok_or_else(|| Error::Upstream("no TLS client configuration built".into()))
+}
+
+/// First address, preferring IPv6 when requested and available.
+fn pick_address(addresses: &[IpAddr], prefer_ipv6: bool) -> Option<IpAddr> {
+    if prefer_ipv6 && let Some(ip) = addresses.iter().find(|ip| ip.is_ipv6()) {
+        return Some(*ip);
+    }
+    addresses.first().copied()
 }
 
 /// Copy the question and relevant flags into a fresh upstream query with a
@@ -641,5 +927,306 @@ mod tests {
         };
         let forwarder = Forwarder::new(&config).unwrap();
         assert!(forwarder.upstreams()[0].is_ipv6());
+    }
+
+    // -- Encrypted transports (DoT / DoH) ---------------------------------
+
+    /// TLS server (rcgen) with the given SANs; returns the acceptor and the
+    /// certificate PEM for building a trusting client config.
+    fn test_tls_server(names: &[&str]) -> (tokio_rustls::TlsAcceptor, String) {
+        let certified = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let pem = certified.cert.pem();
+        let certificate = certified.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())
+            .unwrap();
+        (tokio_rustls::TlsAcceptor::from(Arc::new(config)), pem)
+    }
+
+    /// Client configuration trusting exactly the test certificate.
+    fn test_tls_client_config(pem: &str) -> Arc<rustls::ClientConfig> {
+        use rustls::pki_types::pem::PemObject;
+        let certificate =
+            rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    /// One-shot DoT stub: answers the first framed query it receives.
+    async fn spawn_dot(acceptor: tokio_rustls::TlsAcceptor) -> (u16, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let mut length = [0u8; 2];
+            if stream.read_exact(&mut length).await.is_err() {
+                return;
+            }
+            let mut buffer = vec![0u8; usize::from(u16::from_be_bytes(length))];
+            if stream.read_exact(&mut buffer).await.is_err() {
+                return;
+            }
+            let Ok(query) = wire::decode(&buffer) else {
+                return;
+            };
+            let response = answer_for(&query);
+            let _ = stream
+                .write_all(&wire::tcp_frame(&wire::encode(&response).unwrap()).unwrap())
+                .await;
+        });
+        (port, task)
+    }
+
+    fn endpoint(
+        protocol: ForwarderProtocol,
+        host: &str,
+        ip: Option<IpAddr>,
+        port: u16,
+    ) -> UpstreamEndpointConfig {
+        UpstreamEndpointConfig {
+            protocol,
+            host: host.to_owned(),
+            ip,
+            port: Some(port),
+            path: None,
+            sni: None,
+        }
+    }
+
+    fn endpoints_config(endpoints: Vec<UpstreamEndpointConfig>) -> RecursionConfig {
+        RecursionConfig {
+            upstream_endpoints: endpoints,
+            timeout_ms: 2000,
+            retries: 0,
+            ..RecursionConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_via_dot_with_pinned_ip() {
+        crate::util::install_crypto_provider();
+        let (acceptor, pem) = test_tls_server(&["localhost"]);
+        let (port, task) = spawn_dot(acceptor).await;
+        let config = endpoints_config(vec![endpoint(
+            ForwarderProtocol::Tls,
+            "localhost",
+            Some("127.0.0.1".parse().unwrap()),
+            port,
+        )]);
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        // Trust the rcgen test certificate instead of the webpki roots the
+        // production constructor built.
+        forwarder.tls = Some(test_tls_client_config(&pem));
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn dot_certificate_name_mismatch_fails_over_to_udp() {
+        crate::util::install_crypto_provider();
+        // The stub presents a certificate for a different name: the pin
+        // must not become the SNI, so verification against "localhost"
+        // fails and the query falls over to the next (UDP) endpoint.
+        let (acceptor, pem) = test_tls_server(&["wrong-name.example"]);
+        let (dot_port, dot_task) = spawn_dot(acceptor).await;
+        let (udp_port, udp_task) = spawn_udp(|query| Some(answer_for(query))).await;
+        let config = endpoints_config(vec![
+            endpoint(
+                ForwarderProtocol::Tls,
+                "localhost",
+                Some("127.0.0.1".parse().unwrap()),
+                dot_port,
+            ),
+            endpoint(ForwarderProtocol::Udp, "127.0.0.1", None, udp_port.port()),
+        ]);
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        forwarder.tls = Some(test_tls_client_config(&pem));
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        dot_task.abort();
+        udp_task.abort();
+    }
+
+    /// One-shot DoH stub over TLS/HTTP1: captures the request head and
+    /// answers with a wire-format response.
+    async fn spawn_doh(
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> (u16, JoinHandle<()>, Arc<std::sync::Mutex<String>>) {
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            // Read request head, then exactly Content-Length body bytes.
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buffer = [0u8; 1024];
+            let header_end = loop {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buffer[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    }
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+            let content_length: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .map(|value| value.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => raw.extend_from_slice(&buffer[..n]),
+                }
+            }
+            *seen.lock().unwrap() = head;
+            let Ok(query) = wire::decode(&raw[header_end..]) else {
+                return;
+            };
+            let body = wire::encode(&answer_for(&query)).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.flush().await;
+        });
+        (port, task, captured)
+    }
+
+    #[tokio::test]
+    async fn resolves_via_doh_post_with_pinned_ip() {
+        crate::util::install_crypto_provider();
+        let (acceptor, pem) = test_tls_server(&["localhost"]);
+        let (port, task, captured) = spawn_doh(acceptor).await;
+        let config = endpoints_config(vec![endpoint(
+            ForwarderProtocol::Https,
+            "localhost",
+            Some("127.0.0.1".parse().unwrap()),
+            port,
+        )]);
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        // Swap in an HTTP client trusting the test certificate (same
+        // pinning and redirect policy as production).
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_backend_preconfigured((*test_tls_client_config(&pem)).clone())
+            .resolve_to_addrs("localhost", &[format!("127.0.0.1:{port}").parse().unwrap()])
+            .build()
+            .unwrap();
+        Arc::get_mut(&mut forwarder.upstreams).unwrap()[0].https = Some(client);
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        let captured = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            captured.starts_with("post /dns-query"),
+            "expected a DoH POST to /dns-query, got: {captured}"
+        );
+        assert!(
+            captured.contains("content-type: application/dns-message"),
+            "expected dns-message content type, got: {captured}"
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn upstream_endpoint_string_forms_parse() {
+        use crate::config::parse_upstream_endpoint;
+        let udp = ForwarderProtocol::Udp;
+
+        let ep =
+            parse_upstream_endpoint("cloudflare-dns.com (1.1.1.1:853)", ForwarderProtocol::Tls)
+                .unwrap();
+        assert_eq!(ep.protocol, ForwarderProtocol::Tls);
+        assert_eq!(ep.host, "cloudflare-dns.com");
+        assert_eq!(ep.ip, Some("1.1.1.1".parse::<IpAddr>().unwrap()));
+        assert_eq!(ep.port, Some(853));
+
+        let ep = parse_upstream_endpoint("https://dns.quad9.net/dns-query (9.9.9.9)", udp).unwrap();
+        assert_eq!(ep.protocol, ForwarderProtocol::Https);
+        assert_eq!(ep.host, "dns.quad9.net");
+        assert_eq!(ep.ip, Some("9.9.9.9".parse::<IpAddr>().unwrap()));
+        assert_eq!(ep.path.as_deref(), Some("/dns-query"));
+
+        let ep =
+            parse_upstream_endpoint("[2606:4700:4700::1111]:853", ForwarderProtocol::Tls).unwrap();
+        assert_eq!(ep.host, "2606:4700:4700::1111");
+        assert_eq!(ep.port, Some(853));
+
+        let ep = parse_upstream_endpoint("9.9.9.9:53", udp).unwrap();
+        assert_eq!(ep.host, "9.9.9.9");
+        assert_eq!(ep.port, Some(53));
+
+        assert!(parse_upstream_endpoint("http://dns.example/dns-query", udp).is_err());
+        assert!(parse_upstream_endpoint("https://dns.example (1.1.1.1:443) extra", udp).is_err());
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_mixed_lists_and_bad_sni() {
+        let mut config = endpoints_config(vec![endpoint(
+            ForwarderProtocol::Https,
+            "dns.example",
+            None,
+            443,
+        )]);
+        config.forwarders = vec!["1.1.1.1:53".parse().unwrap()];
+        assert!(crate::config::validate_upstream_endpoints(&config).is_err());
+
+        let mut bad_sni = endpoints_config(vec![UpstreamEndpointConfig {
+            sni: Some("not a host name".into()),
+            ..endpoint(ForwarderProtocol::Tls, "localhost", None, 853)
+        }]);
+        assert!(crate::config::validate_upstream_endpoints(&bad_sni).is_err());
+
+        bad_sni.upstream_endpoints[0].sni = None;
+        assert!(crate::config::validate_upstream_endpoints(&bad_sni).is_ok());
+
+        // Legacy httpsJson spelling loads as Https (upstream coercion).
+        assert_eq!(
+            "httpsJson".parse::<ForwarderProtocol>().unwrap(),
+            ForwarderProtocol::Https
+        );
+        let parsed: RecursionConfig =
+            toml::from_str("forwarder_protocol = \"httpsJson\"\n").unwrap();
+        assert_eq!(parsed.forwarder_protocol, ForwarderProtocol::Https);
     }
 }

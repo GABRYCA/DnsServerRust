@@ -919,6 +919,9 @@ async fn forwarder_zone_answers_through_its_targets() {
                     targets: vec![FwdTarget {
                         socket: upstream.udp,
                         protocol: FwdProtocol::Udp,
+                        host: None,
+                        path: None,
+                        sni: None,
                     }],
                 },
                 xfr_tsig_keys: Vec::new(),

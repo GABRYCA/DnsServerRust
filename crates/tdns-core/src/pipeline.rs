@@ -24,7 +24,7 @@ use crate::{
     },
     blocklist::BlockMatch,
     cache::{CacheKey, DnsCache, StaleHit},
-    config::{BlockingMode, ForwarderProtocol},
+    config::{BlockingMode, ForwarderProtocol, UpstreamEndpointConfig},
     control::{RefreshReason, ServerControl},
     dnssec_validate::SecurityStatus,
     forwarder::{Forwarder, derive_ecs},
@@ -362,17 +362,40 @@ async fn resolve_after_builtin(
                     }
                 }
                 let mut forwarder_config = runtime.recursion().clone();
-                forwarder_config.forwarders = targets.iter().map(|target| target.socket).collect();
-                // Mixed target protocols use UDP for all of them (v1).
-                forwarder_config.forwarder_protocol = if !targets.is_empty()
-                    && targets
-                        .iter()
-                        .all(|target| target.protocol == FwdProtocol::Tcp)
-                {
-                    ForwarderProtocol::Tcp
-                } else {
-                    ForwarderProtocol::Udp
-                };
+                forwarder_config.forwarders.clear();
+                // Per-target transports (UDP/TCP/DoT/DoH) are honoured
+                // individually: the socket is the dial address, and a
+                // target host pins the TLS identity on top of it.
+                forwarder_config.upstream_endpoints = targets
+                    .iter()
+                    .map(|target| {
+                        let protocol = match target.protocol {
+                            FwdProtocol::Udp => ForwarderProtocol::Udp,
+                            FwdProtocol::Tcp => ForwarderProtocol::Tcp,
+                            FwdProtocol::Tls => ForwarderProtocol::Tls,
+                            FwdProtocol::Https => ForwarderProtocol::Https,
+                        };
+                        let host_is_ip = target
+                            .host
+                            .as_deref()
+                            .is_some_and(|host| host.parse::<IpAddr>().is_ok());
+                        UpstreamEndpointConfig {
+                            protocol,
+                            host: target
+                                .host
+                                .clone()
+                                .unwrap_or_else(|| target.socket.ip().to_string()),
+                            ip: target
+                                .host
+                                .as_ref()
+                                .filter(|_| !host_is_ip)
+                                .map(|_| target.socket.ip()),
+                            port: Some(target.socket.port()),
+                            path: target.path.clone(),
+                            sni: target.sni.clone(),
+                        }
+                    })
+                    .collect();
                 let resolved = match Forwarder::new(&forwarder_config) {
                     Ok(forwarder) => forwarder.resolve_with_ecs(request.message(), key.ecs).await,
                     Err(error) => Err(error),

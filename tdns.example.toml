@@ -20,7 +20,15 @@ qpm_sample_minutes = 5
 mode = "allowOnlyForPrivateNetworks"
 network_acl = []
 forwarders = []
-forwarder_protocol = "udp"
+forwarder_protocol = "udp"   # udp | tcp | tls | https (httpsJson coerces to https)
+# Structured endpoints (mutually exclusive with `forwarders` above; each
+# endpoint carries its own protocol, host and optional pinned dial IP —
+# SNI/certificate verification always use the host name):
+# upstream_endpoints = [
+#   { protocol = "tls",   host = "cloudflare-dns.com", ip = "1.1.1.1" },
+#   { protocol = "https", host = "dns.quad9.net",      ip = "9.9.9.9" },
+# ]
+# Via env: TDNS_UPSTREAM_ENDPOINTS="cloudflare-dns.com (1.1.1.1:853),https://dns.quad9.net/dns-query (9.9.9.9)"
 timeout_ms = 2000
 retries = 2
 prefer_ipv6 = false

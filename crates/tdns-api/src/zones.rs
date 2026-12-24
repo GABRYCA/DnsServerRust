@@ -112,6 +112,15 @@ pub struct ForwarderTargetBody {
     socket: String,
     #[serde(default)]
     protocol: Option<String>,
+    /// TLS/HTTPS identity hostname pinned over `socket`'s IP.
+    #[serde(default)]
+    host: Option<String>,
+    /// HTTPS request path (default `/dns-query`).
+    #[serde(default)]
+    path: Option<String>,
+    /// TLS server name (SNI) override.
+    #[serde(default)]
+    sni: Option<String>,
 }
 
 fn parse_socket(value: &str) -> Result<SocketAddr, ApiError> {
@@ -223,13 +232,36 @@ fn zone_create_options(state: &ApiState, body: &CreateZone) -> Result<ZoneCreate
                     None => FwdProtocol::Udp,
                     Some(value) if value.is_empty() || value == "udp" => FwdProtocol::Udp,
                     Some(value) if value == "tcp" => FwdProtocol::Tcp,
+                    Some(value) if value == "tls" || value == "dot" => FwdProtocol::Tls,
+                    // `httpsjson` is coerced to plain HTTPS, like upstream.
+                    Some(value) if value == "https" || value == "doh" || value == "httpsjson" => {
+                        FwdProtocol::Https
+                    }
                     Some(other) => {
                         return Err(ApiError::bad_request(format!(
-                            "unknown forwarder protocol {other:?}; use udp or tcp"
+                            "unknown forwarder protocol {other:?}; use udp, tcp, tls or https"
                         )));
                     }
                 };
-                targets.push(FwdTarget { socket, protocol });
+                if (target.host.is_some() || target.sni.is_some())
+                    && matches!(protocol, FwdProtocol::Udp | FwdProtocol::Tcp)
+                {
+                    return Err(ApiError::bad_request(
+                        "forwarder target host/sni are only valid for tls/https targets",
+                    ));
+                }
+                if target.path.is_some() && protocol != FwdProtocol::Https {
+                    return Err(ApiError::bad_request(
+                        "forwarder target path is only valid for https targets",
+                    ));
+                }
+                targets.push(FwdTarget {
+                    socket,
+                    protocol,
+                    host: target.host.clone(),
+                    path: target.path.clone(),
+                    sni: target.sni.clone(),
+                });
             }
             ZoneKind::Forwarder { targets }
         }

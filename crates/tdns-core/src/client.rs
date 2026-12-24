@@ -1,6 +1,9 @@
-//! Low-level DNS exchange with an upstream server over UDP or TCP.
+//! Low-level DNS exchange with an upstream server over UDP, TCP, TLS
+//! (DoT, RFC 7858) or HTTPS (DoH, RFC 8484). Every exchange is bounded by
+//! one overall deadline and its response is validated against the query
+//! (message ID, question, and — for 0x20 — exact name case).
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tdns_proto::{
     dns::{Message, MessageType, Name},
@@ -8,12 +11,20 @@ use tdns_proto::{
     wire,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     time::{Instant, timeout},
 };
+use tokio_rustls::TlsConnector;
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    util,
+};
+
+/// Largest accepted DoH response body (a DNS message cannot exceed the
+/// 16-bit TCP length prefix).
+const MAX_DOH_BODY_BYTES: usize = 65_535;
 
 /// Send `query` over UDP, falling back to TCP when the response is truncated.
 pub async fn exchange_udp(
@@ -101,35 +112,210 @@ async fn exchange_tcp_with(
     budget: Duration,
     strict_case: bool,
 ) -> Result<Message> {
-    let payload = wire::encode(query)?;
-    let framed = wire::tcp_frame(&payload)?;
-    timeout(budget, async move {
-        let stream = TcpStream::connect(upstream).await?;
-        stream.set_nodelay(true)?;
-        let (mut reader, mut writer) = stream.into_split();
-        writer.write_all(&framed).await?;
-        writer.flush().await?;
-
-        let mut length = [0u8; 2];
-        reader.read_exact(&mut length).await?;
-        let length = usize::from(u16::from_be_bytes(length));
-        if length == 0 {
-            return Err(Error::Upstream(format!(
-                "empty TCP response from {upstream}"
-            )));
-        }
-        let mut buffer = vec![0u8; length];
-        reader.read_exact(&mut buffer).await?;
-        let response = wire::decode(&buffer)?;
-        if !validate_response_with(query, &response, strict_case) {
-            return Err(Error::Upstream(format!(
-                "mismatched TCP response from {upstream}"
-            )));
-        }
-        Ok(response)
-    })
+    let deadline = Instant::now() + budget;
+    let mut stream = within(
+        deadline,
+        TcpStream::connect(upstream),
+        &format!("connecting to {upstream}"),
+    )
+    .await??;
+    stream.set_nodelay(true)?;
+    exchange_streamed(
+        &mut stream,
+        query,
+        deadline,
+        strict_case,
+        &format!("TCP query to {upstream}"),
+    )
     .await
-    .map_err(|_| Error::Upstream(format!("TCP query to {upstream} timed out")))?
+}
+
+/// Write `query` length-prefixed over `stream` and read one framed
+/// response back, both bounded by `deadline`. Shared by TCP and DoT so
+/// the framing and validation logic exist exactly once.
+async fn exchange_streamed<S>(
+    stream: &mut S,
+    query: &Message,
+    deadline: Instant,
+    strict_case: bool,
+    label: &str,
+) -> Result<Message>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let framed = wire::tcp_frame(&wire::encode(query)?)?;
+    within(deadline, stream.write_all(&framed), label).await??;
+    within(deadline, stream.flush(), label).await??;
+
+    let mut length = [0u8; 2];
+    within(deadline, stream.read_exact(&mut length), label).await??;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length == 0 {
+        return Err(Error::Upstream(format!("empty response for {label}")));
+    }
+    let mut buffer = vec![0u8; length];
+    within(deadline, stream.read_exact(&mut buffer), label).await??;
+    let response = wire::decode(&buffer)?;
+    if !validate_response_with(query, &response, strict_case) {
+        return Err(Error::Upstream(format!("mismatched response for {label}")));
+    }
+    Ok(response)
+}
+
+/// Run `future` under the time left until `deadline`, reporting expiry as
+/// an upstream timeout mentioning `what`. Connect, (TLS) handshake, write
+/// and read all share one budget this way instead of stacking timeouts.
+async fn within<F>(deadline: Instant, future: F, what: &str) -> Result<F::Output>
+where
+    F: std::future::Future,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::Upstream(format!("timed out {what}")));
+    }
+    timeout(remaining, future)
+        .await
+        .map_err(|_| Error::Upstream(format!("timed out {what}")))
+}
+
+/// Build the rustls client configuration for DoT upstreams. Trust roots
+/// come from webpki-roots (Mozilla's set, the same one reqwest's rustls
+/// stack uses) so DoT and DoH certificate validation cannot drift apart.
+/// ALPN offers `dot` (RFC 7858); servers that negotiate nothing still
+/// work because only the client side offers it.
+pub fn tls_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    let provider = util::install_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .roots
+        .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::Config(format!(
+                "unsupported TLS versions for DoT upstream: {error}"
+            ))
+        })?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"dot".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Send `query` over TLS (DoT) to `upstream`, verifying the peer against
+/// `server_name` (a DNS name or IP literal). Certificate, handshake and
+/// timeout failures are errors — there is never a plaintext downgrade.
+pub async fn exchange_tls(
+    query: &Message,
+    upstream: SocketAddr,
+    server_name: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    budget: Duration,
+    strict_case: bool,
+) -> Result<Message> {
+    let name = rustls::pki_types::ServerName::try_from(
+        server_name.trim().trim_end_matches('.').to_owned(),
+    )
+    .map_err(|_| {
+        Error::Upstream(format!(
+            "invalid TLS server name {server_name:?} for {upstream}"
+        ))
+    })?;
+    let deadline = Instant::now() + budget;
+    let stream = within(
+        deadline,
+        TcpStream::connect(upstream),
+        &format!("connecting to {upstream}"),
+    )
+    .await??;
+    let connector = TlsConnector::from(Arc::clone(tls));
+    let mut stream = within(
+        deadline,
+        connector.connect(name, stream),
+        &format!("TLS handshake with {upstream}"),
+    )
+    .await
+    .map_err(|error| {
+        Error::Upstream(format!(
+            "TLS handshake with {upstream} as {server_name} failed: {error}"
+        ))
+    })??;
+    exchange_streamed(
+        &mut stream,
+        query,
+        deadline,
+        strict_case,
+        &format!("DoT query to {upstream}"),
+    )
+    .await
+}
+
+/// Send `query` as a DNS-over-HTTPS POST (RFC 8484 wire format) and
+/// validate the wire response. `client` must be built with redirects
+/// disabled (the forwarder does this): a redirect would leak the query
+/// to an unconfigured origin. The body is capped at 65 535 bytes while
+/// streaming; `Content-Length` is never trusted.
+pub async fn exchange_https(
+    query: &Message,
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    budget: Duration,
+    strict_case: bool,
+) -> Result<Message> {
+    let deadline = Instant::now() + budget;
+    let label = format!("DoH query to {url}");
+    let to_upstream = |error: reqwest::Error| Error::Upstream(format!("{label} failed: {error}"));
+    let mut response = within(
+        deadline,
+        client
+            .post(url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/dns-message")
+            .header(reqwest::header::ACCEPT, "application/dns-message")
+            .body(wire::encode(query)?)
+            .send(),
+        &label,
+    )
+    .await?
+    .map_err(to_upstream)?;
+    if !response.status().is_success() {
+        return Err(Error::Upstream(format!(
+            "DoH upstream {url} returned HTTP {}",
+            response.status()
+        )));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !content_type.contains("application/dns-message") {
+        return Err(Error::Upstream(format!(
+            "DoH upstream {url} returned unexpected content type {content_type:?}"
+        )));
+    }
+    let mut body = Vec::new();
+    loop {
+        let Some(chunk) = within(deadline, response.chunk(), &label)
+            .await?
+            .map_err(to_upstream)?
+        else {
+            break;
+        };
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_DOH_BODY_BYTES {
+            return Err(Error::Upstream(format!(
+                "DoH response from {url} exceeds {MAX_DOH_BODY_BYTES} bytes"
+            )));
+        }
+    }
+    let response = wire::decode(&body)?;
+    if !validate_response_with(query, &response, strict_case) {
+        return Err(Error::Upstream(format!(
+            "mismatched DoH response from {url}"
+        )));
+    }
+    Ok(response)
 }
 
 /// A response is only accepted when it echoes our ID and question.
