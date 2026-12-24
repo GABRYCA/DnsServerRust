@@ -8,6 +8,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- DHCP classless static routes (option 121, RFC 3442): every scope accepts a
+  `static_routes` list of `{ destination, subnet_mask, router }` entries, the
+  mask must be a contiguous prefix (rejected at startup otherwise) and the
+  option is emitted in OFFER/ACK replies, gated by the client's
+  parameter-request list. DHCP option values longer than 255 bytes are now
+  split into repeated option headers as RFC 3396 requires, which also fixes
+  long domain-search lists (option 119). `GET /api/dhcp/scopes` reports the
+  configured routes.
 - Encrypted upstream forwarding: `recursion.forwarder_protocol` now accepts
   `tls` (DoT, RFC 7858) and `https` (DoH, RFC 8484, POST), and the new
   `recursion.upstream_endpoints` list gives every upstream its own protocol,

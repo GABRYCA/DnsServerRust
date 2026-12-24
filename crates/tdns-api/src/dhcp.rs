@@ -43,6 +43,8 @@ fn scope_json(scope: &DhcpScopeConfig) -> Value {
         "domain_name": scope.domain_name,
         "dns_servers": scope.dns_servers,
         "router": scope.router,
+        "static_routes": scope.static_routes,
+        "domain_search_list": scope.domain_search_list,
         "exclusions": scope.exclusions,
         "reservations": scope.reservations,
         "allow_only_reserved_leases": scope.allow_only_reserved_leases,

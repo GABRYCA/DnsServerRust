@@ -1417,6 +1417,8 @@ pub struct DhcpScopeConfig {
     pub server_address: Option<Ipv4Addr>,
     /// Domains handed out via option 119.
     pub domain_search_list: Vec<String>,
+    /// Classless static routes handed out via option 121 (RFC 3442).
+    pub static_routes: Vec<DhcpStaticRouteConfig>,
     /// Addresses inside the range that are never leased.
     pub exclusions: Vec<Ipv4Addr>,
     /// MAC address (e.g. `aa:bb:cc:dd:ee:ff`) to fixed address mappings.
@@ -1446,6 +1448,7 @@ impl Default for DhcpScopeConfig {
             router: None,
             server_address: None,
             domain_search_list: Vec::new(),
+            static_routes: Vec::new(),
             exclusions: Vec::new(),
             reservations: std::collections::HashMap::new(),
             allow_only_reserved_leases: false,
@@ -1454,6 +1457,46 @@ impl Default for DhcpScopeConfig {
             dns_zone: None,
         }
     }
+}
+
+/// One classless static route handed out via DHCP option 121 (RFC 3442).
+///
+/// Wire shape: `prefix-length`, `ceil(prefix/8)` destination octets, then the
+/// router address. The destination keeps any host bits exactly as configured
+/// (upstream does not mask them either); the prefix length is recomputed from
+/// the mask, which must therefore be contiguous.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpStaticRouteConfig {
+    /// Destination network address, e.g. `10.20.0.0`.
+    pub destination: Ipv4Addr,
+    /// Destination mask; must be contiguous, e.g. `255.255.0.0` (a `/16`).
+    pub subnet_mask: Ipv4Addr,
+    /// Next hop used to reach the destination.
+    pub router: Ipv4Addr,
+}
+
+impl Default for DhcpStaticRouteConfig {
+    fn default() -> Self {
+        Self {
+            destination: Ipv4Addr::UNSPECIFIED,
+            subnet_mask: Ipv4Addr::UNSPECIFIED,
+            router: Ipv4Addr::UNSPECIFIED,
+        }
+    }
+}
+
+/// Prefix length of a contiguous IPv4 mask, or `None` when the mask has a
+/// gap (`255.0.255.0`). `0.0.0.0` is a valid `/0`.
+pub fn mask_prefix_length(mask: Ipv4Addr) -> Option<u8> {
+    let bits = u32::from(mask);
+    let prefix = bits.count_ones() as u8;
+    let expected = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    (bits == expected).then_some(prefix)
 }
 
 impl DhcpScopeConfig {
@@ -1488,6 +1531,20 @@ impl DhcpScopeConfig {
                 return Err(Error::Config(format!(
                     "dhcp scope {:?}: reservation {address} for {mac} is outside {}..{}",
                     self.name, self.starting_address, self.ending_address
+                )));
+            }
+        }
+        for route in &self.static_routes {
+            if mask_prefix_length(route.subnet_mask).is_none() {
+                return Err(Error::Config(format!(
+                    "dhcp scope {:?}: static route mask {} is not a contiguous prefix",
+                    self.name, route.subnet_mask
+                )));
+            }
+            if route.router == Ipv4Addr::UNSPECIFIED {
+                return Err(Error::Config(format!(
+                    "dhcp scope {:?}: static route to {} has no router",
+                    self.name, route.destination
                 )));
             }
         }

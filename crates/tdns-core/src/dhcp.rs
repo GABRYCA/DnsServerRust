@@ -75,6 +75,8 @@ const OPT_SERVER_ID: u8 = 54;
 const OPT_PARAMETER_REQUEST_LIST: u8 = 55;
 const OPT_MAX_MESSAGE_SIZE: u8 = 57;
 const OPT_DOMAIN_SEARCH: u8 = 119;
+/// RFC 3442 classless static routes (option 121).
+const OPT_CLASSLESS_STATIC_ROUTES: u8 = 121;
 
 // ---------------------------------------------------------------------------
 // Wire codec
@@ -167,10 +169,19 @@ impl DhcpMessage {
             if *code == OPT_PAD || *code == OPT_END {
                 continue;
             }
-            let len = value.len().min(255) as u8;
-            out.push(*code);
-            out.push(len);
-            out.extend_from_slice(&value[..len as usize]);
+            // RFC 3396: a value longer than 255 bytes is split into
+            // consecutive options with the same code; the receiver
+            // concatenates them in wire order.
+            if value.is_empty() {
+                out.push(*code);
+                out.push(0);
+                continue;
+            }
+            for chunk in value.chunks(255) {
+                out.push(*code);
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
         }
         out.push(OPT_END);
         while out.len() < MIN_MESSAGE_LEN {
@@ -185,6 +196,18 @@ impl DhcpMessage {
             .iter()
             .find(|(option, _)| *option == code)
             .map(|(_, value)| value.as_slice())
+    }
+
+    /// All values for `code` concatenated in wire order (RFC 3396), for
+    /// options whose value was split across repeated option headers.
+    pub fn option_concatenated(&self, code: u8) -> Option<Vec<u8>> {
+        let mut value: Option<Vec<u8>> = None;
+        for (option, chunk) in &self.options {
+            if *option == code {
+                value.get_or_insert_with(Vec::new).extend_from_slice(chunk);
+            }
+        }
+        value
     }
 
     /// Option 53 message type.
@@ -310,12 +333,13 @@ fn parse_options(data: &[u8]) -> std::result::Result<Vec<(u8, Vec<u8>)>, DhcpErr
 
 /// Options eligible for parameter-request-list filtering (RFC 2132 §9.8).
 /// Message type, server identifier and lease time are always included.
-const FILTERABLE_OPTIONS: [u8; 6] = [
+const FILTERABLE_OPTIONS: [u8; 7] = [
     OPT_SUBNET_MASK,
     OPT_ROUTER,
     OPT_DNS_SERVERS,
     OPT_DOMAIN_NAME,
     OPT_DOMAIN_SEARCH,
+    OPT_CLASSLESS_STATIC_ROUTES,
     OPT_HOSTNAME,
 ];
 
@@ -338,6 +362,30 @@ fn encode_domain_search(domains: &[String]) -> Vec<u8> {
     out
 }
 
+/// Encode option 121 (RFC 3442 classless static routes): for each route a
+/// prefix length, the destination's `ceil(prefix/8)` significant octets, and
+/// the 4-byte router. Encoded as one value so RFC 3396 chunking in
+/// [`DhcpMessage::encode`] can split long lists safely.
+fn encode_classless_static_routes(routes: &[DhcpStaticRoute]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(routes.len() * 9);
+    for route in routes {
+        let prefix = route.prefix_length.min(32);
+        out.push(prefix);
+        let significant = usize::from(prefix).div_ceil(8);
+        out.extend_from_slice(&route.destination.octets()[..significant]);
+        out.extend_from_slice(&route.router.octets());
+    }
+    out
+}
+
+/// One classless static route in the form the reply builder needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DhcpStaticRoute {
+    pub destination: Ipv4Addr,
+    pub prefix_length: u8,
+    pub router: Ipv4Addr,
+}
+
 /// Options the server may include in a reply.
 #[derive(Debug, Clone)]
 pub struct ReplyOptions {
@@ -350,6 +398,8 @@ pub struct ReplyOptions {
     pub dns_servers: Vec<Ipv4Addr>,
     pub domain_name: Option<String>,
     pub domain_search: Vec<String>,
+    /// Option 121 classless static routes.
+    pub static_routes: Vec<DhcpStaticRoute>,
 }
 
 impl Default for ReplyOptions {
@@ -363,6 +413,7 @@ impl Default for ReplyOptions {
             dns_servers: Vec::new(),
             domain_name: None,
             domain_search: Vec::new(),
+            static_routes: Vec::new(),
         }
     }
 }
@@ -412,6 +463,12 @@ pub fn build_reply(
         reply_options.push((
             OPT_DOMAIN_SEARCH,
             encode_domain_search(&options.domain_search),
+        ));
+    }
+    if wanted(OPT_CLASSLESS_STATIC_ROUTES) && !options.static_routes.is_empty() {
+        reply_options.push((
+            OPT_CLASSLESS_STATIC_ROUTES,
+            encode_classless_static_routes(&options.static_routes),
         ));
     }
 
@@ -592,6 +649,18 @@ impl ScopeRuntime {
             dns_servers: self.config.dns_servers.clone(),
             domain_name: self.config.domain_name.clone(),
             domain_search: self.config.domain_search_list.clone(),
+            static_routes: self
+                .config
+                .static_routes
+                .iter()
+                .filter_map(|route| {
+                    Some(DhcpStaticRoute {
+                        destination: route.destination,
+                        prefix_length: crate::config::mask_prefix_length(route.subnet_mask)?,
+                        router: route.router,
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -1452,6 +1521,7 @@ mod tests {
             dns_servers: vec![ip("192.168.1.1")],
             domain_name: Some("example.test".into()),
             domain_search: vec!["example.test".into()],
+            static_routes: Vec::new(),
         };
         let bytes = build_reply(&prl_request, ip("192.168.1.100"), ip("127.0.0.1"), &options);
         let reply = DhcpMessage::parse(&bytes).unwrap();
@@ -1495,6 +1565,128 @@ mod tests {
                 ]
                 .as_slice()
             )
+        );
+    }
+
+    /// Option 121 bytes for /24, /0 and /32 routes, PRL gating included.
+    #[test]
+    fn classless_static_routes_encode_and_respect_prl() {
+        let routes = vec![
+            DhcpStaticRoute {
+                destination: ip("10.20.0.0"),
+                prefix_length: 24,
+                router: ip("192.168.1.1"),
+            },
+            DhcpStaticRoute {
+                destination: ip("0.0.0.0"),
+                prefix_length: 0,
+                router: ip("192.168.1.254"),
+            },
+            DhcpStaticRoute {
+                destination: ip("203.0.113.7"),
+                prefix_length: 32,
+                router: ip("192.168.1.1"),
+            },
+        ];
+        let options = ReplyOptions {
+            message_type: DHCPOFFER,
+            server_id: ip("127.0.0.1"),
+            lease_time: Some(3600),
+            static_routes: routes,
+            ..ReplyOptions::default()
+        };
+
+        // No PRL: the option is included, one route triple per entry.
+        let plain = request(DHCPDISCOVER, 9, MAC_A, &[]);
+        let bytes = build_reply(&plain, ip("192.168.1.100"), ip("127.0.0.1"), &options);
+        let reply = DhcpMessage::parse(&bytes).unwrap();
+        let value = reply
+            .option(OPT_CLASSLESS_STATIC_ROUTES)
+            .expect("option 121");
+        assert_eq!(
+            value,
+            [
+                24u8, 10, 20, 0, 192, 168, 1, 1, // /24 keeps three octets
+                0, 192, 168, 1, 254, // /0 keeps none
+                32, 203, 0, 113, 7, 192, 168, 1, 1, // /32 keeps all four
+            ]
+            .as_slice()
+        );
+
+        // A PRL without 121 suppresses it; one that lists 121 keeps it.
+        let without = request(
+            DHCPDISCOVER,
+            10,
+            MAC_A,
+            &[(OPT_PARAMETER_REQUEST_LIST, vec![OPT_ROUTER])],
+        );
+        let bytes = build_reply(&without, ip("192.168.1.100"), ip("127.0.0.1"), &options);
+        assert!(
+            DhcpMessage::parse(&bytes)
+                .unwrap()
+                .option(OPT_CLASSLESS_STATIC_ROUTES)
+                .is_none()
+        );
+        let with = request(
+            DHCPDISCOVER,
+            11,
+            MAC_A,
+            &[(
+                OPT_PARAMETER_REQUEST_LIST,
+                vec![OPT_CLASSLESS_STATIC_ROUTES],
+            )],
+        );
+        let bytes = build_reply(&with, ip("192.168.1.100"), ip("127.0.0.1"), &options);
+        assert!(
+            DhcpMessage::parse(&bytes)
+                .unwrap()
+                .option(OPT_CLASSLESS_STATIC_ROUTES)
+                .is_some()
+        );
+    }
+
+    /// A long route list is split into 255-byte option chunks (RFC 3396) and
+    /// reassembles to the same bytes.
+    #[test]
+    fn long_option_values_are_chunked_per_rfc3396() {
+        // 60 /24 routes = 60 * 8 = 480 bytes of option 121 payload.
+        let routes: Vec<DhcpStaticRoute> = (0..60)
+            .map(|index| DhcpStaticRoute {
+                destination: Ipv4Addr::new(10, index as u8, 0, 0),
+                prefix_length: 24,
+                router: ip("192.168.1.1"),
+            })
+            .collect();
+        let mut value = Vec::new();
+        for route in &routes {
+            value.push(route.prefix_length);
+            value.extend_from_slice(&route.destination.octets()[..3]);
+            value.extend_from_slice(&route.router.octets());
+        }
+        let message = request(
+            DHCPDISCOVER,
+            12,
+            MAC_A,
+            &[(OPT_CLASSLESS_STATIC_ROUTES, value.clone())],
+        );
+        let encoded = message.encode();
+        let parsed = DhcpMessage::parse(&encoded).unwrap();
+        // Split across three options of at most 255 bytes...
+        let chunks: Vec<usize> = parsed
+            .options
+            .iter()
+            .filter(|(code, _)| *code == OPT_CLASSLESS_STATIC_ROUTES)
+            .map(|(_, chunk)| chunk.len())
+            .collect();
+        assert_eq!(chunks, vec![255, 225]);
+        assert!(
+            chunks.iter().all(|length| *length <= 255),
+            "no chunk may exceed 255 bytes"
+        );
+        // ...and reassembling yields the original value byte for byte.
+        assert_eq!(
+            parsed.option_concatenated(OPT_CLASSLESS_STATIC_ROUTES),
+            Some(value)
         );
     }
 
