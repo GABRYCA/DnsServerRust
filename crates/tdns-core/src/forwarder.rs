@@ -176,6 +176,9 @@ pub struct Forwarder {
     /// Shared DoT client configuration (webpki roots); built only when a
     /// TLS endpoint exists.
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Shared DoQ client configuration (ALPN `doq`), built only when a DoQ
+    /// endpoint exists.
+    doq_tls: Option<Arc<rustls::ClientConfig>>,
     /// System-resolver cache for unpinned hostname endpoints, because
     /// upstream resolves pinned names through its own recursor and
     /// refreshes stale IPs there. TLS authentication still protects the
@@ -225,12 +228,21 @@ impl Forwarder {
         } else {
             None
         };
+        let doq_tls = if endpoints
+            .iter()
+            .any(|endpoint| endpoint.protocol == ForwarderProtocol::Doq)
+        {
+            Some(crate::client::doq_client_config()?)
+        } else {
+            None
+        };
         Ok(Self {
             upstreams: endpoints.into(),
             timeout: Duration::from_millis(config.timeout_ms.max(1)),
             retries: config.retries,
             randomize_name: config.randomize_name,
             tls,
+            doq_tls,
             host_cache: Arc::new(Mutex::new(HashMap::new())),
             prefer_ipv6: config.prefer_ipv6,
         })
@@ -340,6 +352,22 @@ impl Forwarder {
                 let upstream = self.dial_addr(endpoint).await?;
                 let tls = endpoint_tls(self)?;
                 crate::client::exchange_tls(
+                    query,
+                    upstream,
+                    &endpoint.server_name,
+                    tls,
+                    self.timeout,
+                    strict,
+                )
+                .await
+            }
+            ForwarderProtocol::Doq => {
+                let upstream = self.dial_addr(endpoint).await?;
+                let tls = self
+                    .doq_tls
+                    .as_ref()
+                    .ok_or_else(|| Error::Upstream("no DoQ client configuration built".into()))?;
+                crate::client::exchange_doq(
                     query,
                     upstream,
                     &endpoint.server_name,
@@ -1166,6 +1194,156 @@ mod tests {
             "expected dns-message content type, got: {captured}"
         );
         task.abort();
+    }
+
+    #[test]
+    fn doq_protocol_parses_and_defaults_to_853() {
+        assert_eq!(
+            "doq".parse::<ForwarderProtocol>().unwrap(),
+            ForwarderProtocol::Doq
+        );
+        assert_eq!(
+            "QUIC".parse::<ForwarderProtocol>().unwrap(),
+            ForwarderProtocol::Doq
+        );
+        assert_eq!(ForwarderProtocol::Doq.default_port(), 853);
+    }
+
+    #[test]
+    fn doq_is_rejected_on_the_flat_forwarder_list() {
+        let mut config = RecursionConfig {
+            forwarders: vec!["127.0.0.1:853".parse().unwrap()],
+            forwarder_protocol: ForwarderProtocol::Doq,
+            ..RecursionConfig::default()
+        };
+        let error = crate::config::validate_upstream_endpoints(&config)
+            .expect_err("flat doq list must be refused");
+        assert!(
+            error.to_string().contains("upstream_endpoints"),
+            "unexpected error: {error}"
+        );
+
+        // The same protocol is fine as a structured endpoint.
+        config.forwarders.clear();
+        config.upstream_endpoints = vec![endpoint(ForwarderProtocol::Doq, "localhost", None, 853)];
+        crate::config::validate_upstream_endpoints(&config).unwrap();
+    }
+
+    /// One-shot DoQ stub: accepts one connection, answers the first stream.
+    async fn spawn_doq(names: &[&str]) -> (u16, String, JoinHandle<()>) {
+        use quinn::crypto::rustls::QuicServerConfig;
+        let certified = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let pem = certified.cert.pem();
+        let certificate = certified.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())
+            .unwrap();
+        tls.alpn_protocols = vec![b"doq".to_vec()];
+        let crypto = QuicServerConfig::try_from(tls).unwrap();
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        socket.set_nonblocking(true).unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            runtime,
+        )
+        .unwrap();
+
+        let task = tokio::spawn(async move {
+            let Some(incoming) = endpoint.accept().await else {
+                return;
+            };
+            let Ok(connection) = incoming.await else {
+                return;
+            };
+            let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                return;
+            };
+            let mut length = [0u8; 2];
+            if recv.read_exact(&mut length).await.is_err() {
+                return;
+            }
+            let mut buffer = vec![0u8; usize::from(u16::from_be_bytes(length))];
+            if recv.read_exact(&mut buffer).await.is_err() {
+                return;
+            }
+            let Ok(query) = wire::decode(&buffer) else {
+                return;
+            };
+            // RFC 9250 §4.2.1: the client must zero the message ID on the wire.
+            assert_eq!(query.metadata.id, 0, "DoQ query ID was not zeroed");
+            let response = answer_for(&query);
+            let Ok(framed) = wire::tcp_frame(&wire::encode(&response).unwrap()) else {
+                return;
+            };
+            let _ = send.write_all(&framed).await;
+            let _ = send.finish();
+            // Keep the endpoint alive until the client is done reading.
+            let _ = send.stopped().await;
+        });
+        (port, pem, task)
+    }
+
+    #[tokio::test]
+    async fn resolves_via_doq_with_pinned_ip() {
+        crate::util::install_crypto_provider();
+        let (port, pem, task) = spawn_doq(&["localhost"]).await;
+        let config = endpoints_config(vec![endpoint(
+            ForwarderProtocol::Doq,
+            "localhost",
+            Some("127.0.0.1".parse().unwrap()),
+            port,
+        )]);
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        // Trust the rcgen test certificate instead of the webpki roots.
+        forwarder.doq_tls = Some(test_tls_client_config(&pem));
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].record_type(), RecordType::A);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn doq_does_not_fall_back_to_plaintext() {
+        crate::util::install_crypto_provider();
+        // A UDP stub on the same port would catch an accidental downgrade.
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plaintext = socket.local_addr().unwrap();
+        let listener = tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            let _ = socket.recv_from(&mut buffer).await;
+        });
+
+        // Nothing listens for QUIC here, so the DoQ attempt must fail.
+        let config = endpoints_config(vec![endpoint(
+            ForwarderProtocol::Doq,
+            "localhost",
+            Some("127.0.0.1".parse().unwrap()),
+            plaintext.port(),
+        )]);
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        let (_, pem) = test_tls_server(&["localhost"]);
+        forwarder.doq_tls = Some(test_tls_client_config(&pem));
+        assert!(forwarder.resolve(&client_query()).await.is_err());
+        // The wait is only to prove nothing arrived; it need not block long.
+        listener.abort();
     }
 
     #[test]

@@ -8,6 +8,15 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- DNS-over-QUIC (RFC 9250) upstreams for `recursion.upstream_endpoints`:
+  `protocol = "doq"` (default port 853) dials QUIC with ALPN `doq`,
+  verifies the peer against the endpoint's `host`/`sni` with the same
+  webpki roots as DoT/DoH, and sends each query on its own bidirectional
+  stream using the RFC's 2-byte length framing with the DNS message ID
+  zeroed on the wire. A failing DoQ endpoint fails over to the next
+  upstream and never downgrades to plaintext. The legacy flat `forwarders`
+  list rejects `forwarder_protocol = "doq"` because it carries no
+  per-endpoint TLS identity; configure DoQ through `upstream_endpoints`.
 - DNSSEC manual pre-publish ZSK rollover (RFC 6781 §4.1.1.1):
   `POST /api/zones/{zone}/dnssec/rollover` publishes a fresh ZSK beside the
   active one, so the DNSKEY RRset carries both while the old key keeps

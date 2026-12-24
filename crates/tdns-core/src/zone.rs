@@ -101,6 +101,8 @@ pub enum FwdProtocol {
     /// coerced to plain HTTPS, mirroring upstream.
     #[serde(alias = "httpsJson")]
     Https,
+    /// DNS-over-QUIC (RFC 9250).
+    Doq,
 }
 
 /// One upstream of a forwarder zone. `socket` is always the dial address;

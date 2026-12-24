@@ -550,6 +550,10 @@ pub enum ForwarderProtocol {
     /// that say `httpsJson` loading as `Https`.
     #[serde(alias = "httpsJson")]
     Https,
+    /// DNS-over-QUIC (RFC 9250) to port 853 unless an endpoint pins a port.
+    /// Structured endpoints only: the legacy flat `forwarders` list keeps the
+    /// UDP/TCP/DoT/DoH transports.
+    Doq,
 }
 
 impl ForwarderProtocol {
@@ -557,7 +561,7 @@ impl ForwarderProtocol {
     pub fn default_port(self) -> u16 {
         match self {
             Self::Udp | Self::Tcp => 53,
-            Self::Tls => 853,
+            Self::Tls | Self::Doq => 853,
             Self::Https => 443,
         }
     }
@@ -571,6 +575,7 @@ impl FromStr for ForwarderProtocol {
             "udp" => Ok(Self::Udp),
             "tcp" => Ok(Self::Tcp),
             "tls" | "dot" => Ok(Self::Tls),
+            "doq" | "quic" => Ok(Self::Doq),
             // `httpsjson`/`doh-json` mirror upstream's coercion of the legacy
             // JSON transport to plain HTTPS (see the enum docs above).
             "https" | "doh" | "httpsjson" | "dohjson" | "doh-json" => Ok(Self::Https),
@@ -761,6 +766,15 @@ pub(crate) fn validate_upstream_endpoints(recursion: &RecursionConfig) -> Result
                 .into(),
         ));
     }
+    // The flat list has no per-endpoint identity, so DoQ (which needs SNI and
+    // certificate verification against a hostname) is structured-only.
+    if recursion.forwarder_protocol == ForwarderProtocol::Doq && !recursion.forwarders.is_empty() {
+        return Err(Error::Config(
+            "recursion.forwarder_protocol = \"doq\" is not supported for the flat forwarders list; \
+             configure DoQ upstreams through recursion.upstream_endpoints instead"
+                .into(),
+        ));
+    }
     for endpoint in &recursion.upstream_endpoints {
         let host = endpoint.host.trim().trim_end_matches('.');
         if host.is_empty() {
@@ -781,7 +795,7 @@ pub(crate) fn validate_upstream_endpoints(recursion: &RecursionConfig) -> Result
             ));
         }
         match endpoint.protocol {
-            ForwarderProtocol::Tls | ForwarderProtocol::Https => {
+            ForwarderProtocol::Tls | ForwarderProtocol::Https | ForwarderProtocol::Doq => {
                 let server_name = endpoint
                     .sni
                     .as_deref()

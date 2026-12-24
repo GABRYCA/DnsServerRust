@@ -374,6 +374,7 @@ async fn resolve_after_builtin(
                             FwdProtocol::Tcp => ForwarderProtocol::Tcp,
                             FwdProtocol::Tls => ForwarderProtocol::Tls,
                             FwdProtocol::Https => ForwarderProtocol::Https,
+                            FwdProtocol::Doq => ForwarderProtocol::Doq,
                         };
                         let host_is_ip = target
                             .host

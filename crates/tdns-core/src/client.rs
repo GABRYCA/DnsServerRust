@@ -26,6 +26,147 @@ use crate::{
 /// 16-bit TCP length prefix).
 const MAX_DOH_BODY_BYTES: usize = 65_535;
 
+/// Build the rustls client configuration for DoQ upstreams (RFC 9250).
+///
+/// Same trust roots as DoT/DoH; ALPN offers `doq`, which a DoQ server
+/// requires. Built once per forwarder like the DoT config so a broken setup
+/// fails at startup instead of mid-query.
+pub fn doq_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    let provider = util::install_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .roots
+        .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::Config(format!(
+                "unsupported TLS versions for DoQ upstream: {error}"
+            ))
+        })?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"doq".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Send `query` over QUIC (DoQ, RFC 9250) to `upstream`, verifying the peer
+/// against `server_name`. Each query uses one bidirectional stream carrying
+/// the 2-byte length-prefixed message; the DNS ID is zeroed on the wire as
+/// the RFC requires and restored for validation. There is never a plaintext
+/// fallback.
+pub async fn exchange_doq(
+    query: &Message,
+    upstream: SocketAddr,
+    server_name: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    budget: Duration,
+    strict_case: bool,
+) -> Result<Message> {
+    let server_name = server_name.trim().trim_end_matches('.').to_owned();
+    let deadline = Instant::now() + budget;
+
+    let bind = if upstream.is_ipv4() {
+        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let mut endpoint = quinn::Endpoint::client(bind).map_err(|error| {
+        Error::Upstream(format!("cannot open QUIC socket for {upstream}: {error}"))
+    })?;
+
+    // ALPN must be set on the rustls configuration before it becomes a QUIC
+    // config (rustls asserts a QUIC cipher suite during the conversion).
+    let mut client_tls = Arc::unwrap_or_clone(Arc::clone(tls));
+    client_tls.alpn_protocols = vec![b"doq".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
+        .map_err(|error| Error::Upstream(format!("invalid QUIC TLS configuration: {error}")))?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+
+    let connecting = endpoint
+        .connect(upstream, &server_name)
+        .map_err(|error| Error::Upstream(format!("DoQ connect to {upstream} failed: {error}")))?;
+    let connection = within(
+        deadline,
+        connecting,
+        &format!("QUIC handshake with {upstream}"),
+    )
+    .await
+    .map_err(|error| {
+        Error::Upstream(format!(
+            "QUIC handshake with {upstream} as {server_name} failed: {error}"
+        ))
+    })?
+    .map_err(|error| {
+        Error::Upstream(format!(
+            "QUIC handshake with {upstream} as {server_name} failed: {error}"
+        ))
+    })?;
+
+    // RFC 9250 §4.2.1: the DNS message ID must be zero on the wire.
+    let mut wire_query = query.clone();
+    wire_query.metadata.id = 0;
+    let framed = wire::tcp_frame(&wire::encode(&wire_query)?)?;
+
+    let (mut send, mut recv) = within(
+        deadline,
+        connection.open_bi(),
+        &format!("opening DoQ stream to {upstream}"),
+    )
+    .await
+    .map_err(|error| Error::Upstream(format!("timed out opening DoQ stream: {error}")))?
+    .map_err(|error| Error::Upstream(format!("cannot open DoQ stream to {upstream}: {error}")))?;
+    within(
+        deadline,
+        send.write_all(&framed),
+        &format!("sending DoQ query to {upstream}"),
+    )
+    .await
+    .map_err(|error| Error::Upstream(format!("timed out sending DoQ query: {error}")))?
+    .map_err(|error| Error::Upstream(format!("cannot send DoQ query to {upstream}: {error}")))?;
+    send.finish()
+        .map_err(|error| Error::Upstream(format!("DoQ finish to {upstream} failed: {error}")))?;
+
+    let mut length = [0u8; 2];
+    within(
+        deadline,
+        recv.read_exact(&mut length),
+        &format!("DoQ response from {upstream}"),
+    )
+    .await
+    .map_err(|error| Error::Upstream(format!("timed out reading DoQ length: {error}")))?
+    .map_err(|error| Error::Upstream(format!("cannot read DoQ length from {upstream}: {error}")))?;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length == 0 {
+        return Err(Error::Upstream(format!(
+            "empty DoQ response from {upstream}"
+        )));
+    }
+    let mut buffer = vec![0u8; length];
+    within(
+        deadline,
+        recv.read_exact(&mut buffer),
+        &format!("DoQ response from {upstream}"),
+    )
+    .await
+    .map_err(|error| Error::Upstream(format!("timed out reading DoQ response: {error}")))?
+    .map_err(|error| {
+        Error::Upstream(format!("cannot read DoQ response from {upstream}: {error}"))
+    })?;
+
+    // Restore the ID we zeroed before validating the reply.
+    let mut response = wire::decode(&buffer)?;
+    response.metadata.id = query.metadata.id;
+    if !validate_response_with(query, &response, strict_case) {
+        return Err(Error::Upstream(format!(
+            "mismatched DoQ response from {upstream}"
+        )));
+    }
+    // Closing the endpoint drops the connection; the query is complete.
+    endpoint.close(0u32.into(), b"done");
+    Ok(response)
+}
+
 /// Send `query` over UDP, falling back to TCP when the response is truncated.
 pub async fn exchange_udp(
     query: &Message,
