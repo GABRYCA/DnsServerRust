@@ -20,27 +20,32 @@ use std::{
     time::Duration,
 };
 
+use crate::{
+    error::{Error, Result},
+    zone::ZoneData,
+};
 use aws_lc_rs::{
+    encoding::AsDer,
     rand::SystemRandom,
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair},
+    rsa::KeySize,
+    signature::{
+        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
+        Ed25519KeyPair, RsaKeyPair,
+    },
 };
 use data_encoding::BASE32_DNSSEC;
 use hickory_proto::{
     dnssec::{
         Algorithm, DnssecSigner, Nsec3HashAlgorithm, SigningKey, TBS,
-        crypto::{EcdsaSigningKey, Ed25519SigningKey},
+        crypto::{EcdsaSigningKey, Ed25519SigningKey, RsaSigningKey},
         rdata::{DNSKEY, DNSSECRData, NSEC, NSEC3, NSEC3PARAM, RRSIG, SigInput},
     },
     rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber},
 };
+use rustls_pki_types::PrivatePkcs8KeyDer;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tdns_proto::name::NameExt;
-
-use crate::{
-    error::{Error, Result},
-    zone::ZoneData,
-};
 
 /// TTL of the apex DNSKEY RRset and its RRSIG.
 pub const DNSKEY_TTL: u32 = 3600;
@@ -63,6 +68,10 @@ pub enum DnssecAlgorithm {
     Ed25519,
     /// ECDSA P-256 with SHA-256 (algorithm 13).
     EcdsaP256,
+    /// ECDSA P-384 with SHA-384 (algorithm 14).
+    EcdsaP384,
+    /// RSA/SHA-256 (algorithm 8), 2048-bit keys.
+    RsaSha256,
 }
 
 impl DnssecAlgorithm {
@@ -71,6 +80,8 @@ impl DnssecAlgorithm {
         match value.to_ascii_lowercase().as_str() {
             "ed25519" => Some(Self::Ed25519),
             "ecdsa-p256" | "ecdsa_p256" | "ecdsap256" => Some(Self::EcdsaP256),
+            "ecdsa-p384" | "ecdsa_p384" | "ecdsap384" => Some(Self::EcdsaP384),
+            "rsa-sha256" | "rsa_sha256" | "rsasha256" | "rsa" => Some(Self::RsaSha256),
             _ => None,
         }
     }
@@ -79,6 +90,8 @@ impl DnssecAlgorithm {
         match self {
             Self::Ed25519 => "ed25519",
             Self::EcdsaP256 => "ecdsa-p256",
+            Self::EcdsaP384 => "ecdsa-p384",
+            Self::RsaSha256 => "rsa-sha256",
         }
     }
 }
@@ -674,6 +687,17 @@ fn generate_pkcs8(algorithm: DnssecAlgorithm) -> Result<Vec<u8>> {
         DnssecAlgorithm::EcdsaP256 => {
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
         }
+        DnssecAlgorithm::EcdsaP384 => {
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng)
+        }
+        DnssecAlgorithm::RsaSha256 => {
+            let pair = RsaKeyPair::generate(KeySize::Rsa2048)
+                .map_err(|error| Error::zone(format!("cannot generate RSA key: {error}")))?;
+            let document = pair
+                .as_der()
+                .map_err(|error| Error::zone(format!("cannot encode RSA key: {error}")))?;
+            return Ok(document.as_ref().to_vec());
+        }
     }
     .map_err(|error| Error::zone(format!("cannot generate {algorithm} key: {error}")))?;
     Ok(document.as_ref().to_vec())
@@ -699,6 +723,21 @@ fn signer_from_pkcs8(
                 pair,
                 Algorithm::ECDSAP256SHA256,
             ))
+        }
+        DnssecAlgorithm::EcdsaP384 => {
+            let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, bytes).map_err(
+                |error| Error::zone(format!("invalid ECDSA P-384 private key: {error}")),
+            )?;
+            Box::new(EcdsaSigningKey::from_ecdsa(
+                pair,
+                Algorithm::ECDSAP384SHA384,
+            ))
+        }
+        DnssecAlgorithm::RsaSha256 => {
+            let document = PrivatePkcs8KeyDer::from(bytes);
+            let key = RsaSigningKey::from_pkcs8(&document, Algorithm::RSASHA256)
+                .map_err(|error| Error::zone(format!("invalid RSA private key: {error}")))?;
+            Box::new(key)
         }
     };
 
@@ -1460,6 +1499,85 @@ mod tests {
         assert!(overlay.nsec_at(&sub).is_some());
         // Glue below the cut is not part of the NSEC chain.
         assert!(overlay.nsec_at(&name("ns1.sub.example.com.")).is_none());
+    }
+
+    #[test]
+    fn ecdsa_p384_overlay_verifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = name("example.com.");
+        let data = zone_data(&origin, "www 300 IN A 192.0.2.1\n");
+        let keys = create_keys(dir.path(), &origin, DnssecAlgorithm::EcdsaP384).expect("keys");
+        let overlay = sign_zone(&origin, &data, &keys, NOW).expect("sign");
+        let dnskeys: Vec<DNSKEY> = overlay
+            .records_of(&origin, RecordType::DNSKEY)
+            .map(dnskey_of)
+            .collect();
+        assert!(
+            dnskeys
+                .iter()
+                .all(|key| key.algorithm() == Algorithm::ECDSAP384SHA384)
+        );
+        assert!(verify_overlay(&data, &overlay) >= 4);
+    }
+
+    #[test]
+    fn rsa_sha256_overlay_verifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = name("example.com.");
+        let data = zone_data(&origin, "www 300 IN A 192.0.2.1\n");
+        let keys = create_keys(dir.path(), &origin, DnssecAlgorithm::RsaSha256).expect("keys");
+        let overlay = sign_zone(&origin, &data, &keys, NOW).expect("sign");
+        let dnskeys: Vec<DNSKEY> = overlay
+            .records_of(&origin, RecordType::DNSKEY)
+            .map(dnskey_of)
+            .collect();
+        assert!(
+            dnskeys
+                .iter()
+                .all(|key| key.algorithm() == Algorithm::RSASHA256)
+        );
+        assert!(verify_overlay(&data, &overlay) >= 4);
+    }
+
+    #[test]
+    fn new_algorithms_roundtrip_through_disk() {
+        for algorithm in [DnssecAlgorithm::EcdsaP384, DnssecAlgorithm::RsaSha256] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let origin = name("example.com.");
+            let keys = create_keys(dir.path(), &origin, algorithm).expect("keys");
+            let loaded = load_keys(dir.path(), &origin)
+                .expect("load")
+                .expect("keys after reload");
+            assert_eq!(loaded.algorithm(), algorithm);
+            assert_eq!(loaded.ksk_keytag(), keys.ksk_keytag());
+            assert_eq!(loaded.zsk_keytag(), keys.zsk_keytag());
+            // The reloaded keys still produce a verifiable overlay.
+            let data = zone_data(&origin, "www 300 IN A 192.0.2.1\n");
+            let overlay = sign_zone(&origin, &data, &loaded, NOW).expect("sign");
+            assert!(verify_overlay(&data, &overlay) >= 4);
+        }
+    }
+
+    #[test]
+    fn algorithm_names_parse_and_normalise() {
+        for (spelling, algorithm) in [
+            ("ed25519", DnssecAlgorithm::Ed25519),
+            ("ecdsa-p256", DnssecAlgorithm::EcdsaP256),
+            ("ECDSA_P384", DnssecAlgorithm::EcdsaP384),
+            ("ecdsap384", DnssecAlgorithm::EcdsaP384),
+            ("rsa-sha256", DnssecAlgorithm::RsaSha256),
+            ("RSASHA256", DnssecAlgorithm::RsaSha256),
+        ] {
+            assert_eq!(
+                DnssecAlgorithm::parse(spelling),
+                Some(algorithm),
+                "{spelling} did not parse"
+            );
+        }
+        assert_eq!(DnssecAlgorithm::parse("rsa-sha1"), None);
+        assert_eq!(DnssecAlgorithm::parse("ecdsa-p521"), None);
+        assert_eq!(DnssecAlgorithm::EcdsaP384.as_str(), "ecdsa-p384");
+        assert_eq!(DnssecAlgorithm::RsaSha256.as_str(), "rsa-sha256");
     }
 
     #[test]

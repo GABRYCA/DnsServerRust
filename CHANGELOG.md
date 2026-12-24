@@ -8,6 +8,12 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- DNSSEC signing algorithms ECDSAP384SHA384 (14) and RSASHA256 (8), alongside
+  the existing Ed25519 (15) and ECDSAP256SHA256 (13). The algorithm is chosen
+  with `algorithm` on `POST /api/zones/{zone}/dnssec/sign` (`ed25519`,
+  `ecdsa-p256`, `ecdsa-p384`, `rsa-sha256`); RSA keys are 2048-bit. Keys are
+  generated and persisted in the same PKCS#8 layout, so existing zones keep
+  loading unchanged and a zone can be re-signed with a different algorithm.
 - DHCPINFORM (RFC 2131 §4.3.5): clients that already own an address and
   only ask for configuration parameters get an ACK carrying the scope's
   options without an address assignment or a lease time, so static-IP hosts
