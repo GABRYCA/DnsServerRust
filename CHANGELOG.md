@@ -8,6 +8,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Outbound proxy for upstream recursion traffic: `recursion.proxy` with
+  `enabled`, `url` (`http://`, `https://`, `socks5://` or `socks5h://`) and
+  optional `username`/`password` (HTTP Basic, and SOCKS5 username/password
+  auth). Plain TCP and DoT dials tunnel through HTTP `CONNECT` or SOCKS5
+  (RFC 1928/1929) before the DNS framing starts, DoH applies the same proxy
+  through the HTTP client, and the TCP retry after a truncated UDP answer is
+  tunnelled too. A configured proxy is never bypassed: a handshake,
+  authentication or refusal failure becomes an upstream error and fails over
+  to the next endpoint. DoQ cannot be tunnelled, so a proxy combined with a
+  `doq` endpoint is refused at startup rather than sent in the clear;
+  credential material stays in the dedicated fields, so URLs with embedded
+  `user:pass@` are rejected. Malformed proxy URLs fail at startup.
 - DNS-over-QUIC (RFC 9250) upstreams for `recursion.upstream_endpoints`:
   `protocol = "doq"` (default port 853) dials QUIC with ALPN `doq`,
   verifies the peer against the endpoint's `host`/`sni` with the same

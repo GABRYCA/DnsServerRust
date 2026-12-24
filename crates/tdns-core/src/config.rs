@@ -357,6 +357,21 @@ impl Config {
         // Endpoint syntax (SNI parse, path rules, list exclusivity) is
         // checked so a typo is reported at startup, not per-query.
         validate_upstream_endpoints(&self.recursion)?;
+        // A malformed proxy URL must fail at startup: the forwarder never
+        // silently bypasses a configured tunnel.
+        if self.recursion.proxy.parse()?.is_some()
+            && self
+                .recursion
+                .upstream_endpoints
+                .iter()
+                .any(|endpoint| endpoint.protocol == ForwarderProtocol::Doq)
+        {
+            return Err(Error::Config(
+                "recursion.proxy cannot tunnel DNS-over-QUIC upstreams; remove the doq endpoint \
+                 or disable the proxy"
+                    .into(),
+            ));
+        }
         if self.cache.enabled && self.cache.max_entries == 0 {
             return Err(Error::Config(
                 "cache.max_entries must be greater than zero when caching is enabled".into(),
@@ -841,6 +856,88 @@ pub(crate) fn validate_upstream_endpoints(recursion: &RecursionConfig) -> Result
     Ok(())
 }
 
+/// Outbound proxy used for encrypted upstream transports.
+///
+/// Both plain HTTP `CONNECT` and SOCKS5 tunnels are supported for TCP-based
+/// transports (TCP, DoT). DoH uses the proxy natively through the HTTP
+/// client; DoQ cannot be proxied and is refused at startup when both are
+/// configured, instead of silently bypassing the proxy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    /// Proxy URL: `http://host:port`, `https://host:port`,
+    /// `socks5://host:port` or `socks5h://host:port`.
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+/// Proxy protocol parsed from [`ProxyConfig::url`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyScheme {
+    Http,
+    Socks5,
+}
+
+impl ProxyConfig {
+    /// Parse the configured proxy, or `None` when it is disabled.
+    ///
+    /// Only the scheme and `host:port` are read; credentials come from the
+    /// dedicated fields so they never end up in logs or the URL.
+    pub fn parse(&self) -> Result<Option<(ProxyScheme, SocketAddr)>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let url = self.url.trim();
+        if url.is_empty() {
+            return Err(Error::Config(
+                "recursion.proxy.url must be set when the proxy is enabled".into(),
+            ));
+        }
+        let (scheme, rest) = if let Some(rest) = url.strip_prefix("socks5h://") {
+            (ProxyScheme::Socks5, rest)
+        } else if let Some(rest) = url.strip_prefix("socks5://") {
+            (ProxyScheme::Socks5, rest)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            (ProxyScheme::Http, rest)
+        } else if let Some(rest) = url.strip_prefix("https://") {
+            (ProxyScheme::Http, rest)
+        } else {
+            return Err(Error::Config(format!(
+                "recursion.proxy.url {url:?} must start with http://, https://, socks5:// or socks5h://"
+            )));
+        };
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if authority.is_empty() || authority.contains('@') {
+            return Err(Error::Config(format!(
+                "recursion.proxy.url {url:?} must carry host:port (put credentials in username/password)"
+            )));
+        }
+        if let Some((user, _)) = authority.split_once(':')
+            && user.parse::<std::net::IpAddr>().is_err()
+            && authority.matches(':').count() > 1
+        {
+            return Err(Error::Config(format!(
+                "recursion.proxy.url {url:?}: put credentials in username/password, not in the URL"
+            )));
+        }
+        let address = authority.parse::<SocketAddr>().map_err(|_| {
+            Error::Config(format!(
+                "recursion.proxy.url {url:?} must contain host:port (e.g. http://127.0.0.1:3128); hostnames are not resolved"
+            ))
+        })?;
+        if address.port() == 0 {
+            return Err(Error::Config(
+                "recursion.proxy.url: proxy port must not be 0".into(),
+            ));
+        }
+        Ok(Some((scheme, address)))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecursionConfig {
@@ -886,6 +983,8 @@ pub struct RecursionConfig {
     pub qname_minimisation: bool,
     /// Randomise the case of upstream query names (0x20 encoding).
     pub randomize_name: bool,
+    /// Outbound proxy for encrypted upstream transports.
+    pub proxy: ProxyConfig,
 }
 
 impl Default for RecursionConfig {
@@ -909,6 +1008,7 @@ impl Default for RecursionConfig {
             ecs_ipv6_override: None,
             qname_minimisation: true,
             randomize_name: false,
+            proxy: ProxyConfig::default(),
         }
     }
 }

@@ -57,7 +57,11 @@ struct UpstreamEndpoint {
 }
 
 impl UpstreamEndpoint {
-    fn from_socket(socket: SocketAddr, protocol: ForwarderProtocol) -> Result<Self> {
+    fn from_socket(
+        socket: SocketAddr,
+        protocol: ForwarderProtocol,
+        proxy: Option<&crate::client::Proxy>,
+    ) -> Result<Self> {
         let host = socket.ip().to_string();
         let mut endpoint = Self {
             protocol,
@@ -69,11 +73,14 @@ impl UpstreamEndpoint {
             url: None,
             https: None,
         };
-        endpoint.finish()?;
+        endpoint.finish(proxy)?;
         Ok(endpoint)
     }
 
-    fn from_config(config: &UpstreamEndpointConfig) -> Result<Self> {
+    fn from_config(
+        config: &UpstreamEndpointConfig,
+        proxy: Option<&crate::client::Proxy>,
+    ) -> Result<Self> {
         let host = config.host.trim().trim_end_matches('.').to_owned();
         let server_name = config
             .sni
@@ -95,17 +102,17 @@ impl UpstreamEndpoint {
             url: None,
             https: None,
         };
-        endpoint.finish()?;
+        endpoint.finish(proxy)?;
         Ok(endpoint)
     }
 
     /// Build the per-endpoint HTTPS client/URL when the transport is HTTPS.
-    fn finish(&mut self) -> Result<()> {
+    fn finish(&mut self, proxy: Option<&crate::client::Proxy>) -> Result<()> {
         if self.protocol != ForwarderProtocol::Https {
             return Ok(());
         }
         self.url = Some(https_url(&self.host, self.port, &self.path)?);
-        self.https = Some(https_client(&self.host, self.port, self.pinned_ip)?);
+        self.https = Some(https_client(&self.host, self.port, self.pinned_ip, proxy)?);
         Ok(())
     }
 
@@ -152,11 +159,45 @@ fn https_url(host: &str, port: u16, path: &str) -> Result<reqwest::Url> {
 /// HTTP client for one DoH endpoint: redirects disabled (a redirect would
 /// leak the query to an unconfigured origin) and, when the endpoint pins
 /// an IP, dialled there while SNI/cert verification keep using the URL
-/// host. Building fails closed at configuration time.
-fn https_client(host: &str, port: u16, pinned_ip: Option<IpAddr>) -> Result<reqwest::Client> {
+/// host. A configured outbound proxy is applied to the client itself, so
+/// DoH never bypasses the tunnel. Building fails closed at configuration
+/// time.
+fn https_client(
+    host: &str,
+    port: u16,
+    pinned_ip: Option<IpAddr>,
+    proxy: Option<&crate::client::Proxy>,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(ip) = pinned_ip {
         builder = builder.resolve_to_addrs(host, &[SocketAddr::new(ip, port)]);
+    }
+    if let Some(proxy) = proxy {
+        // `socks5h` makes the proxy resolve the target name, which is what
+        // an operator expects from a tunnel (the local resolver is never
+        // consulted for proxied hops).
+        let scheme = match proxy.scheme {
+            crate::config::ProxyScheme::Http => "http",
+            crate::config::ProxyScheme::Socks5 => "socks5h",
+        };
+        let url =
+            reqwest::Url::parse(&format!("{scheme}://{}", proxy.address)).map_err(|error| {
+                Error::Config(format!(
+                    "cannot build DNS-over-HTTPS proxy URL for {}: {error}",
+                    proxy.address
+                ))
+            })?;
+        let mut client_proxy = reqwest::Proxy::all(url).map_err(|error| {
+            Error::Config(format!(
+                "cannot configure DNS-over-HTTPS proxy {}: {error}",
+                proxy.address
+            ))
+        })?;
+        if let Some(username) = &proxy.username {
+            client_proxy =
+                client_proxy.basic_auth(username, proxy.password.as_deref().unwrap_or(""));
+        }
+        builder = builder.proxy(client_proxy);
     }
     builder.build().map_err(|error| {
         Error::Config(format!(
@@ -186,21 +227,27 @@ pub struct Forwarder {
     /// fails certificate validation).
     host_cache: HostCache,
     prefer_ipv6: bool,
+    /// Outbound proxy for every tunnellable transport.
+    proxy: Option<Arc<crate::client::Proxy>>,
 }
 
 impl Forwarder {
     pub fn new(config: &RecursionConfig) -> Result<Self> {
         crate::config::validate_upstream_endpoints(config)?;
+        // A malformed proxy URL fails at startup, and every transport that
+        // can be tunnelled is tunnelled — nothing silently bypasses it.
+        let proxy = crate::client::Proxy::from_config(&config.proxy)?;
         let mut endpoints: Vec<UpstreamEndpoint> = Vec::new();
         if !config.upstream_endpoints.is_empty() {
             for endpoint in &config.upstream_endpoints {
-                endpoints.push(UpstreamEndpoint::from_config(endpoint)?);
+                endpoints.push(UpstreamEndpoint::from_config(endpoint, proxy.as_ref())?);
             }
         } else {
             for socket in &config.forwarders {
                 endpoints.push(UpstreamEndpoint::from_socket(
                     *socket,
                     config.forwarder_protocol,
+                    proxy.as_ref(),
                 )?);
             }
         }
@@ -245,6 +292,7 @@ impl Forwarder {
             doq_tls,
             host_cache: Arc::new(Mutex::new(HashMap::new())),
             prefer_ipv6: config.prefer_ipv6,
+            proxy: proxy.map(Arc::new),
         })
     }
 
@@ -331,22 +379,19 @@ impl Forwarder {
 
     async fn query_one(&self, query: &Message, endpoint: &UpstreamEndpoint) -> Result<Message> {
         let strict = self.randomize_name;
+        let proxy = self.proxy.as_deref();
         match endpoint.protocol {
             ForwarderProtocol::Udp => {
                 let upstream = self.dial_addr(endpoint).await?;
-                if strict {
-                    crate::client::exchange_udp_strict_case(query, upstream, self.timeout).await
-                } else {
-                    crate::client::exchange_udp(query, upstream, self.timeout).await
-                }
+                // The datagram itself cannot be tunnelled, but its TCP
+                // fallback (truncated answers) must not bypass the proxy.
+                crate::client::exchange_udp_proxied(query, upstream, self.timeout, strict, proxy)
+                    .await
             }
             ForwarderProtocol::Tcp => {
                 let upstream = self.dial_addr(endpoint).await?;
-                if strict {
-                    crate::client::exchange_tcp_strict_case(query, upstream, self.timeout).await
-                } else {
-                    crate::client::exchange_tcp(query, upstream, self.timeout).await
-                }
+                crate::client::exchange_tcp_proxied(query, upstream, self.timeout, strict, proxy)
+                    .await
             }
             ForwarderProtocol::Tls => {
                 let upstream = self.dial_addr(endpoint).await?;
@@ -358,6 +403,7 @@ impl Forwarder {
                     tls,
                     self.timeout,
                     strict,
+                    proxy,
                 )
                 .await
             }
@@ -587,7 +633,7 @@ mod tests {
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, UdpSocket},
+        net::{TcpListener, TcpStream, UdpSocket},
         task::JoinHandle,
     };
 
@@ -1055,6 +1101,156 @@ mod tests {
         }
     }
 
+    fn proxied_config(mut base: RecursionConfig, url: String) -> RecursionConfig {
+        base.proxy = crate::config::ProxyConfig {
+            enabled: true,
+            url,
+            username: None,
+            password: None,
+        };
+        base
+    }
+
+    /// Legacy flat forwarder list spoken to over TCP.
+    fn tcp_config(upstream: SocketAddr, timeout_ms: u64) -> RecursionConfig {
+        RecursionConfig {
+            forwarder_protocol: ForwarderProtocol::Tcp,
+            ..config(vec![upstream], timeout_ms)
+        }
+    }
+
+    /// One-shot TCP DNS stub: answers the first framed query.
+    async fn spawn_tcp() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (address, spawn_tcp_on(listener))
+    }
+
+    /// One-shot TCP DNS stub on an already-bound listener (used when the
+    /// UDP and TCP legs must share a port).
+    fn spawn_tcp_on(listener: TcpListener) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut length = [0u8; 2];
+            if stream.read_exact(&mut length).await.is_err() {
+                return;
+            }
+            let mut buffer = vec![0u8; usize::from(u16::from_be_bytes(length))];
+            if stream.read_exact(&mut buffer).await.is_err() {
+                return;
+            }
+            let Ok(query) = wire::decode(&buffer) else {
+                return;
+            };
+            let framed = wire::tcp_frame(&wire::encode(&answer_for(&query)).unwrap()).unwrap();
+            let _ = stream.write_all(&framed).await;
+        })
+    }
+
+    /// One-shot HTTP `CONNECT` proxy stub: accepts only `expected` as the
+    /// tunnel authority, otherwise answers 403 without dialling anything.
+    async fn spawn_connect_proxy(expected: SocketAddr) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            // Read the head one byte at a time so no tunnel data is swallowed.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if client.read_exact(&mut byte).await.is_err() {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_string();
+            let request = head.lines().next().unwrap_or_default().to_string();
+            if request != format!("CONNECT {expected} HTTP/1.1") {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+                return;
+            }
+            let Ok(mut upstream) = TcpStream::connect(expected).await else {
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                return;
+            };
+            let _ = client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (address, task)
+    }
+
+    /// One-shot SOCKS5 proxy stub (no auth): relays one tunnel to the
+    /// IPv4/IPv6 target the client requests.
+    async fn spawn_socks5_proxy() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let mut greeting = [0u8; 2];
+            if client.read_exact(&mut greeting).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; usize::from(greeting[1])];
+            if client.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            // Pick "no authentication required".
+            if client.write_all(&[0x05, 0x00]).await.is_err() {
+                return;
+            }
+            let mut request = [0u8; 4];
+            if client.read_exact(&mut request).await.is_err() {
+                return;
+            }
+            let ip = match request[3] {
+                0x01 => {
+                    let mut octets = [0u8; 4];
+                    if client.read_exact(&mut octets).await.is_err() {
+                        return;
+                    }
+                    IpAddr::from(octets)
+                }
+                0x04 => {
+                    let mut octets = [0u8; 16];
+                    if client.read_exact(&mut octets).await.is_err() {
+                        return;
+                    }
+                    IpAddr::from(octets)
+                }
+                _ => return,
+            };
+            let mut port = [0u8; 2];
+            if client.read_exact(&mut port).await.is_err() {
+                return;
+            }
+            let target = SocketAddr::new(ip, u16::from_be_bytes(port));
+            let Ok(mut upstream) = TcpStream::connect(target).await else {
+                let _ = client
+                    .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return;
+            };
+            // Success reply with a zeroed IPv4 bound address.
+            if client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (address, task)
+    }
+
     #[tokio::test]
     async fn resolves_via_dot_with_pinned_ip() {
         crate::util::install_crypto_provider();
@@ -1406,5 +1602,146 @@ mod tests {
         let parsed: RecursionConfig =
             toml::from_str("forwarder_protocol = \"httpsJson\"\n").unwrap();
         assert_eq!(parsed.forwarder_protocol, ForwarderProtocol::Https);
+    }
+
+    #[tokio::test]
+    async fn tcp_upstream_goes_through_http_connect_proxy() {
+        let (upstream, upstream_task) = spawn_tcp().await;
+        let (proxy, proxy_task) = spawn_connect_proxy(upstream).await;
+        let config = proxied_config(tcp_config(upstream, 5000), format!("http://{proxy}"));
+        let forwarder = Forwarder::new(&config).unwrap();
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        upstream_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_upstream_goes_through_socks5_proxy() {
+        let (upstream, upstream_task) = spawn_tcp().await;
+        let (proxy, proxy_task) = spawn_socks5_proxy().await;
+        let config = proxied_config(tcp_config(upstream, 5000), format!("socks5://{proxy}"));
+        let forwarder = Forwarder::new(&config).unwrap();
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        upstream_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dot_upstream_goes_through_http_connect_proxy() {
+        crate::util::install_crypto_provider();
+        let (acceptor, pem) = test_tls_server(&["localhost"]);
+        let (port, dot_task) = spawn_dot(acceptor).await;
+        let target: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let (proxy, proxy_task) = spawn_connect_proxy(target).await;
+        let config = proxied_config(
+            endpoints_config(vec![endpoint(
+                ForwarderProtocol::Tls,
+                "localhost",
+                Some("127.0.0.1".parse().unwrap()),
+                port,
+            )]),
+            format!("http://{proxy}"),
+        );
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        forwarder.tls = Some(test_tls_client_config(&pem));
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        dot_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dot_upstream_goes_through_socks5_proxy() {
+        crate::util::install_crypto_provider();
+        let (acceptor, pem) = test_tls_server(&["localhost"]);
+        let (port, dot_task) = spawn_dot(acceptor).await;
+        let (proxy, proxy_task) = spawn_socks5_proxy().await;
+        let config = proxied_config(
+            endpoints_config(vec![endpoint(
+                ForwarderProtocol::Tls,
+                "localhost",
+                Some("127.0.0.1".parse().unwrap()),
+                port,
+            )]),
+            format!("socks5://{proxy}"),
+        );
+        let mut forwarder = Forwarder::new(&config).unwrap();
+        forwarder.tls = Some(test_tls_client_config(&pem));
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        dot_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_truncation_fallback_is_proxied() {
+        // The UDP answer is truncated, so the TCP retry must be tunnelled:
+        // the proxy is the only route to a working TCP upstream. UDP and TCP
+        // share the address, as a real DNS server does.
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(address).await.unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            let (received, peer) = udp.recv_from(&mut buffer).await.unwrap();
+            let query = wire::decode(&buffer[..received]).unwrap();
+            let mut response = answer_for(&query);
+            response.metadata.truncation = true;
+            response.answers.clear();
+            let _ = udp.send_to(&wire::encode(&response).unwrap(), peer).await;
+        });
+        let upstream_task = spawn_tcp_on(tcp);
+        let (proxy, proxy_task) = spawn_connect_proxy(address).await;
+        let config = proxied_config(config(vec![address], 5000), format!("http://{proxy}"));
+        let forwarder = Forwarder::new(&config).unwrap();
+        let response = forwarder.resolve(&client_query()).await.unwrap();
+        assert_eq!(response.answers.len(), 1);
+        udp_task.abort();
+        upstream_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_proxy_refusal_is_an_upstream_error() {
+        // The proxy is reachable but refuses the tunnel: the failure must
+        // surface as an upstream error, never a silent direct connection.
+        let (upstream, upstream_task) = spawn_tcp().await;
+        let (proxy, proxy_task) = spawn_connect_proxy("203.0.113.9:53".parse().unwrap()).await;
+        let config = proxied_config(tcp_config(upstream, 1500), format!("http://{proxy}"));
+        let forwarder = Forwarder::new(&config).unwrap();
+        let error = forwarder.resolve(&client_query()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("403") || error.to_string().contains("refused"),
+            "unexpected error: {error}"
+        );
+        upstream_task.abort();
+        proxy_task.abort();
+    }
+
+    #[test]
+    fn proxy_config_is_rejected_when_malformed() {
+        let mut base = RecursionConfig {
+            proxy: crate::config::ProxyConfig {
+                enabled: true,
+                url: "ftp://127.0.0.1:3128".into(),
+                username: None,
+                password: None,
+            },
+            ..RecursionConfig::default()
+        };
+        assert!(base.proxy.parse().is_err());
+
+        base.proxy.url = "http://127.0.0.1:0".into();
+        assert!(base.proxy.parse().is_err());
+
+        base.proxy.url = "http://user:secret@127.0.0.1:3128".into();
+        assert!(base.proxy.parse().is_err());
+
+        base.proxy.url = "http://127.0.0.1:3128".into();
+        assert!(base.proxy.parse().unwrap().is_some());
+        base.proxy.enabled = false;
+        assert!(base.proxy.parse().unwrap().is_none());
     }
 }

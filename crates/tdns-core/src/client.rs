@@ -18,6 +18,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
+    config::{ProxyConfig, ProxyScheme},
     error::{Error, Result},
     util,
 };
@@ -173,7 +174,18 @@ pub async fn exchange_udp(
     upstream: SocketAddr,
     budget: Duration,
 ) -> Result<Message> {
-    exchange_udp_with(query, upstream, budget, false).await
+    exchange_udp_with(query, upstream, budget, false, None).await
+}
+
+/// Like [`exchange_udp`], but any TCP fallback goes through `proxy`.
+pub async fn exchange_udp_proxied(
+    query: &Message,
+    upstream: SocketAddr,
+    budget: Duration,
+    strict_case: bool,
+    proxy: Option<&Proxy>,
+) -> Result<Message> {
+    exchange_udp_with(query, upstream, budget, strict_case, proxy).await
 }
 
 /// Like [`exchange_udp`], but the response question must echo the query name
@@ -183,7 +195,7 @@ pub async fn exchange_udp_strict_case(
     upstream: SocketAddr,
     budget: Duration,
 ) -> Result<Message> {
-    exchange_udp_with(query, upstream, budget, true).await
+    exchange_udp_with(query, upstream, budget, true, None).await
 }
 
 async fn exchange_udp_with(
@@ -191,6 +203,7 @@ async fn exchange_udp_with(
     upstream: SocketAddr,
     budget: Duration,
     strict_case: bool,
+    proxy: Option<&Proxy>,
 ) -> Result<Message> {
     let bind: SocketAddr = if upstream.is_ipv4() {
         "0.0.0.0:0".parse().expect("valid bind address")
@@ -215,13 +228,13 @@ async fn exchange_udp_with(
         if received == buffer.len() {
             // The datagram filled the buffer and may have been truncated by
             // the kernel; retry over TCP rather than silently dropping it.
-            return exchange_tcp_with(query, upstream, budget, strict_case).await;
+            return exchange_tcp_with(query, upstream, budget, strict_case, proxy).await;
         }
         if let Ok(response) = wire::decode(&buffer[..received])
             && validate_response_with(query, &response, strict_case)
         {
             if response.metadata.truncation {
-                return exchange_tcp_with(query, upstream, budget, strict_case).await;
+                return exchange_tcp_with(query, upstream, budget, strict_case, proxy).await;
             }
             return Ok(response);
         }
@@ -235,7 +248,7 @@ pub async fn exchange_tcp(
     upstream: SocketAddr,
     budget: Duration,
 ) -> Result<Message> {
-    exchange_tcp_with(query, upstream, budget, false).await
+    exchange_tcp_with(query, upstream, budget, false, None).await
 }
 
 /// Like [`exchange_tcp`], with the 0x20 case check on the echoed question.
@@ -244,7 +257,18 @@ pub async fn exchange_tcp_strict_case(
     upstream: SocketAddr,
     budget: Duration,
 ) -> Result<Message> {
-    exchange_tcp_with(query, upstream, budget, true).await
+    exchange_tcp_with(query, upstream, budget, true, None).await
+}
+
+/// Like [`exchange_tcp_strict_case`], routed through `proxy` when configured.
+pub async fn exchange_tcp_proxied(
+    query: &Message,
+    upstream: SocketAddr,
+    budget: Duration,
+    strict_case: bool,
+    proxy: Option<&Proxy>,
+) -> Result<Message> {
+    exchange_tcp_with(query, upstream, budget, strict_case, proxy).await
 }
 
 async fn exchange_tcp_with(
@@ -252,15 +276,10 @@ async fn exchange_tcp_with(
     upstream: SocketAddr,
     budget: Duration,
     strict_case: bool,
+    proxy: Option<&Proxy>,
 ) -> Result<Message> {
     let deadline = Instant::now() + budget;
-    let mut stream = within(
-        deadline,
-        TcpStream::connect(upstream),
-        &format!("connecting to {upstream}"),
-    )
-    .await??;
-    stream.set_nodelay(true)?;
+    let mut stream = dial_tcp(deadline, upstream, proxy).await?;
     exchange_streamed(
         &mut stream,
         query,
@@ -269,6 +288,218 @@ async fn exchange_tcp_with(
         &format!("TCP query to {upstream}"),
     )
     .await
+}
+
+/// Where proxied upstream connections are sent.
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    pub scheme: ProxyScheme,
+    pub address: SocketAddr,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl Proxy {
+    /// Build the runtime proxy from configuration, or `None` when disabled.
+    pub fn from_config(config: &ProxyConfig) -> Result<Option<Self>> {
+        let Some((scheme, address)) = config.parse()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            scheme,
+            address,
+            username: config.username.clone(),
+            password: config.password.clone(),
+        }))
+    }
+}
+
+/// Connect to `target`, optionally through `proxy`.
+///
+/// A configured proxy is never bypassed: any handshake or authentication
+/// failure is an upstream error, so a query is not silently sent in the
+/// clear when the tunnel is expected.
+async fn dial_tcp(
+    deadline: Instant,
+    target: SocketAddr,
+    proxy: Option<&Proxy>,
+) -> Result<TcpStream> {
+    let Some(proxy) = proxy else {
+        let stream = within(
+            deadline,
+            TcpStream::connect(target),
+            &format!("connecting to {target}"),
+        )
+        .await??;
+        stream.set_nodelay(true)?;
+        return Ok(stream);
+    };
+    let mut stream = within(
+        deadline,
+        TcpStream::connect(proxy.address),
+        &format!("connecting to proxy {}", proxy.address),
+    )
+    .await??;
+    stream.set_nodelay(true)?;
+    match proxy.scheme {
+        ProxyScheme::Http => http_connect(deadline, &mut stream, proxy, target).await?,
+        ProxyScheme::Socks5 => socks5_connect(deadline, &mut stream, proxy, target).await?,
+    }
+    Ok(stream)
+}
+
+/// HTTP `CONNECT` tunnel (RFC 9110 §9.3.6) with optional Basic auth.
+async fn http_connect(
+    deadline: Instant,
+    stream: &mut TcpStream,
+    proxy: &Proxy,
+    target: SocketAddr,
+) -> Result<()> {
+    use base64::Engine;
+    let authority = target.to_string();
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if let Some(username) = &proxy.username {
+        let password = proxy.password.as_deref().unwrap_or("");
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(format!("{username}:{password}").as_bytes());
+        request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    request.push_str("\r\n");
+    let what = format!("CONNECT {authority} through proxy {}", proxy.address);
+    within(deadline, stream.write_all(request.as_bytes()), &what).await??;
+    within(deadline, stream.flush(), &what).await??;
+
+    // Read the response head without buffering past it: the tunnel data
+    // follows immediately.
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 8 * 1024 {
+            return Err(Error::Upstream(format!(
+                "{what}: proxy response head is too large"
+            )));
+        }
+        within(deadline, stream.read_exact(&mut byte), &what).await??;
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let status = head.lines().next().unwrap_or_default();
+    let code = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err(Error::Upstream(format!(
+            "{what}: proxy refused the tunnel ({status})"
+        )));
+    }
+    Ok(())
+}
+
+/// SOCKS5 `CONNECT` (RFC 1928) with optional username/password auth
+/// (RFC 1929).
+async fn socks5_connect(
+    deadline: Instant,
+    stream: &mut TcpStream,
+    proxy: &Proxy,
+    target: SocketAddr,
+) -> Result<()> {
+    let what = format!("SOCKS5 tunnel to {target} via {}", proxy.address);
+    let has_credentials = proxy.username.is_some();
+    let greeting: &[u8] = if has_credentials {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    within(deadline, stream.write_all(greeting), &what).await??;
+    let mut choice = [0u8; 2];
+    within(deadline, stream.read_exact(&mut choice), &what).await??;
+    if choice[0] != 0x05 {
+        return Err(Error::Upstream(format!("{what}: proxy is not SOCKS5")));
+    }
+    match choice[1] {
+        0x00 => {}
+        0x02 => {
+            let username = proxy.username.as_deref().unwrap_or("");
+            let password = proxy.password.as_deref().unwrap_or("");
+            if username.len() > 255 || password.len() > 255 {
+                return Err(Error::Upstream(format!(
+                    "{what}: SOCKS5 credentials are too long"
+                )));
+            }
+            let mut auth = vec![0x01, username.len() as u8];
+            auth.extend_from_slice(username.as_bytes());
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password.as_bytes());
+            within(deadline, stream.write_all(&auth), &what).await??;
+            let mut reply = [0u8; 2];
+            within(deadline, stream.read_exact(&mut reply), &what).await??;
+            if reply[1] != 0x00 {
+                return Err(Error::Upstream(format!(
+                    "{what}: SOCKS5 authentication failed"
+                )));
+            }
+        }
+        0xFF => {
+            return Err(Error::Upstream(format!(
+                "{what}: proxy accepted none of the offered auth methods"
+            )));
+        }
+        other => {
+            return Err(Error::Upstream(format!(
+                "{what}: proxy selected unsupported auth method {other:#04x}"
+            )));
+        }
+    }
+
+    let mut request = vec![0x05, 0x01, 0x00];
+    match target.ip() {
+        std::net::IpAddr::V4(ip) => {
+            request.push(0x01);
+            request.extend_from_slice(&ip.octets());
+        }
+        std::net::IpAddr::V6(ip) => {
+            request.push(0x04);
+            request.extend_from_slice(&ip.octets());
+        }
+    }
+    request.extend_from_slice(&target.port().to_be_bytes());
+    within(deadline, stream.write_all(&request), &what).await??;
+
+    let mut reply = [0u8; 4];
+    within(deadline, stream.read_exact(&mut reply), &what).await??;
+    if reply[1] != 0x00 {
+        return Err(Error::Upstream(format!(
+            "{what}: SOCKS5 connect failed with code {:#04x}",
+            reply[1]
+        )));
+    }
+    // Consume the bound address the proxy reports before tunnel data.
+    match reply[3] {
+        0x01 => {
+            let mut rest = [0u8; 4 + 2];
+            within(deadline, stream.read_exact(&mut rest), &what).await??;
+        }
+        0x04 => {
+            let mut rest = [0u8; 16 + 2];
+            within(deadline, stream.read_exact(&mut rest), &what).await??;
+        }
+        0x03 => {
+            let mut length = [0u8; 1];
+            within(deadline, stream.read_exact(&mut length), &what).await??;
+            let mut rest = vec![0u8; usize::from(length[0]) + 2];
+            within(deadline, stream.read_exact(&mut rest), &what).await??;
+        }
+        other => {
+            return Err(Error::Upstream(format!(
+                "{what}: unsupported SOCKS5 address type {other:#04x}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Write `query` length-prefixed over `stream` and read one framed
@@ -346,6 +577,9 @@ pub fn tls_client_config() -> Result<Arc<rustls::ClientConfig>> {
 /// Send `query` over TLS (DoT) to `upstream`, verifying the peer against
 /// `server_name` (a DNS name or IP literal). Certificate, handshake and
 /// timeout failures are errors — there is never a plaintext downgrade.
+/// When `proxy` is set the TCP connection is tunnelled through it; TLS
+/// still runs end to end with the upstream.
+#[allow(clippy::too_many_arguments)]
 pub async fn exchange_tls(
     query: &Message,
     upstream: SocketAddr,
@@ -353,6 +587,7 @@ pub async fn exchange_tls(
     tls: &Arc<rustls::ClientConfig>,
     budget: Duration,
     strict_case: bool,
+    proxy: Option<&Proxy>,
 ) -> Result<Message> {
     let name = rustls::pki_types::ServerName::try_from(
         server_name.trim().trim_end_matches('.').to_owned(),
@@ -363,12 +598,7 @@ pub async fn exchange_tls(
         ))
     })?;
     let deadline = Instant::now() + budget;
-    let stream = within(
-        deadline,
-        TcpStream::connect(upstream),
-        &format!("connecting to {upstream}"),
-    )
-    .await??;
+    let stream = dial_tcp(deadline, upstream, proxy).await?;
     let connector = TlsConnector::from(Arc::clone(tls));
     let mut stream = within(
         deadline,

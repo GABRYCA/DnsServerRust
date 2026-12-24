@@ -24,7 +24,7 @@ libloading = "0.8.9"
 moka = { version = "0.12.16", features = ["future"] }
 quinn = { workspace = true }
 rand = "0.10.5"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "socks"] }
 rustls = { workspace = true }
 rustls-pki-types = "1.16.0"
 serde = { version = "1.0.230", features = ["derive"] }
