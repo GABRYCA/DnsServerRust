@@ -109,6 +109,11 @@ pub fn router(state: ApiState) -> Router {
             "/api/zones/{zone}/dnssec/unsigned",
             post(zones::dnssec_unsigned),
         )
+        .route("/api/zones/{zone}/enable", post(zones::enable))
+        .route("/api/zones/{zone}/disable", post(zones::disable))
+        .route("/api/zones/{zone}/resync", post(zones::resync))
+        .route("/api/zones/{zone}/clone", post(zones::clone))
+        .route("/api/zones/{zone}/convert", post(zones::convert))
         .route("/api/cache/flush", post(admin::flush_cache))
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))

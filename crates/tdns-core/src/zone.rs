@@ -2498,6 +2498,212 @@ impl ZoneStore {
         Ok(true)
     }
 
+    /// Enable or disable a zone.
+    ///
+    /// The flag lives in the zone's metadata sidecar, so it survives restarts
+    /// (`reload_dir` skips disabled zones). Disabling takes the zone out of
+    /// service immediately; enabling re-reads it from disk and puts it back.
+    pub fn set_disabled(&self, name: &Name, disabled: bool) -> Result<ZoneInfo> {
+        let name = name.canonical();
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        let existing = self
+            .zones
+            .read()
+            .map_err(|_| Error::zone("zone map lock poisoned"))?
+            .get(&name)
+            .cloned();
+        let file = match &existing {
+            Some(zone) => zone.file().to_path_buf(),
+            None => self.zone_path(&name),
+        };
+        if existing.is_none() && !file.exists() {
+            return Err(Error::zone(format!("zone {name} not found")));
+        }
+        let mut meta = match &existing {
+            Some(zone) => zone.meta().clone(),
+            None => read_zone_meta(&file)?.unwrap_or_default(),
+        };
+        meta.disabled = disabled;
+        write_zone_meta(&file, &meta)?;
+
+        if disabled {
+            self.zones
+                .write()
+                .map_err(|_| Error::zone("zone map lock poisoned"))?
+                .remove(&name);
+            // The handle is gone; report the persisted state.
+            return Ok(ZoneInfo {
+                name,
+                kind: meta.kind,
+                record_count: 0,
+                serial: 0,
+                file,
+                dnssec_status: "disabled".into(),
+            });
+        }
+
+        let text = fs::read_to_string(&file)?;
+        let zone = Zone::from_text(None, &text, Some(file.clone()), file.clone(), meta)?;
+        let info = zone.info();
+        self.resign_loaded(&zone);
+        self.attach_notify(&zone);
+        self.zones
+            .write()
+            .map_err(|_| Error::zone("zone map lock poisoned"))?
+            .insert(name, Arc::new(zone));
+        Ok(info)
+    }
+
+    /// Copy `source` into a new zone `target`: same kind and TSIG policy, all
+    /// records with owner names and in-zone targets re-rooted at `target`.
+    ///
+    /// DNSSEC material is deliberately not copied (signatures are origin
+    /// specific); a clone of a signed zone is unsigned until it is signed.
+    pub fn clone_zone(&self, source: &Name, target: &Name) -> Result<ZoneInfo> {
+        let source_name = source.canonical();
+        let target_name = target.canonical();
+        if source_name == target_name {
+            return Err(Error::zone(
+                "a zone cannot be cloned onto its own name".to_string(),
+            ));
+        }
+        if self.find_zone(&target_name).is_some() {
+            return Err(Error::zone(format!("zone {target_name} already exists")));
+        }
+        let zone = self
+            .find_zone(&source_name)
+            .ok_or_else(|| Error::zone(format!("zone {source_name} not found")))?;
+        let options = ZoneCreateOptions {
+            kind: zone.kind().clone(),
+            xfr_tsig_keys: zone.meta().xfr_tsig_keys.clone(),
+        };
+        let records: Vec<Record> = zone
+            .records()
+            .into_iter()
+            .filter_map(|record| retarget_record(&record, &source_name, &target_name))
+            .collect();
+        // Secondary/stub/forwarder clones keep their kind but start empty (the
+        // copy of a transferred zone is only a starting point); primary clones
+        // receive the record set.
+        let info = self.create_with_options(&target_name, options)?;
+        if info.kind.is_primary() && !records.is_empty() {
+            // APP and DNSSEC records are zone/keys specific; skip them, and
+            // drop the source SOA: the new zone already has its own apex SOA.
+            let records: Vec<Record> = records
+                .into_iter()
+                .filter(|record| {
+                    !is_app_type(record.record_type())
+                        && !matches!(
+                            record.record_type(),
+                            RecordType::SOA
+                                | RecordType::RRSIG
+                                | RecordType::NSEC
+                                | RecordType::NSEC3
+                        )
+                })
+                .collect();
+            self.add_records(&target_name, &records)?;
+        }
+        self.find_zone(&target_name)
+            .map(|zone| zone.info())
+            .ok_or_else(|| Error::zone(format!("zone {target_name} disappeared after cloning")))
+    }
+
+    /// Change a zone's kind.
+    ///
+    /// Converting *to* primary keeps whatever records the zone already holds
+    /// (that is how a transferred secondary is promoted). Converting *away*
+    /// from primary discards the authoritative record set, so it only happens
+    /// when `force` is set and the zone carries no records beyond its apex
+    /// SOA/NS pair.
+    pub fn convert(&self, name: &Name, kind: ZoneKind, force: bool) -> Result<ZoneInfo> {
+        let name = name.canonical();
+        if let ZoneKind::Secondary { primaries, .. } | ZoneKind::Stub { primaries } = &kind
+            && primaries.is_empty()
+        {
+            return Err(Error::zone(format!(
+                "zone {name}: at least one primary server is required"
+            )));
+        }
+        if let ZoneKind::Forwarder { targets } = &kind
+            && targets.is_empty()
+        {
+            return Err(Error::zone(format!(
+                "zone {name}: at least one forwarder target is required"
+            )));
+        }
+        let zone = self
+            .find_zone(&name)
+            .ok_or_else(|| Error::zone(format!("zone {name} not found")))?;
+        if *zone.kind() == kind {
+            return Ok(zone.info());
+        }
+        if !kind.is_primary() && !force {
+            let extra = zone
+                .records()
+                .iter()
+                .filter(|record| {
+                    !(record.name.canonical() == name
+                        && matches!(
+                            record.record_type(),
+                            RecordType::SOA | RecordType::NS | RecordType::RRSIG
+                        ))
+                })
+                .count();
+            if extra > 0 {
+                return Err(Error::zone(format!(
+                    "converting zone {name} to {} discards {extra} record(s); repeat with force to confirm",
+                    kind.as_str()
+                )));
+            }
+        }
+        // A converted primary keeps its records; the others start empty and
+        // are filled by their sources.
+        let to_primary = kind.is_primary();
+        let records: Vec<Record> = if to_primary {
+            zone.records()
+        } else {
+            Vec::new()
+        };
+        let has_soa = records.iter().any(|record| {
+            record.record_type() == RecordType::SOA && record.name.canonical() == name
+        });
+        let mut meta = zone.meta().clone();
+        meta.kind = kind;
+        let file = zone.file().to_path_buf();
+        write_zone_meta(&file, &meta)?;
+        let new_zone = if to_primary && !has_soa {
+            // A zone that was never transferred (an empty secondary or a
+            // stub) has no apex SOA to carry over. Promote it with the same
+            // fresh SOA/NS template zone creation uses, so the result is a
+            // valid, immediately editable primary zone.
+            let serial = unix_serial();
+            let text = format!(
+                "$ORIGIN {name}\n$TTL {ttl}\n@ IN SOA {ns} hostmaster.{name} {serial} 3600 600 604800 300\n@ IN NS {ns}\n",
+                ttl = self.default_ttl,
+                ns = self.default_ns,
+            );
+            Zone::from_text(Some(&name), &text, Some(file.clone()), file.clone(), meta)?
+        } else {
+            Zone::from_records(name.clone(), meta, file.clone(), records)?
+        };
+        // Persist whatever the zone now holds so a restart sees the same state.
+        if new_zone.kind().is_primary() {
+            new_zone.save(&new_zone.data.load_full())?;
+            self.resign_loaded(&new_zone);
+        }
+        self.attach_notify(&new_zone);
+        let info = new_zone.info();
+        self.zones
+            .write()
+            .map_err(|_| Error::zone("zone map lock poisoned"))?
+            .insert(name, Arc::new(new_zone));
+        Ok(info)
+    }
+
     pub fn delete(&self, name: &Name) -> Result<bool> {
         let name = name.canonical();
         let _admin = self
@@ -3173,6 +3379,70 @@ fn extract_dnssec_markers(text: &str) -> Vec<Record> {
         .collect()
 }
 
+/// Re-root `name` from `source` onto `target` when it lies inside the source
+/// origin: `www.src.example.` becomes `www.tgt.example.`. Out-of-zone names
+/// are returned unchanged (an external NS or MX target must keep pointing
+/// where it pointed).
+fn retarget_name(name: &Name, source: &Name, target: &Name) -> Name {
+    if !name.is_subdomain_of(source) {
+        return name.clone();
+    }
+    let source_labels = source.iter().count();
+    let name_labels = name.iter().count();
+    if name_labels < source_labels {
+        return name.clone();
+    }
+    let mut labels: Vec<Vec<u8>> = name
+        .iter()
+        .take(name_labels - source_labels)
+        .map(<[u8]>::to_vec)
+        .collect();
+    labels.extend(target.iter().map(<[u8]>::to_vec));
+    Name::from_labels(labels).unwrap_or_else(|_| name.clone())
+}
+
+/// Copy one record into a cloned zone: the owner name and every in-zone name
+/// in its data are re-rooted from `source` to `target`.
+fn retarget_record(record: &Record, source: &Name, target: &Name) -> Option<Record> {
+    let owner = retarget_name(&record.name, source, target);
+    let ttl = record.ttl;
+    Some(match &record.data {
+        RData::SOA(soa) => tdns_proto::record::soa(
+            owner,
+            ttl,
+            retarget_name(&soa.mname, source, target),
+            retarget_name(&soa.rname, source, target),
+            soa.serial,
+            u32::try_from(soa.refresh).unwrap_or(0),
+            u32::try_from(soa.retry).unwrap_or(0),
+            u32::try_from(soa.expire).unwrap_or(0),
+            soa.minimum,
+        ),
+        RData::NS(ns) => tdns_proto::record::ns(owner, ttl, retarget_name(&ns.0, source, target)),
+        RData::CNAME(cname) => {
+            tdns_proto::record::cname(owner, ttl, retarget_name(&cname.0, source, target))
+        }
+        RData::PTR(ptr) => {
+            tdns_proto::record::ptr(owner, ttl, retarget_name(&ptr.0, source, target))
+        }
+        RData::MX(mx) => tdns_proto::record::mx(
+            owner,
+            ttl,
+            mx.preference,
+            retarget_name(&mx.exchange, source, target),
+        ),
+        RData::SRV(srv) => tdns_proto::record::srv(
+            owner,
+            ttl,
+            srv.priority,
+            srv.weight,
+            srv.port,
+            retarget_name(&srv.target, source, target),
+        ),
+        _ => Record::from_rdata(owner, ttl, record.data.clone()),
+    })
+}
+
 fn render_zone_text(origin: &Name, data: &ZoneData) -> String {
     let mut out = String::new();
     out.push_str("; Managed by TechnitiumDNSRust. Edits are overwritten.\n");
@@ -3337,6 +3607,197 @@ ns1.sub IN A 192.0.2.40
 
     fn types(records: &[Record]) -> Vec<RecordType> {
         records.iter().map(|record| record.record_type()).collect()
+    }
+
+    #[test]
+    fn enable_disable_toggles_zone_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.10".parse().unwrap()),
+            )
+            .unwrap();
+
+        // Disabling removes it from service immediately.
+        store.set_disabled(&origin, true).unwrap();
+        assert!(store.find_zone(&origin).is_none());
+        assert!(
+            store
+                .query(&name("www.example.com."), RecordType::A, false)
+                .is_none()
+        );
+
+        // The flag is persisted, so a restart keeps it down.
+        let meta: ZoneMeta = serde_json::from_str(
+            &fs::read_to_string(store.zone_path(&origin).with_extension("meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(meta.disabled);
+
+        // Enabling reloads it from disk with its records intact.
+        let info = store.set_disabled(&origin, false).unwrap();
+        assert_eq!(info.record_count, 3); // SOA, NS, www A
+        let answer = store
+            .query(&name("www.example.com."), RecordType::A, false)
+            .unwrap();
+        assert_eq!(answer.answers.len(), 1);
+
+        // Unknown zones are refused.
+        assert!(store.set_disabled(&name("missing.example."), true).is_err());
+    }
+
+    #[test]
+    fn clone_re_roots_owner_names_and_in_zone_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = name("example.com.");
+        let target = name("copy.example.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&source).unwrap();
+        store
+            .add_record(
+                &source,
+                rr::a(name("www.example.com."), 60, "192.0.2.10".parse().unwrap()),
+            )
+            .unwrap();
+        store
+            .add_record(
+                &source,
+                rr::cname(name("alias.example.com."), 60, name("www.example.com.")),
+            )
+            .unwrap();
+        // An out-of-zone MX target must keep pointing at its own domain.
+        store
+            .add_record(
+                &source,
+                rr::mx(name("example.com."), 60, 10, name("mail.elsewhere.test.")),
+            )
+            .unwrap();
+
+        let info = store.clone_zone(&source, &target).unwrap();
+        assert_eq!(info.kind, ZoneKind::Primary);
+        assert!(info.record_count >= 5);
+
+        // Owners are re-rooted into the clone.
+        let answer = store
+            .query(&name("www.copy.example."), RecordType::A, false)
+            .unwrap();
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(answer.answers[0].name, name("www.copy.example."));
+        // The source zone did not change.
+        assert_eq!(
+            store
+                .query(&name("www.example.com."), RecordType::A, false)
+                .unwrap()
+                .answers
+                .len(),
+            1
+        );
+
+        // In-zone CNAME targets move with the zone...
+        let cname = store
+            .query(&name("alias.copy.example."), RecordType::A, false)
+            .unwrap();
+        assert!(
+            cname
+                .answers
+                .iter()
+                .any(|record| record.record_type() == RecordType::CNAME)
+        );
+        // ...while out-of-zone MX exchanges stay put.
+        let mx = store
+            .query(&name("copy.example."), RecordType::MX, false)
+            .unwrap();
+        let exchange = mx
+            .answers
+            .iter()
+            .find_map(|record| match &record.data {
+                RData::MX(mx) => Some(mx.exchange.clone()),
+                _ => None,
+            })
+            .expect("MX record");
+        assert_eq!(exchange, name("mail.elsewhere.test."));
+
+        // Cloning onto an existing zone or onto itself is refused.
+        assert!(store.clone_zone(&source, &target).is_err());
+        assert!(store.clone_zone(&source, &source).is_err());
+        assert!(
+            store
+                .clone_zone(&name("nope.example."), &name("x.example."))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn convert_keeps_records_towards_primary_and_guards_away_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = name("example.com.");
+        let store = ZoneStore::new(dir.path().to_path_buf(), 300, name("dns-server."));
+        store.create(&origin).unwrap();
+        store
+            .add_record(
+                &origin,
+                rr::a(name("www.example.com."), 60, "192.0.2.10".parse().unwrap()),
+            )
+            .unwrap();
+
+        // Converting away from primary would drop the A record: refused
+        // unless forced.
+        let secondary = ZoneKind::Secondary {
+            primaries: vec!["192.0.2.1:53".parse().unwrap()],
+            tsig_key: None,
+        };
+        let error = store
+            .convert(&origin, secondary.clone(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("force"), "unexpected error: {error}");
+        // Nothing changed: the zone is still primary with its record.
+        assert!(store.find_zone(&origin).unwrap().kind().is_primary());
+        assert_eq!(
+            store
+                .query(&name("www.example.com."), RecordType::A, false)
+                .unwrap()
+                .answers
+                .len(),
+            1
+        );
+
+        // Forced conversion drops the data and switches the kind.
+        let info = store.convert(&origin, secondary.clone(), true).unwrap();
+        assert!(info.kind.is_secondary());
+        // A secondary without a transfer answers nothing: either no zone
+        // answer at all or an inactive answer with no records.
+        let gone = store.query(&name("www.example.com."), RecordType::A, false);
+        assert!(
+            gone.is_none_or(|answer| answer.answers.is_empty()),
+            "records survived conversion away from primary"
+        );
+
+        // Converting back to primary keeps whatever the zone holds.
+        store.convert(&origin, ZoneKind::Primary, false).unwrap();
+        assert!(store.find_zone(&origin).unwrap().kind().is_primary());
+
+        // Kinds that need servers reject empty lists.
+        assert!(
+            store
+                .convert(&origin, ZoneKind::Stub { primaries: vec![] }, true)
+                .is_err()
+        );
+        assert!(
+            store
+                .convert(&origin, ZoneKind::Forwarder { targets: vec![] }, true)
+                .is_err()
+        );
+        // Unknown zones are refused.
+        assert!(
+            store
+                .convert(&name("missing.example."), ZoneKind::Primary, true)
+                .is_err()
+        );
     }
 
     #[test]

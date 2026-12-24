@@ -8,6 +8,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Zone lifecycle operations: `POST /api/zones/{zone}/disable` and `.../enable`
+  persist the zone's `disabled` flag and take it in or out of service
+  immediately (a disabled zone also stays down across restarts), while
+  `.../resync` wakes a secondary or stub zone's refresher for an immediate
+  SOA check instead of waiting for its timer.
+- `POST /api/zones/{zone}/clone` copies a zone to a new origin, re-rooting
+  owner names and in-zone CNAME/NS/MX/SRV/PTR targets while leaving
+  out-of-zone targets untouched; DNSSEC and APP records are deliberately not
+  copied because they are origin specific.
+- `POST /api/zones/{zone}/convert` changes a zone's kind. Converting to
+  primary keeps the current records (a transferred secondary becomes an
+  editable primary, and a recordless zone gets a fresh apex SOA/NS), while
+  converting away from primary discards records only when `force: true` is
+  set.
 - DHCP classless static routes (option 121, RFC 3442): every scope accepts a
   `static_routes` list of `{ destination, subnet_mask, router }` entries, the
   mask must be a contiguous prefix (rejected at startup otherwise) and the

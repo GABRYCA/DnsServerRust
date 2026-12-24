@@ -302,6 +302,149 @@ pub async fn create(
     Ok(Json(ZoneSummary::from_info(&info)))
 }
 
+/// `POST /api/zones/{zone}/enable` - put a disabled zone back in service.
+pub async fn enable(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<ZoneSummary>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    let info = state.control().zones().set_disabled(&name, false)?;
+    // Secondary/stub zones should start refreshing right away.
+    state.control().trigger_zone_refresh(&name);
+    Ok(Json(ZoneSummary::from_info(&info)))
+}
+
+/// `POST /api/zones/{zone}/disable` - take a zone out of service.
+///
+/// The flag is persisted in the zone's metadata sidecar, so the zone also
+/// stays down across restarts.
+pub async fn disable(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<ZoneSummary>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    let info = state.control().zones().set_disabled(&name, true)?;
+    Ok(Json(ZoneSummary::from_info(&info)))
+}
+
+/// `POST /api/zones/{zone}/resync` - force an immediate SOA check / transfer
+/// of a secondary or stub zone instead of waiting for its timer.
+pub async fn resync(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    let kind = state
+        .control()
+        .zones()
+        .find_zone(&name)
+        .map(|zone| zone.kind().as_str())
+        .ok_or_else(|| ApiError::not_found(format!("zone {name} not found")))?;
+    if !matches!(kind, "secondary" | "stub") {
+        return Err(ApiError::bad_request(format!(
+            "zone {name} is a {kind} zone; only secondary or stub zones refresh from servers"
+        )));
+    }
+    state.control().trigger_zone_refresh(&name);
+    Ok(Json(
+        json!({ "status": "ok", "zone": name.to_string(), "kind": kind }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloneZone {
+    /// Origin of the new zone, e.g. `copy.example.com`.
+    target: String,
+}
+
+/// `POST /api/zones/{zone}/clone` - copy the zone to a new origin.
+pub async fn clone(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+    ApiJson(body): ApiJson<CloneZone>,
+) -> Result<Json<ZoneSummary>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    require_zone(
+        &principal,
+        Section::Zones,
+        Permissions::MODIFY,
+        &body.target,
+    )?;
+    let source = parse_name(&zone)?;
+    let target = parse_name(&body.target)?;
+    let info = state.control().zones().clone_zone(&source, &target)?;
+    state.control().trigger_zone_refresh(&target);
+    Ok(Json(ZoneSummary::from_info(&info)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConvertZone {
+    /// New kind: `primary`, `secondary`, `stub` or `forwarder`.
+    kind: String,
+    #[serde(default)]
+    primaries: Vec<String>,
+    #[serde(default)]
+    tsig_key: Option<String>,
+    #[serde(default)]
+    forwarder_targets: Vec<ForwarderTargetBody>,
+    #[serde(default)]
+    xfr_tsig_keys: Vec<String>,
+    /// Confirm discarding records when converting away from primary.
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /api/zones/{zone}/convert` - change the zone's kind.
+///
+/// Converting to primary keeps the current records (a transferred secondary
+/// becomes an editable primary). Converting away from primary drops them, so
+/// it needs `force: true` once the zone carries more than its apex SOA/NS.
+pub async fn convert(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(zone): Path<String>,
+    ApiJson(body): ApiJson<ConvertZone>,
+) -> Result<Json<ZoneSummary>, ApiError> {
+    require_zone(&principal, Section::Zones, Permissions::MODIFY, &zone)?;
+    let name = parse_name(&zone)?;
+    // Reuse the create-zone parsing so both endpoints reject the same shapes.
+    let create_body = CreateZone {
+        name: zone.clone(),
+        kind: Some(body.kind),
+        primaries: body.primaries,
+        tsig_key: body.tsig_key,
+        forwarder_targets: body.forwarder_targets,
+        xfr_tsig_keys: body.xfr_tsig_keys,
+    };
+    let options = zone_create_options(&state, &create_body)?;
+    let changed = {
+        let zones = state.control().zones();
+        let current = zones
+            .find_zone(&name)
+            .ok_or_else(|| ApiError::not_found(format!("zone {name} not found")))?;
+        current.kind() != &options.kind
+    };
+    if !changed {
+        return Err(ApiError::bad_request(format!(
+            "zone {name} is already a {} zone",
+            options.kind.as_str()
+        )));
+    }
+    let info = state
+        .control()
+        .zones()
+        .convert(&name, options.kind, body.force)?;
+    state.control().trigger_zone_refresh(&name);
+    Ok(Json(ZoneSummary::from_info(&info)))
+}
+
 /// `GET /api/zones/{zone}` - zone metadata plus its records.
 pub async fn detail(
     State(state): State<ApiState>,
