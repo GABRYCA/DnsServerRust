@@ -8,6 +8,21 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Runtime settings API: `POST /api/settings` accepts a settings patch (or a
+  whole effective-settings document) and applies everything a running server
+  can change — recursion mode/ACLs/forwarders, AXFR and dynamic-update ACLs,
+  TSIG keys, cache bounds and block-list settings — atomically through the
+  runtime overlay, so a rejected value changes nothing. Operations are gated
+  on the Settings section with MODIFY. Fields that need a restart are named
+  in `restartRequired` rather than silently ignored, and a redacted TSIG key
+  sent back unchanged keeps its stored secret.
+- Settings backup and restore: `GET /api/settings/backup` returns a
+  downloadable `tdns-settings-backup-v1` document with secrets redacted, and
+  `POST /api/settings/restore` validates it with the same checks the server
+  runs at startup, applies the live sections immediately and reports which
+  sections take effect on the next start. Redacted or blank secrets (TSIG
+  keys, LDAP bind password, SSO client secret, cluster token) keep their
+  current values, so restoring a backup cannot wipe credentials.
 - Zone lifecycle operations: `POST /api/zones/{zone}/disable` and `.../enable`
   persist the zone's `disabled` flag and take it in or out of service
   immediately (a disabled zone also stays down across restarts), while

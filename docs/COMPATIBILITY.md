@@ -25,6 +25,7 @@ Status values:
 | AXFR / IXFR zone transfers | Implemented |
 | DNSSEC signing and validation | Implemented (signing: NSEC + NSEC3) |
 | HTTP API, DoH, web console | Implemented |
+| Runtime settings API, config backup/restore | Implemented | `POST /api/settings` applies the live sections (recursion/forwarders, AXFR and dynamic-update ACLs, TSIG keys, cache, block-list) atomically via the runtime overlay, gated on the Settings section; startup-only keys are reported in `restartRequired` instead of being silently dropped. `GET /api/settings/backup` returns a schema-tagged, redacted document and `POST /api/settings/restore` validates it with `Config::validate`, keeps the stored value of any redacted/blank secret (TSIG keys, LDAP/SSO secrets, cluster token) and reports which sections need a restart. Gap vs upstream: restart-only sections are not persisted to the config file, so they must be edited in the TOML to survive a restart. |
 | Encrypted transports (DoT, DoQ, DoH3) | Implemented |
 | Secondary / stub / forwarder zones, NOTIFY, TSIG | Implemented |
 | DHCP server | Implemented |

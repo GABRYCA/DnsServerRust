@@ -81,7 +81,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/logout", post(admin::logout))
         .route("/api/status", get(status::status))
         .route("/api/dashboard/stats", get(status::dashboard_stats))
-        .route("/api/settings", get(status::settings))
+        .route(
+            "/api/settings",
+            get(status::settings).post(status::update_settings),
+        )
+        .route("/api/settings/backup", get(status::settings_backup))
+        .route("/api/settings/restore", post(status::settings_restore))
         .route("/api/zones", get(zones::list).post(zones::create))
         .route(
             "/api/zones/{zone}",
