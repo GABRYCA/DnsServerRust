@@ -8,6 +8,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stats and cache persistence across restarts. `server.stats_file` (or
+  `TDNS_STATS_FILE`) stores the lifetime query counters, per-rcode, per-source
+  and per-qtype breakdowns, the QPS ring and the uptime origin in a JSON file
+  that is reloaded at startup, so dashboard stats and Prometheus counters
+  continue instead of resetting. `cache.persist = true` (env
+  `TDNS_CACHE_PERSIST`, optional `cache.persist_file`, default
+  `data/cache.json`) snapshots unexpired cache entries and cache counters
+  every 60 s and on clean shutdown, storing expiry deadlines as wall-clock
+  Unix seconds; entries are restored at startup with deadlines clamped to the
+  current `max_ttl` and serve-stale window and bounded by `max_entries`, while
+  malformed, expired or corrupt snapshots are skipped with a warning instead
+  of blocking startup. Both files are written atomically, capped in size, and
+  off by default; the settings API reports `cache.persist` changes as
+  requiring a restart.
 - Outbound proxy for upstream recursion traffic: `recursion.proxy` with
   `enabled`, `url` (`http://`, `https://`, `socks5://` or `socks5h://`) and
   optional `username`/`password` (HTTP Basic, and SOCKS5 username/password

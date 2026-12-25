@@ -172,6 +172,11 @@ fn restart_required(restored: &Config, current: &Config) -> Vec<String> {
     {
         out.push("cache.maxEntries/maxBytes".to_owned());
     }
+    if restored.cache.persist != current.cache.persist
+        || restored.cache.persist_file != current.cache.persist_file
+    {
+        out.push("cache.persist/persistFile".to_owned());
+    }
     // The recursor owns these and keeps its startup values.
     let (restored, current) = (&restored.recursion, &current.recursion);
     if restored.root_hints != current.root_hints {
@@ -262,6 +267,12 @@ pub async fn update_settings(
             .into_iter()
             .filter(|field| field.starts_with("recursion.")),
         );
+    }
+    if let Some(cache) = &patch.cache
+        && (cache.persist != current.cache.persist
+            || cache.persist_file != current.cache.persist_file)
+    {
+        restart.push("cache.persist/persistFile".to_owned());
     }
     restart.sort();
     restart.dedup();

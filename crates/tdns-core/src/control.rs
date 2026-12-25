@@ -42,7 +42,7 @@ use crate::{
     forwarder::Forwarder,
     ratelimit::RateLimiter,
     recursor::Recursor,
-    stats::Stats,
+    stats::{Stats, StatsState},
     tsig::TsigKey,
     xfr::{self, IxfrOutcome},
     zone::{Zone, ZoneKind, ZoneStore},
@@ -437,6 +437,28 @@ impl ServerControl {
             }
         }
 
+        // Query statistics survive restarts when a state file is configured.
+        // A missing, corrupt or incompatible file starts the counters cold
+        // instead of failing the boot.
+        let stats = match config.server.stats_file.as_deref() {
+            Some(path) => match StatsState::load(path) {
+                Ok(Some(state)) => {
+                    info!(
+                        path = %path.display(),
+                        total_queries = state.total_queries,
+                        "stats state loaded"
+                    );
+                    Stats::from_state(Some(&state))
+                }
+                Ok(None) => Stats::new(),
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "cannot load stats state; starting cold");
+                    Stats::new()
+                }
+            },
+            None => Stats::new(),
+        };
+
         Ok(Arc::new(Self {
             config: Arc::new(config),
             runtime: ArcSwap::from_pointee(runtime),
@@ -444,7 +466,7 @@ impl ServerControl {
             cache: Arc::new(cache),
             blocklist: Arc::new(blocklist),
             recursor,
-            stats: Arc::new(Stats::new()),
+            stats: Arc::new(stats),
             auth,
             qpm,
             refresh: Arc::new(RefreshTracker::default()),
@@ -611,9 +633,12 @@ impl ServerControl {
             .cache
             .clone()
             .unwrap_or_else(|| current.cache.clone());
-        // moka capacity is fixed at construction: keep the startup values.
+        // moka capacity and the persistence destination are fixed at
+        // construction: keep the startup values.
         cache.max_entries = current.cache.max_entries;
         cache.max_bytes = current.cache.max_bytes;
+        cache.persist = current.cache.persist;
+        cache.persist_file = current.cache.persist_file.clone();
         validate_cache(&cache)?;
 
         let blocklist = update
@@ -650,6 +675,42 @@ impl ServerControl {
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// Restore the persisted cache snapshot, when `cache.persist` is on.
+    ///
+    /// Called once at startup ([`DnsServer::bind`](crate::server::DnsServer::bind)
+    /// does this). A missing, corrupt or oversized snapshot is logged and
+    /// ignored so a damaged state file never stops the server from serving.
+    pub async fn restore_persisted_state(&self) {
+        let Some(path) = self.config.cache.persist_path() else {
+            return;
+        };
+        match self.cache.load_snapshot(&path).await {
+            Ok(0) => {}
+            Ok(entries) => info!(
+                path = %path.display(),
+                entries,
+                "cache snapshot restored"
+            ),
+            Err(error) => warn!(
+                path = %path.display(),
+                %error,
+                "cannot restore cache snapshot; starting with an empty cache"
+            ),
+        }
+    }
+
+    /// Persist the query statistics (`server.stats_file`) and the cache
+    /// snapshot (`cache.persist`) when configured. No-op otherwise.
+    pub async fn save_persisted_state(&self) -> Result<()> {
+        if let Some(path) = self.config.server.stats_file.as_deref() {
+            self.stats.state().save(path)?;
+        }
+        if let Some(path) = self.config.cache.persist_path() {
+            self.cache.save_snapshot(&path).await?;
+        }
+        Ok(())
     }
 
     /// Per-client query-per-minute limiter.

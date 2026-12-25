@@ -733,9 +733,7 @@ mod tests {
     #[tokio::test]
     async fn falls_back_to_tcp_on_truncation() {
         // UDP returns TC, TCP returns the full answer on the same port.
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(address).await.unwrap();
+        let (udp, address, tcp) = bind_udp_tcp_pair().await;
 
         let udp_task = tokio::spawn(async move {
             let mut buffer = [0u8; 4096];
@@ -1117,6 +1115,28 @@ mod tests {
             forwarder_protocol: ForwarderProtocol::Tcp,
             ..config(vec![upstream], timeout_ms)
         }
+    }
+
+    /// Bind a UDP socket and a TCP listener on the same 127.0.0.1 port.
+    ///
+    /// On Windows an ephemeral UDP port can fall inside a TCP excluded port
+    /// range (Hyper-V/WinNAT), making the TCP bind fail with
+    /// `PermissionDenied`; retry with a fresh ephemeral port instead.
+    async fn bind_udp_tcp_pair() -> (UdpSocket, SocketAddr, TcpListener) {
+        for _ in 0..32 {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = udp.local_addr().unwrap();
+            // A fresh socket: a failed bind must be retried on a new port.
+            let tcp = match std::net::TcpListener::bind(address) {
+                Ok(listener) => {
+                    listener.set_nonblocking(true).unwrap();
+                    TcpListener::from_std(listener).unwrap()
+                }
+                Err(_) => continue,
+            };
+            return (udp, address, tcp);
+        }
+        panic!("cannot bind UDP and TCP on the same loopback port");
     }
 
     /// One-shot TCP DNS stub: answers the first framed query.
@@ -1680,9 +1700,7 @@ mod tests {
         // The UDP answer is truncated, so the TCP retry must be tunnelled:
         // the proxy is the only route to a working TCP upstream. UDP and TCP
         // share the address, as a real DNS server does.
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(address).await.unwrap();
+        let (udp, address, tcp) = bind_udp_tcp_pair().await;
         let udp_task = tokio::spawn(async move {
             let mut buffer = [0u8; 4096];
             let (received, peer) = udp.recv_from(&mut buffer).await.unwrap();

@@ -1,6 +1,8 @@
 //! Lock-free query statistics and Prometheus exposition.
 
 use std::{
+    collections::BTreeMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -8,8 +10,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tdns_proto::dns::{RecordType, ResponseCode};
+
+use crate::error::{Error, Result};
+
+/// Schema version written to the persisted stats file.
+pub const STATS_STATE_SCHEMA: u32 = 1;
+
+/// Largest stats state file accepted at startup.
+const MAX_STATS_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Where a query was answered from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +212,117 @@ impl Stats {
         self.started_at.elapsed()
     }
 
+    /// Capture the counters for persistence.
+    pub fn state(&self) -> StatsState {
+        let mut by_rcode = BTreeMap::new();
+        for (index, counter) in self.rcodes.iter().enumerate() {
+            let count = counter.load(Ordering::Relaxed);
+            if count > 0 {
+                by_rcode.insert(index as u16, count);
+            }
+        }
+        let mut by_source = BTreeMap::new();
+        for source in QuerySource::ALL {
+            let count = self.sources[source.index()].load(Ordering::Relaxed);
+            if count > 0 {
+                by_source.insert(source.as_str().to_owned(), count);
+            }
+        }
+        let mut by_qtype = BTreeMap::new();
+        for (index, label) in QTYPE_LABELS.iter().enumerate() {
+            let count = self.qtypes[index].load(Ordering::Relaxed);
+            if count > 0 {
+                by_qtype.insert((*label).to_owned(), count);
+            }
+        }
+        let qps = self
+            .ring
+            .buckets
+            .iter()
+            .map(|bucket| unpack(bucket.load(Ordering::Relaxed)))
+            .filter(|(second, count)| *second > 0 && *count > 0)
+            .collect();
+        StatsState {
+            schema: STATS_STATE_SCHEMA,
+            started_unix: self.started_unix,
+            saved_unix: unix_now(),
+            total_queries: self.total.load(Ordering::Relaxed),
+            blocked_queries: self.blocked.load(Ordering::Relaxed),
+            stale_served: self.stale_served.load(Ordering::Relaxed),
+            qpm_limited: self.qpm_limited.load(Ordering::Relaxed),
+            by_rcode,
+            by_source,
+            by_qtype,
+            qps,
+        }
+    }
+
+    /// Build the runtime counters from a persisted state. A state with an
+    /// incompatible schema is ignored, starting cold.
+    pub fn from_state(state: Option<&StatsState>) -> Self {
+        let mut stats = Self::new();
+        if let Some(state) = state
+            && state.schema == STATS_STATE_SCHEMA
+        {
+            stats.restore(state);
+        }
+        stats
+    }
+
+    /// Restore counters and the uptime origin from `state`.
+    fn restore(&mut self, state: &StatsState) {
+        let now = unix_now();
+        let started_unix = if state.started_unix == 0 {
+            now
+        } else {
+            state.started_unix.min(now)
+        };
+        self.started_unix = started_unix;
+        let uptime = now.saturating_sub(started_unix);
+        self.started_at = Instant::now()
+            .checked_sub(Duration::from_secs(uptime))
+            .unwrap_or_else(Instant::now);
+        self.total.fetch_add(state.total_queries, Ordering::Relaxed);
+        self.blocked
+            .fetch_add(state.blocked_queries, Ordering::Relaxed);
+        self.stale_served
+            .fetch_add(state.stale_served, Ordering::Relaxed);
+        self.qpm_limited
+            .fetch_add(state.qpm_limited, Ordering::Relaxed);
+        for (index, count) in &state.by_rcode {
+            let index = usize::from(*index);
+            if let Some(counter) = self.rcodes.get(index) {
+                counter.fetch_add(*count, Ordering::Relaxed);
+            }
+        }
+        for (label, count) in &state.by_source {
+            if let Some(index) = QuerySource::ALL
+                .iter()
+                .position(|source| source.as_str() == label)
+            {
+                self.sources[index].fetch_add(*count, Ordering::Relaxed);
+            }
+        }
+        for (label, count) in &state.by_qtype {
+            if let Some(index) = QTYPE_LABELS
+                .iter()
+                .position(|candidate| *candidate == label)
+            {
+                self.qtypes[index].fetch_add(*count, Ordering::Relaxed);
+            }
+        }
+        for &(second, count) in &state.qps {
+            if count == 0 || second > now || now.saturating_sub(second) >= QpsRing::LEN as u64 {
+                continue;
+            }
+            let bucket = &self.ring.buckets[(second as usize) % QpsRing::LEN];
+            bucket.store(
+                pack(second, count.min(u64::from(u32::MAX))),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     pub fn snapshot(&self, cache: crate::cache::CacheStats) -> StatsSnapshot {
         let now = unix_now();
         let mut by_rcode = Vec::new();
@@ -345,6 +466,84 @@ fn rcode_label(rcode: ResponseCode) -> String {
     }
 }
 
+/// Serializable snapshot of the lifetime counters, used to carry statistics
+/// across restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatsState {
+    pub schema: u32,
+    /// Unix time the counters started accumulating.
+    pub started_unix: u64,
+    /// Unix time the snapshot was taken.
+    pub saved_unix: u64,
+    pub total_queries: u64,
+    pub blocked_queries: u64,
+    pub stale_served: u64,
+    pub qpm_limited: u64,
+    /// Raw response-code index mapped to its count.
+    pub by_rcode: BTreeMap<u16, u64>,
+    /// Answering subsystem mapped to its count.
+    pub by_source: BTreeMap<String, u64>,
+    /// Record-type label (`A`, `AAAA`, ...) mapped to its count.
+    pub by_qtype: BTreeMap<String, u64>,
+    /// Recent per-second counts `(unix_second, count)` for the QPS windows.
+    pub qps: Vec<(u64, u64)>,
+}
+
+impl StatsState {
+    /// Read a persisted state file. `Ok(None)` when the file does not exist;
+    /// an unreadable, oversized, corrupt or incompatible file is an error so
+    /// the caller can warn and start cold.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Error::Internal(format!(
+                    "cannot inspect stats file {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        if metadata.len() > MAX_STATS_STATE_BYTES {
+            return Err(Error::Internal(format!(
+                "stats file {} is too large ({} bytes)",
+                path.display(),
+                metadata.len()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            Error::Internal(format!(
+                "cannot read stats file {}: {error}",
+                path.display()
+            ))
+        })?;
+        let state: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            Error::Internal(format!("invalid stats file {}: {error}", path.display()))
+        })?;
+        if state.schema != STATS_STATE_SCHEMA {
+            return Err(Error::Internal(format!(
+                "unsupported stats file schema {} in {}",
+                state.schema,
+                path.display()
+            )));
+        }
+        Ok(Some(state))
+    }
+
+    /// Atomically write the state to `path`.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|error| Error::Internal(format!("cannot serialize stats state: {error}")))?;
+        crate::util::write_atomic(path, &bytes).map_err(|error| {
+            Error::Internal(format!(
+                "cannot write stats file {}: {error}",
+                path.display()
+            ))
+        })
+    }
+}
+
 /// Serializable dashboard snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatsSnapshot {
@@ -404,6 +603,99 @@ mod tests {
         }
         assert_eq!(ring.sum(1061, 60), 5);
         assert_eq!(ring.sum(1061, 120), 15);
+    }
+
+    #[test]
+    fn state_round_trip_restores_counters() {
+        let stats = Stats::new();
+        stats.record(QuerySource::Cache, ResponseCode::NoError, RecordType::A);
+        stats.record(
+            QuerySource::Forwarder,
+            ResponseCode::NoError,
+            RecordType::AAAA,
+        );
+        stats.record(QuerySource::Blocked, ResponseCode::NXDomain, RecordType::A);
+        stats.record_stale_served();
+        stats.record_qpm_limited();
+        let state = stats.state();
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded: StatsState = serde_json::from_str(&encoded).unwrap();
+
+        let restored = Stats::from_state(Some(&decoded));
+        let snapshot = restored.snapshot(crate::cache::CacheStats::default());
+        assert_eq!(snapshot.total_queries, 3);
+        assert_eq!(snapshot.blocked_queries, 1);
+        assert_eq!(snapshot.stale_served, 1);
+        assert_eq!(snapshot.qpm_limited, 1);
+        assert_eq!(snapshot.started_at_unix, state.started_unix);
+        assert!(
+            snapshot
+                .by_rcode
+                .iter()
+                .any(|(code, count)| code == "NXDOMAIN" && *count == 1)
+        );
+        assert!(
+            snapshot
+                .by_qtype
+                .iter()
+                .any(|(label, count)| label == "A" && *count == 2)
+        );
+        assert!(
+            snapshot
+                .by_source
+                .iter()
+                .any(|(source, count)| source == "cache" && *count == 1)
+        );
+        assert!(snapshot.qps_1m > 0.0, "ring counters restored");
+    }
+
+    #[test]
+    fn state_file_round_trip_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/stats.json");
+        assert!(StatsState::load(&path).unwrap().is_none());
+
+        let stats = Stats::new();
+        stats.record(
+            QuerySource::Authoritative,
+            ResponseCode::NoError,
+            RecordType::A,
+        );
+        stats.state().save(&path).unwrap();
+        let loaded = StatsState::load(&path).unwrap().expect("saved state");
+        assert_eq!(loaded.total_queries, 1);
+
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(StatsState::load(&path).is_err());
+
+        let mut incompatible = stats.state();
+        incompatible.schema = 999;
+        incompatible.save(&path).unwrap();
+        assert!(StatsState::load(&path).is_err());
+    }
+
+    #[test]
+    fn state_restore_ignores_bad_schema_and_unknown_buckets() {
+        let mut state = StatsState {
+            schema: STATS_STATE_SCHEMA,
+            total_queries: 5,
+            ..StatsState::default()
+        };
+        state.by_rcode.insert(9000, 4);
+        state.by_source.insert("unknown".into(), 2);
+        state.by_qtype.insert("NOPE".into(), 2);
+        state.qps.push((unix_now().saturating_sub(10_000), 5));
+        let restored = Stats::from_state(Some(&state));
+        let snapshot = restored.snapshot(Default::default());
+        assert_eq!(snapshot.total_queries, 5);
+        assert!(snapshot.by_rcode.iter().all(|(_, count)| *count != 4));
+
+        let incompatible = StatsState {
+            schema: STATS_STATE_SCHEMA + 1,
+            ..state
+        };
+        let cold = Stats::from_state(Some(&incompatible));
+        assert_eq!(cold.snapshot(Default::default()).total_queries, 0);
     }
 
     #[test]

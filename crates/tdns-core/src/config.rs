@@ -136,6 +136,15 @@ impl Config {
         if let Some(value) = env_str("TDNS_CACHE_PREFETCH") {
             self.cache.prefetch_enabled = parse_value(&value, "TDNS_CACHE_PREFETCH")?;
         }
+        if let Some(value) = env_str("TDNS_CACHE_PERSIST") {
+            self.cache.persist = parse_value(&value, "TDNS_CACHE_PERSIST")?;
+        }
+        if let Some(value) = env_str("TDNS_CACHE_PERSIST_FILE") {
+            self.cache.persist_file = Some(PathBuf::from(value));
+        }
+        if let Some(value) = env_str("TDNS_STATS_FILE") {
+            self.server.stats_file = Some(PathBuf::from(value));
+        }
         if let Some(value) = env_str("TDNS_QPM_ENABLED") {
             self.server.qpm_enabled = parse_value(&value, "TDNS_QPM_ENABLED")?;
         }
@@ -402,6 +411,22 @@ impl Config {
                 "cache.serve_stale_max_wait_ms must not exceed 10000".into(),
             ));
         }
+        if self
+            .cache
+            .persist_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::Config("cache.persist_file must not be empty".into()));
+        }
+        if self
+            .server
+            .stats_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::Config("server.stats_file must not be empty".into()));
+        }
         if !(1..=60).contains(&self.server.qpm_sample_minutes) {
             return Err(Error::Config(
                 "server.qpm_sample_minutes must be between 1 and 60".into(),
@@ -483,6 +508,10 @@ pub struct ServerConfig {
     pub qpm_bypass: Vec<String>,
     /// Averaging window for QPM limits, in minutes.
     pub qpm_sample_minutes: u32,
+    /// File where lifetime query statistics are persisted across restarts.
+    /// `None` disables stats persistence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats_file: Option<PathBuf>,
 }
 
 /// One query-per-minute limit tuple.
@@ -519,6 +548,7 @@ impl Default for ServerConfig {
             qpm_limits: Vec::new(),
             qpm_bypass: Vec::new(),
             qpm_sample_minutes: 5,
+            stats_file: None,
         }
     }
 }
@@ -1043,6 +1073,31 @@ pub struct CacheConfig {
     pub prefetch_eligibility_secs: u64,
     /// Prefetch once the remaining TTL drops to this value. `0` disables it.
     pub prefetch_trigger_secs: u64,
+    /// Persist unexpired cache entries (and cache counters) to
+    /// `persist_file` across restarts.
+    pub persist: bool,
+    /// File used for the cache snapshot when `persist` is enabled; `None`
+    /// selects `data/cache.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persist_file: Option<PathBuf>,
+}
+
+/// Default cache snapshot location when `cache.persist` is on and no file is
+/// configured.
+pub const DEFAULT_CACHE_PERSIST_FILE: &str = "data/cache.json";
+
+impl CacheConfig {
+    /// Where the cache snapshot is stored, or `None` when persistence is off.
+    pub fn persist_path(&self) -> Option<PathBuf> {
+        if !self.persist {
+            return None;
+        }
+        Some(
+            self.persist_file
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_PERSIST_FILE)),
+        )
+    }
 }
 
 impl Default for CacheConfig {
@@ -1062,6 +1117,8 @@ impl Default for CacheConfig {
             prefetch_enabled: true,
             prefetch_eligibility_secs: 2,
             prefetch_trigger_secs: 9,
+            persist: false,
+            persist_file: None,
         }
     }
 }
@@ -2274,6 +2331,27 @@ mod tests {
         assert!(config.cache.prefetch_enabled);
         assert_eq!(config.cache.prefetch_eligibility_secs, 2);
         assert_eq!(config.cache.prefetch_trigger_secs, 9);
+        assert!(!config.cache.persist);
+        assert!(config.cache.persist_path().is_none());
+
+        let mut config = Config::default();
+        config.cache.persist = true;
+        assert_eq!(
+            config.cache.persist_path().unwrap(),
+            PathBuf::from("data/cache.json")
+        );
+        config.cache.persist_file = Some(PathBuf::from("snap/cache.json"));
+        assert_eq!(
+            config.cache.persist_path().unwrap(),
+            PathBuf::from("snap/cache.json")
+        );
+        config.cache.persist_file = Some(PathBuf::new());
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        assert!(config.server.stats_file.is_none());
+        config.server.stats_file = Some(PathBuf::new());
+        assert!(config.validate().is_err());
 
         let mut config = Config::default();
         config.cache.serve_stale_ttl_secs = 604_801;

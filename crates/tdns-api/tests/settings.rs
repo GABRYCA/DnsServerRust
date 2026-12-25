@@ -341,3 +341,32 @@ async fn settings_restore_validates_schema_and_flags_restart_fields() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn settings_cache_persistence_change_requires_restart() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(
+                Method::POST,
+                "/api/settings",
+                json!({ "cache": { "persist": true, "persist_file": "state/cache.json" } }),
+            ),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let value = body_json(&body);
+    assert!(
+        value["restartRequired"]
+            .as_array()
+            .expect("restartRequired array")
+            .iter()
+            .any(|field| field == "cache.persist/persistFile"),
+        "{value}"
+    );
+    // The running cache keeps the startup persistence settings.
+    assert!(!server.control.cache().config().persist);
+    assert!(server.control.cache().config().persist_file.is_none());
+}

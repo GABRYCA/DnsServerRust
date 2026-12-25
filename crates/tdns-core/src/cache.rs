@@ -1,14 +1,16 @@
 //! Concurrent DNS response cache with per-entry TTL aging.
 
 use std::{
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use arc_swap::ArcSwap;
+use base64::Engine;
 use tokio::time::Instant;
 
 use hickory_proto::rr::rdata::opt::ClientSubnet;
@@ -18,9 +20,109 @@ use tdns_proto::{
     dns::{DNSClass, Message, Name, RData, RecordType, ResponseCode},
     message::{RequestView, age_message},
     name::NameExt,
+    wire,
 };
 
-use crate::{config::CacheConfig, dnssec_validate::SecurityStatus};
+use crate::{
+    config::CacheConfig,
+    dnssec_validate::SecurityStatus,
+    error::{Error, Result},
+};
+
+/// Schema version of the persisted cache snapshot.
+const CACHE_SNAPSHOT_SCHEMA: u32 = 1;
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn security_label(status: SecurityStatus) -> &'static str {
+    match status {
+        SecurityStatus::Secure => "secure",
+        SecurityStatus::Insecure => "insecure",
+        SecurityStatus::Bogus => "bogus",
+    }
+}
+
+fn parse_security(value: &str) -> Option<SecurityStatus> {
+    match value {
+        "secure" => Some(SecurityStatus::Secure),
+        "insecure" => Some(SecurityStatus::Insecure),
+        "bogus" => Some(SecurityStatus::Bogus),
+        _ => None,
+    }
+}
+
+/// Wall-clock unix second for a monotonic instant, relative to `now`.
+fn instant_to_unix(now_unix: u64, now: Instant, at: Instant) -> u64 {
+    if at >= now {
+        now_unix.saturating_add(at.duration_since(now).as_secs())
+    } else {
+        now_unix.saturating_sub(now.duration_since(at).as_secs())
+    }
+}
+
+/// Monotonic instant for a persisted wall-clock unix second.
+fn unix_to_instant(now_unix: u64, now: Instant, at_unix: u64) -> Instant {
+    if at_unix >= now_unix {
+        now + Duration::from_secs(at_unix - now_unix)
+    } else {
+        now.checked_sub(Duration::from_secs(now_unix - at_unix))
+            .unwrap_or(now)
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedEcs {
+    address: String,
+    source_prefix: u8,
+    scope_prefix: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedEntry {
+    name: String,
+    qtype: u16,
+    qclass: u16,
+    #[serde(default)]
+    dnssec_ok: bool,
+    #[serde(default)]
+    checking_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ecs: Option<PersistedEcs>,
+    /// `secure`, `insecure` or `bogus`.
+    #[serde(default = "default_security_label")]
+    security: String,
+    /// Base64 of the cached response in DNS wire format.
+    message: String,
+    inserted_unix: u64,
+    expires_unix: u64,
+    stale_until_unix: u64,
+    original_ttl_secs: u64,
+}
+
+fn default_security_label() -> String {
+    "insecure".to_owned()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheSnapshot {
+    schema: u32,
+    #[serde(default)]
+    saved_unix: u64,
+    #[serde(default)]
+    hits: u64,
+    #[serde(default)]
+    misses: u64,
+    #[serde(default)]
+    inserts: u64,
+    #[serde(default)]
+    entries: Vec<PersistedEntry>,
+}
 
 /// Cache key: one entry per question plus the DNSSEC-relevant request flags
 /// and the EDNS Client Subnet derived for the querying peer (RFC 7871: a
@@ -108,12 +210,15 @@ impl DnsCache {
     /// built cache), so they are kept from construction; every other field
     /// (enabled, TTL bounds, serve-stale, prefetch) applies to the next
     /// lookup/insert. Entries already stored keep the expiry they were
-    /// inserted with.
+    /// inserted with. Persistence settings are also startup-only: the
+    /// periodic snapshot task is wired from the startup configuration.
     pub fn reconfigure(&self, config: CacheConfig) {
         let current = self.config.load();
         let mut next = config;
         next.max_entries = current.max_entries;
         next.max_bytes = current.max_bytes;
+        next.persist = current.persist;
+        next.persist_file = current.persist_file.clone();
         self.config.store(Arc::new(next));
     }
 
@@ -339,6 +444,195 @@ impl DnsCache {
     pub async fn flush(&self) {
         self.inner.invalidate_all();
         self.inner.run_pending_tasks().await;
+    }
+
+    /// Write the counters and unexpired entries to `path` as a JSON snapshot.
+    ///
+    /// Deadlines are stored as wall-clock unix seconds so they survive a
+    /// restart. Entries inside the serve-stale window are kept so stale
+    /// answers remain available after a restart. Returns the entries written.
+    pub async fn save_snapshot(&self, path: &Path) -> Result<usize> {
+        self.inner.run_pending_tasks().await;
+        let now = Instant::now();
+        let now_unix = unix_now();
+        let mut entries = Vec::new();
+        for (key, entry) in self.inner.iter() {
+            if entry.stale_until <= now {
+                continue;
+            }
+            let Ok(encoded) = wire::encode(&entry.message) else {
+                continue;
+            };
+            let inserted_unix =
+                now_unix.saturating_sub(now.saturating_duration_since(entry.inserted).as_secs());
+            entries.push(PersistedEntry {
+                name: key.name.to_string(),
+                qtype: u16::from(key.qtype),
+                qclass: u16::from(key.qclass),
+                dnssec_ok: key.dnssec_ok,
+                checking_disabled: key.checking_disabled,
+                ecs: key.ecs.map(|ecs| PersistedEcs {
+                    address: ecs.addr().to_string(),
+                    source_prefix: ecs.source_prefix(),
+                    scope_prefix: ecs.scope_prefix(),
+                }),
+                security: security_label(entry.security).to_owned(),
+                message: base64::engine::general_purpose::STANDARD.encode(encoded),
+                inserted_unix,
+                expires_unix: instant_to_unix(now_unix, now, entry.expires),
+                stale_until_unix: instant_to_unix(now_unix, now, entry.stale_until),
+                original_ttl_secs: entry.original_ttl_secs,
+            });
+        }
+        let count = entries.len();
+        let snapshot = CacheSnapshot {
+            schema: CACHE_SNAPSHOT_SCHEMA,
+            saved_unix: now_unix,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            inserts: self.inserts.load(Ordering::Relaxed),
+            entries,
+        };
+        let bytes = serde_json::to_vec(&snapshot)
+            .map_err(|error| Error::Cache(format!("cannot serialize cache snapshot: {error}")))?;
+        crate::util::write_atomic(path, &bytes).map_err(|error| {
+            Error::Cache(format!(
+                "cannot write cache snapshot {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(count)
+    }
+
+    /// Restore entries and counters from a snapshot written by
+    /// [`save_snapshot`](Self::save_snapshot).
+    ///
+    /// A missing file restores nothing. Entries already past their
+    /// serve-stale deadline, malformed entries, entries that are no longer
+    /// cacheable and entries beyond the configured `max_entries` are
+    /// skipped. Deadlines are clamped to the current `max_ttl` and
+    /// serve-stale window, so a lowered limit applies after a restart too.
+    pub async fn load_snapshot(&self, path: &Path) -> Result<usize> {
+        let config = self.config.load_full();
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => {
+                return Err(Error::Cache(format!(
+                    "cannot inspect cache snapshot {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        // A tampered or oversized snapshot must not be allowed to allocate
+        // unbounded memory at startup.
+        let max_file = config.max_bytes.saturating_mul(4).max(4 * 1024 * 1024);
+        if metadata.len() > max_file {
+            return Err(Error::Cache(format!(
+                "cache snapshot {} is too large ({} bytes)",
+                path.display(),
+                metadata.len()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            Error::Cache(format!(
+                "cannot read cache snapshot {}: {error}",
+                path.display()
+            ))
+        })?;
+        let snapshot: CacheSnapshot = serde_json::from_slice(&bytes).map_err(|error| {
+            Error::Cache(format!(
+                "invalid cache snapshot {}: {error}",
+                path.display()
+            ))
+        })?;
+        if snapshot.schema != CACHE_SNAPSHOT_SCHEMA {
+            return Err(Error::Cache(format!(
+                "unsupported cache snapshot schema {} in {}",
+                snapshot.schema,
+                path.display()
+            )));
+        }
+        self.hits.fetch_add(snapshot.hits, Ordering::Relaxed);
+        self.misses.fetch_add(snapshot.misses, Ordering::Relaxed);
+        self.inserts.fetch_add(snapshot.inserts, Ordering::Relaxed);
+        if !config.enabled {
+            return Ok(0);
+        }
+        let now = Instant::now();
+        let now_unix = unix_now();
+        let max_entries = usize::try_from(config.max_entries).unwrap_or(usize::MAX);
+        let max_ttl = u64::from(config.max_ttl);
+        let max_stale = if config.serve_stale {
+            config.serve_stale_ttl_secs
+        } else {
+            0
+        };
+        let mut restored = 0usize;
+        for item in snapshot.entries {
+            if restored >= max_entries {
+                break;
+            }
+            if item.stale_until_unix <= now_unix {
+                continue;
+            }
+            let Some(security) = parse_security(&item.security) else {
+                continue;
+            };
+            let Ok(name) = Name::from_ascii(&item.name) else {
+                continue;
+            };
+            let Ok(wire_bytes) =
+                base64::engine::general_purpose::STANDARD.decode(item.message.as_bytes())
+            else {
+                continue;
+            };
+            let Ok(message) = wire::decode(&wire_bytes) else {
+                continue;
+            };
+            if !Self::is_cacheable(&message) {
+                continue;
+            }
+            let ecs = match item.ecs {
+                Some(ecs) => {
+                    let Ok(address) = ecs.address.parse() else {
+                        continue;
+                    };
+                    Some(ClientSubnet::new(
+                        address,
+                        ecs.source_prefix,
+                        ecs.scope_prefix,
+                    ))
+                }
+                None => None,
+            };
+            let expires_unix = item.expires_unix.min(now_unix.saturating_add(max_ttl));
+            let stale_cap = expires_unix.max(now_unix).saturating_add(max_stale);
+            let stale_until_unix = item.stale_until_unix.min(stale_cap);
+            if stale_until_unix <= now_unix {
+                continue;
+            }
+            let inserted_unix = item.inserted_unix.min(now_unix);
+            let key = CacheKey {
+                name: name.canonical(),
+                qtype: RecordType::from(item.qtype),
+                qclass: DNSClass::from(item.qclass),
+                dnssec_ok: item.dnssec_ok,
+                checking_disabled: item.checking_disabled,
+                ecs,
+            };
+            let entry = CacheEntry {
+                message,
+                security,
+                inserted: unix_to_instant(now_unix, now, inserted_unix),
+                expires: unix_to_instant(now_unix, now, expires_unix),
+                stale_until: unix_to_instant(now_unix, now, stale_until_unix),
+                original_ttl_secs: item.original_ttl_secs,
+            };
+            self.inner.insert(key, Arc::new(entry)).await;
+            restored += 1;
+        }
+        Ok(restored)
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -850,5 +1144,126 @@ mod tests {
         // New inserts are not retained for serve-stale any more.
         tokio::time::advance(Duration::from_secs(121)).await;
         assert!(cache.get_stale(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_round_trip_restores_entries_and_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/cache.json");
+        let cache = DnsCache::new(config());
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, true));
+        cache
+            .insert(
+                key.clone(),
+                &positive("example.com.", 300),
+                SecurityStatus::Secure,
+            )
+            .await;
+        assert!(cache.get(&key).await.is_some());
+        assert!(
+            cache
+                .get(&DnsCache::key_for(&request(
+                    "missing.example.",
+                    RecordType::A,
+                    false
+                )))
+                .await
+                .is_none()
+        );
+        let written = cache.save_snapshot(&path).await.unwrap();
+        assert_eq!(written, 1);
+
+        let restored = DnsCache::new(config());
+        let loaded = restored.load_snapshot(&path).await.unwrap();
+        assert_eq!(loaded, 1);
+        let (message, security) = restored.get(&key).await.expect("restored hit");
+        assert_eq!(security, SecurityStatus::Secure);
+        assert_eq!(message.answers.len(), 1);
+        let stats = restored.stats();
+        assert_eq!(stats.inserts, 1, "insert counter carried over");
+        assert_eq!(stats.hits, 2, "one persisted hit plus this lookup");
+        assert_eq!(stats.misses, 1, "miss counter carried over");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_skips_entries_past_their_serve_stale_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let cache = DnsCache::new(CacheConfig {
+            serve_stale: false,
+            ..config()
+        });
+        let key = DnsCache::key_for(&request("example.com.", RecordType::A, false));
+        cache
+            .insert(key, &positive("example.com.", 60), SecurityStatus::Insecure)
+            .await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(cache.save_snapshot(&path).await.unwrap(), 0);
+
+        let restored = DnsCache::new(config());
+        assert_eq!(restored.load_snapshot(&path).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_load_skips_bad_entries_and_reports_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let cache = DnsCache::new(config());
+        assert_eq!(cache.load_snapshot(&path).await.unwrap(), 0);
+
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(cache.load_snapshot(&path).await.is_err());
+
+        let now = unix_now();
+        let snapshot = CacheSnapshot {
+            schema: CACHE_SNAPSHOT_SCHEMA,
+            saved_unix: now,
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            entries: vec![
+                PersistedEntry {
+                    name: "example.com.".into(),
+                    qtype: 1,
+                    qclass: 1,
+                    dnssec_ok: false,
+                    checking_disabled: false,
+                    ecs: None,
+                    security: "secure".into(),
+                    message: "!!!not base64!!!".into(),
+                    inserted_unix: now,
+                    expires_unix: now + 60,
+                    stale_until_unix: now + 60,
+                    original_ttl_secs: 60,
+                },
+                PersistedEntry {
+                    name: "example.com.".into(),
+                    qtype: 1,
+                    qclass: 1,
+                    dnssec_ok: false,
+                    checking_disabled: false,
+                    ecs: None,
+                    security: "unknown-state".into(),
+                    message: String::new(),
+                    inserted_unix: now,
+                    expires_unix: now + 60,
+                    stale_until_unix: now + 60,
+                    original_ttl_secs: 60,
+                },
+            ],
+        };
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(cache.load_snapshot(&path).await.unwrap(), 0);
+
+        let wrong_schema = CacheSnapshot {
+            schema: CACHE_SNAPSHOT_SCHEMA + 1,
+            saved_unix: snapshot.saved_unix,
+            hits: snapshot.hits,
+            misses: snapshot.misses,
+            inserts: snapshot.inserts,
+            entries: snapshot.entries,
+        };
+        std::fs::write(&path, serde_json::to_vec(&wrong_schema).unwrap()).unwrap();
+        assert!(cache.load_snapshot(&path).await.is_err());
     }
 }

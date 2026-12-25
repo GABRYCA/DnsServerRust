@@ -116,6 +116,9 @@ impl DnsServer {
     /// Create the server state and bind all configured sockets.
     pub async fn bind(config: Config, auth: Arc<AuthService>) -> Result<Self> {
         let control = ServerControl::new(config, auth)?;
+        // Cache entries persisted by the previous run become available
+        // before the first query is served.
+        control.restore_persisted_state().await;
         if control.blocklist().enabled() {
             match control.reload_blocklist().await {
                 Ok(stats) => info!(

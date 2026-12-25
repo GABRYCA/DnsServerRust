@@ -1,7 +1,6 @@
 //! Shared response-sanitisation helpers.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::{collections::HashSet, io::Write, path::Path, sync::Arc};
 
 use tdns_proto::{
     dns::{Message, Name, RData, Record, RecordType},
@@ -102,6 +101,50 @@ pub fn sanitize_forwarded_response(qname: &Name, message: &mut Message) {
         matches!(record.record_type(), RecordType::A | RecordType::AAAA)
             && referenced.contains(&record.name.canonical())
     });
+}
+
+/// Write `bytes` to `path` atomically: a sibling temp file is written and
+/// flushed, then renamed over the destination. Parent directories are
+/// created when missing. On Unix the file is created with owner-only
+/// permissions because snapshots can hold DNS query history.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("state");
+    let temp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temp)?
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)?;
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
