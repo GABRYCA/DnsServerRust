@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish.workspace = true
 
 # Deliberately dependency-free and no_std: plugins and the host share only
 # this crate's plain C types.

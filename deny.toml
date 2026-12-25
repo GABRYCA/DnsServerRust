@@ -8,7 +8,15 @@ all-features = true
 [advisories]
 # RustSec advisory database (default).
 yanked = "deny"
-ignore = []
+ignore = [
+    # `rsa` 0.9 is pulled in transitively by `openidconnect` 4.1.0 (which has no
+    # release using rsa 0.10 yet) solely to verify RS256/RS384/RS512 signatures
+    # with a public key (`rsa::RsaPublicKey`). The Marvin timing side channel
+    # requires private-key operations, which this server never performs with
+    # that crate; the only private-key use is the `rsa` dev-dependency that
+    # generates test keys in tests, never in shipped code.
+    "RUSTSEC-2023-0071",
+]
 
 [licenses]
 # Licenses compatible with this GPL-3.0-or-later project. Anything not listed
@@ -43,6 +51,10 @@ unused-allowed-license = "allow"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace crates are private (never published) and depend on each other by
+# path through `workspace = true`; those path dependencies carry no version
+# requirement and must not be reported as wildcards.
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

@@ -21,6 +21,9 @@ license = "GPL-3.0-or-later"
 rust-version = "1.88"
 authors = ["TechnitiumDNSRust contributors"]
 repository = "https://github.com/GABRYCA/DnsServerRust"
+# Application workspace: none of the crates are published to crates.io, which
+# also lets cargo-deny treat the internal path dependencies as private.
+publish = false
 
 [workspace.dependencies]
 # Internal crates

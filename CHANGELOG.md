@@ -249,6 +249,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   primary's value as its authority deadline (upstream arithmetic, saturating
   deadline, runtime-only).
 
+### Fixed
+
+- `cargo deny check` passes again: the workspace crates are marked `publish = false`
+  (inherited through `[workspace.package]`) and `allow-wildcard-paths = true` lets the
+  internal path dependencies through the wildcard check, and RUSTSEC-2023-0071
+  (`rsa` 0.9 via `openidconnect`, used only for public-key signature verification)
+  is ignored with a documented rationale.
+
 ## [0.5.0] - 2026-12-23
 
 Clustering milestone completed - promotion/step-down, DNSSEC key transfer and push-based
