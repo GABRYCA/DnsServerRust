@@ -3492,6 +3492,14 @@ name = "tdns-app-abi"
 version = "0.5.0"
 
 [[package]]
+name = "tdns-app-autoptr"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+ "tdns-app-abi",
+]
+
+[[package]]
 name = "tdns-app-example"
 version = "0.5.0"
 dependencies = [

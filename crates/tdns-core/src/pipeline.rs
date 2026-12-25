@@ -1127,9 +1127,11 @@ fn build_app_message(builder: ResponseBuilder, reply: AppRecordReply) -> Message
 ///
 /// Returns `None` only for a forwarder zone whose handler produced nothing:
 /// the caller then continues with the FWD upstreams. A missing handler is a
-/// SERVFAIL with the zone SOA; an empty handler answer is NODATA when the
-/// question equals the APP owner (or the owner is a wildcard) and NXDOMAIN
-/// otherwise, again with the SOA.
+/// SERVFAIL with the zone SOA. An explicit empty authoritative answer is a
+/// NODATA with the SOA (upstream apps such as Auto PTR rely on this for
+/// non-PTR queries below the owner); an abstention (`None`) is NODATA when
+/// the question equals the APP owner (or the owner is a wildcard) and
+/// NXDOMAIN otherwise, again with the SOA.
 fn app_record_reply(
     control: &ServerControl,
     info: &RequestInfo,
@@ -1172,6 +1174,15 @@ fn app_record_reply(
                 authorities: response.authorities,
                 additionals: response.additionals,
             })
+        }
+        Some(response) if response.authoritative => {
+            // Explicit empty authoritative answer: NODATA with the SOA, even
+            // below the APP owner (the handler deliberately claimed the
+            // name, unlike an abstention).
+            if forwarder {
+                return None;
+            }
+            Some(negative(ResponseCode::NoError))
         }
         _ => {
             if forwarder {

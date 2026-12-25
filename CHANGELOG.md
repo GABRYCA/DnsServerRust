@@ -8,6 +8,16 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Auto PTR DNS app port (`crates/tdns-app-autoptr`, `AutoPtr.App`): an APP
+  record in a reverse zone generates PTR answers for IPv4 (`in-addr.arpa`)
+  and IPv6 (`ip6.arpa`) queries from the per-record JSON template
+  (`prefix`/`suffix`/`ipSeparator`), so reverse names like
+  `1.0.168.192.in-addr.arpa` answer `192-168-0-1.example.com` without
+  per-address PTR records. Non-PTR queries return an explicit empty
+  authoritative answer, which the pipeline now turns into NODATA with the
+  zone SOA even below the APP owner (an abstention still yields NXDOMAIN
+  there, as before). Invalid templates and unparseable reverse names fall
+  through to normal zone behaviour.
 - Technitium-compatible HTTP API subset in `crates/tdns-api/src/compat.rs`:
   `GET`/`POST` routes for `user/login`, `user/logout`,
   `user/session/get`, `dashboard/metrics/json|text`,

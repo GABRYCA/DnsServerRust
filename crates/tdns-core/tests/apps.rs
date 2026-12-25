@@ -132,6 +132,33 @@ impl DnsApp for WildApp {
     }
 }
 
+/// Explicitly claims every name with an empty authoritative answer.
+struct ExplicitNodataApp;
+
+impl DnsApp for ExplicitNodataApp {
+    fn name(&self) -> &str {
+        "explicit-nodata-app"
+    }
+
+    fn app_class_path(&self) -> Option<&str> {
+        Some("ExplicitNodata.App")
+    }
+
+    fn app_record(
+        &self,
+        _request: &RequestInfo,
+        _context: &AppRecordContext<'_>,
+    ) -> Option<AppResponse> {
+        Some(AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: true,
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        })
+    }
+}
+
 /// Never produces a response.
 struct SilentApp;
 
@@ -290,6 +317,45 @@ async fn silent_handler_is_nodata_at_owner_and_nxdomain_below() {
     // Below the owner: NXDOMAIN + SOA.
     let response = udp_query(running.udp, &query("sub.app.example.com.", RecordType::A)).await;
     assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        response
+            .authorities
+            .iter()
+            .any(|record| record.record_type() == RecordType::SOA)
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_empty_app_answer_is_nodata_below_the_owner() {
+    let running = start(Config::default()).await;
+    running
+        .control
+        .zones()
+        .create(&name("example.com."))
+        .unwrap();
+    running
+        .control
+        .apps()
+        .replace(vec![Arc::new(ExplicitNodataApp)]);
+    add_app_record(
+        &running.control,
+        "example.com.",
+        "app.example.com.",
+        "explicit-nodata-app",
+        "ExplicitNodata.App",
+        "-",
+    );
+
+    // Below the owner the handler's explicit empty answer is NODATA + SOA,
+    // not the NXDOMAIN an abstention (None) would produce.
+    let response = udp_query(running.udp, &query("sub.app.example.com.", RecordType::A)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(response.answers.is_empty());
     assert!(
         response
             .authorities
@@ -470,6 +536,106 @@ async fn example_plugin_loads_from_app_folder() {
         tdns_proto::dns::RData::A(address) => assert_eq!(address.0, Ipv4Addr::new(192, 0, 2, 9)),
         other => panic!("unexpected answer {other:?}"),
     }
+    running.stop().await;
+}
+
+/// Locate the Auto PTR plugin built for this target directory.
+fn autoptr_library() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let target = executable.parent()?.parent()?;
+    let candidates = if cfg!(windows) {
+        vec!["tdns_app_autoptr.dll"]
+    } else if cfg!(target_os = "macos") {
+        vec!["libtdns_app_autoptr.dylib"]
+    } else {
+        vec!["libtdns_app_autoptr.so"]
+    };
+    candidates
+        .into_iter()
+        .map(|candidate| target.join(candidate))
+        .find(|path| path.is_file())
+}
+
+#[tokio::test]
+async fn autoptr_plugin_answers_ptr_and_nodata_from_app_folder() {
+    let Some(library) = autoptr_library() else {
+        eprintln!("skipping: tdns-app-autoptr has not been built");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let apps_folder = dir.path().join("apps");
+    let app_folder = apps_folder.join("Auto-PTR");
+    std::fs::create_dir_all(&app_folder).unwrap();
+    std::fs::copy(&library, app_folder.join(library.file_name().unwrap())).unwrap();
+    std::fs::write(
+        app_folder.join("app.toml"),
+        format!(
+            "library = {:?}\nname = \"Auto PTR\"\npreference = 10\n",
+            library.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut config = Config::default();
+    config.apps.folder = apps_folder;
+    let running = start(config).await;
+
+    let loaded = running.control.apps().find("Auto PTR").expect("app loaded");
+    assert_eq!(loaded.app_class_path(), Some("AutoPtr.App"));
+
+    running
+        .control
+        .zones()
+        .create(&name("168.192.in-addr.arpa."))
+        .unwrap();
+    add_app_record(
+        &running.control,
+        "168.192.in-addr.arpa.",
+        "168.192.in-addr.arpa.",
+        "Auto PTR",
+        "AutoPtr.App",
+        r#"{"prefix":"","suffix":".example.com","ipSeparator":"-"}"#,
+    );
+
+    // PTR below the owner is synthesized from the reverse name.
+    let response = udp_query(
+        running.udp,
+        &query("1.0.168.192.in-addr.arpa.", RecordType::PTR),
+    )
+    .await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(response.metadata.authoritative);
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    assert_eq!(response.answers[0].ttl, 60);
+    match &response.answers[0].data {
+        tdns_proto::dns::RData::PTR(target) => {
+            assert_eq!(target.0, name("192-168-0-1.example.com."))
+        }
+        other => panic!("unexpected answer {other:?}"),
+    }
+
+    // Non-PTR below the owner is an explicit NODATA with the zone SOA.
+    let response = udp_query(
+        running.udp,
+        &query("1.0.168.192.in-addr.arpa.", RecordType::A),
+    )
+    .await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(response.answers.is_empty());
+    assert!(
+        response
+            .authorities
+            .iter()
+            .any(|record| record.record_type() == RecordType::SOA)
+    );
     running.stop().await;
 }
 

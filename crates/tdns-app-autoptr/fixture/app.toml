@@ -1,0 +1,12 @@
+# Auto PTR app manifest installed under apps.folder/<folder>/app.toml.
+#
+# `library` is resolved inside this folder only (a bare name tries the
+# platform's shared-library file names). `name` is the display name; the app
+# name an APP record references is declared by the plugin descriptor itself.
+library = "tdns_app_autoptr"
+name = "Auto PTR"
+preference = 100
+description = "Returns automatically generated response for a PTR request for both IPv4 and IPv6."
+version = "1.0"
+# This app requires no global configuration; the template lives in each
+# APP record's JSON data, e.g. {"prefix":"","suffix":".example.com","ipSeparator":"-"}.

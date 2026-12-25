@@ -4,6 +4,7 @@ members = [
     "crates/tdns",
     "crates/tdns-api",
     "crates/tdns-app-abi",
+    "crates/tdns-app-autoptr",
     "crates/tdns-app-example",
     "crates/tdns-core",
     "crates/tdns-proto",
