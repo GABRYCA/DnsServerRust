@@ -196,8 +196,13 @@ async fn dashboard_is_embedded_html() {
 async fn status_requires_and_accepts_bearer_token() {
     let server = TestServer::new();
 
-    let (status, _, _) = server.send(request(Method::GET, "/api/status")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Unauthenticated callers get the upstream Technitium public status shape.
+    let (status, _, body) = server.send(request(Method::GET, "/api/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    let value = body_json(&body);
+    assert_eq!(value["hasDefaultCredentials"], false);
+    assert_eq!(value["status"], "ok");
+    assert!(value["version"].is_null());
 
     let token = server.login().await;
     let (status, headers, body) = server
@@ -210,6 +215,8 @@ async fn status_requires_and_accepts_bearer_token() {
     assert!(value["zones"].is_number());
     assert!(value["cache"].is_object());
     assert!(value["stats"].is_object());
+    assert_eq!(value["hasDefaultCredentials"], false);
+    assert_eq!(value["status"], "ok");
 }
 
 #[tokio::test]

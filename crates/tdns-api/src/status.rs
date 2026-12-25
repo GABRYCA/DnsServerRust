@@ -21,11 +21,56 @@ use crate::{
     request::{ApiJson, require},
 };
 
-/// `GET /api/status`
+/// `GET|POST /api/status`
+///
+/// Dual behaviour for compatibility with upstream Technitium's public status
+/// endpoint:
+/// - without a token (no `Authorization: Bearer` header and no `token` query
+///   parameter) it returns only the upstream public fields,
+/// - with a valid token it returns the detailed server summary (plus the
+///   upstream fields).
+///
+/// `hasDefaultCredentials` is always `false`: TechnitiumDNSRust never seeds a
+/// known default password (it generates a random one at first start and
+/// requires at least 8 characters when one is set).
 pub async fn status(
     State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
+    request: axum::extract::Request,
 ) -> Result<Json<Value>, ApiError> {
+    let (parts, _body) = request.into_parts();
+    let bearer = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, token) = value.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("Bearer") {
+                let token = token.trim();
+                (!token.is_empty()).then_some(token.to_owned())
+            } else {
+                None
+            }
+        });
+    let query_token = parts.uri.query().and_then(|query| {
+        form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| {
+            (key == "token" && !value.is_empty()).then(|| value.into_owned())
+        })
+    });
+    let sso_enabled = state.control().config().api.sso.enabled;
+    let server = state.control().config().server.domain.clone();
+    let Some(token) = bearer.or(query_token) else {
+        return Ok(Json(json!({
+            "hasDefaultCredentials": false,
+            "ssoEnabled": sso_enabled,
+            "server": server,
+            "status": "ok",
+        })));
+    };
+    let principal = state
+        .control()
+        .auth()
+        .authenticate(&token)
+        .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
     require(&principal, Section::Dashboard, Permissions::VIEW)?;
     let control = state.control();
     // The runtime overlay, so a cluster-synced recursion policy shows up.
@@ -45,6 +90,10 @@ pub async fn status(
         "cache": cache,
         "blocklist": control.blocklist().stats(),
         "stats": control.stats().snapshot(cache),
+        "hasDefaultCredentials": false,
+        "ssoEnabled": sso_enabled,
+        "server": server,
+        "status": "ok",
     })))
 }
 

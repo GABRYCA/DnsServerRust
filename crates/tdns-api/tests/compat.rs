@@ -1,0 +1,965 @@
+//! End-to-end tests for the Technitium-compatible HTTP API routes.
+
+use std::{net::SocketAddr, sync::Arc};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::ConnectInfo,
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tdns_api::{ApiState, router};
+use tdns_core::{
+    auth::AuthService,
+    config::{ClusterConfig, ClusterRole, Config, RecursionMode},
+    control::ServerControl,
+    stats::QuerySource,
+};
+use tdns_proto::dns::{RecordType, ResponseCode};
+use tower::ServiceExt;
+
+const PASSWORD: &str = "correct horse battery";
+
+struct TestServer {
+    app: Router,
+    control: Arc<ServerControl>,
+    dir: tempfile::TempDir,
+}
+
+impl TestServer {
+    fn new() -> Self {
+        Self::with_config(|_, _| {})
+    }
+
+    fn with_config(configure: impl FnOnce(&mut Config, &std::path::Path)) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.apps.folder = dir.path().join("apps");
+        config.recursion.mode = RecursionMode::Deny;
+        configure(&mut config, dir.path());
+
+        let init = AuthService::load(&config.api).expect("auth service");
+        init.service.set_password(PASSWORD).expect("password");
+        let control = ServerControl::new(config, Arc::new(init.service)).expect("control");
+
+        Self {
+            app: router(ApiState::new(Arc::clone(&control))),
+            control,
+            dir,
+        }
+    }
+
+    async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
+        let response = self.app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, headers, body)
+    }
+
+    async fn get_json(&self, uri: &str) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(get_request(uri)).await;
+        (status, body_json(&body))
+    }
+
+    async fn post_form_json(&self, uri: &str, pairs: &[(&str, &str)]) -> (StatusCode, Value) {
+        let (status, _, body) = self.send(form_request(uri, pairs)).await;
+        (status, body_json(&body))
+    }
+
+    async fn login(&self) -> String {
+        self.login_as("admin", PASSWORD).await
+    }
+
+    async fn login_as(&self, username: &str, password: &str) -> String {
+        let (status, value) = self
+            .post_form_json("/api/user/login", &[("user", username), ("pass", password)])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["status"], "ok", "{value}");
+        value["token"].as_str().expect("token").to_owned()
+    }
+}
+
+fn body_json(body: &Bytes) -> Value {
+    serde_json::from_slice(body).expect("json body")
+}
+
+fn encode_pairs(pairs: &[(&str, &str)]) -> String {
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    for (key, value) in pairs {
+        serializer.append_pair(key, value);
+    }
+    serializer.finish()
+}
+
+fn with_peer(mut request: Request<Body>) -> Request<Body> {
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678))));
+    request
+}
+
+fn get_request(uri: &str) -> Request<Body> {
+    with_peer(
+        Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request"),
+    )
+}
+
+fn form_request(uri: &str, pairs: &[(&str, &str)]) -> Request<Body> {
+    with_peer(
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(encode_pairs(pairs)))
+            .expect("request"),
+    )
+}
+
+fn bearer_request(method: Method, uri: &str, token: &str) -> Request<Body> {
+    with_peer(
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request"),
+    )
+}
+
+async fn create_zone(server: &TestServer, token: &str, zone: &str) -> Value {
+    let query = encode_pairs(&[("zone", zone), ("token", token)]);
+    let (status, value) = server.get_json(&format!("/api/zones/create?{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+}
+
+async fn add_record(server: &TestServer, token: &str, pairs: &[(&str, &str)]) -> Value {
+    let mut all = pairs.to_vec();
+    all.push(("token", token));
+    let (status, value) = server.post_form_json("/api/zones/records/add", &all).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+}
+
+#[tokio::test]
+async fn status_is_public_and_authenticated_shape() {
+    let server = TestServer::new();
+
+    for request in [
+        get_request("/api/status"),
+        with_peer(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/status")
+                .body(Body::empty())
+                .expect("request"),
+        ),
+    ] {
+        let (status, _, body) = server.send(request).await;
+        assert_eq!(status, StatusCode::OK);
+        let value = body_json(&body);
+        assert_eq!(value["hasDefaultCredentials"], false);
+        assert_eq!(value["ssoEnabled"], false);
+        assert_eq!(value["server"], "dns-server");
+        assert_eq!(value["status"], "ok");
+        assert!(value["version"].is_null());
+    }
+
+    let token = server.login().await;
+    let (status, _, body) = server
+        .send(get_request(&format!("/api/status?token={token}")))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let value = body_json(&body);
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["hasDefaultCredentials"], false);
+    assert_eq!(value["ssoEnabled"], false);
+    assert_eq!(value["server"], "dns-server");
+    assert_eq!(value["status"], "ok");
+    assert!(value["zones"].is_number());
+    assert!(value["stats"].is_object());
+}
+
+#[tokio::test]
+async fn login_logout_and_session_details() {
+    let server = TestServer::new();
+
+    // POST form login with includeInfo.
+    let (status, value) = server
+        .post_form_json(
+            "/api/user/login",
+            &[
+                ("user", "admin"),
+                ("pass", PASSWORD),
+                ("includeInfo", "true"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["username"], "admin");
+    assert_eq!(value["displayName"], "admin");
+    assert_eq!(value["type"], "Local");
+    assert_eq!(value["isSsoUser"], false);
+    assert_eq!(value["totpEnabled"], false);
+    let token = value["token"].as_str().expect("token").to_owned();
+    assert_eq!(value["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["info"]["dnsServerDomain"], "dns-server");
+    assert_eq!(value["info"]["permissions"]["Zones"]["canView"], true);
+    assert_eq!(value["info"]["permissions"]["Zones"]["canModify"], true);
+    assert_eq!(value["info"]["permissions"]["Zones"]["canDelete"], true);
+    assert!(value["info"]["uptimestamp"].is_string());
+
+    // GET query login works too.
+    let query = encode_pairs(&[("user", "admin"), ("pass", PASSWORD)]);
+    let (status, value) = server.get_json(&format!("/api/user/login?{query}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+    assert!(value["token"].is_string());
+
+    // Wrong password: HTTP 200 with upstream error envelope.
+    let (status, value) = server
+        .post_form_json("/api/user/login", &[("user", "admin"), ("pass", "wrong")])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "error");
+    assert!(value["errorMessage"].is_string());
+    assert!(value.get("token").is_none());
+
+    // Missing token on a protected route.
+    let (status, value) = server.get_json("/api/zones/list").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "invalid-token");
+
+    // The token parameter authenticates, and a Bearer header does as well.
+    let (status, value) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+    assert!(value["response"]["zones"].is_array());
+
+    let (status, _, body) = server
+        .send(bearer_request(Method::GET, "/api/zones/list", &token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["status"], "ok");
+
+    // Session details include permissions even without includeInfo at login.
+    let (status, value) = server
+        .get_json(&format!("/api/user/session/get?token={token}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["username"], "admin");
+    assert_eq!(value["info"]["permissions"]["Zones"]["canView"], true);
+    assert!(value["info"]["dnsServerDomain"].is_string());
+
+    // Logout revokes the token.
+    let (status, value) = server
+        .get_json(&format!("/api/user/logout?token={token}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+    let (_, value) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    assert_eq!(value["status"], "invalid-token");
+}
+
+#[tokio::test]
+async fn zone_and_record_compat_lifecycle() {
+    let server = TestServer::new();
+    let token = server.login().await;
+
+    let created = create_zone(&server, &token, "example.com").await;
+    assert_eq!(created["status"], "ok");
+    assert_eq!(created["response"]["domain"], "example.com");
+
+    let (_, duplicate) = server
+        .get_json(&format!("/api/zones/create?zone=example.com&token={token}"))
+        .await;
+    assert_eq!(duplicate["status"], "error");
+    assert!(
+        duplicate["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("Zone already exists")
+    );
+
+    let (_, list) = server
+        .get_json(&format!(
+            "/api/zones/list?filterName=example*&pageNumber=1&zonesPerPage=10&token={token}"
+        ))
+        .await;
+    assert_eq!(list["status"], "ok");
+    assert_eq!(list["response"]["pageNumber"], 1);
+    assert_eq!(list["response"]["totalPages"], 1);
+    assert_eq!(list["response"]["totalZones"], 1);
+    let zone = &list["response"]["zones"][0];
+    assert_eq!(zone["name"], "example.com");
+    assert_eq!(zone["type"], "Primary");
+    assert!(zone["soaSerial"].is_number());
+    assert_eq!(zone["disabled"], false);
+    assert_eq!(zone["dnssecStatus"], "Unsigned");
+
+    // A record with a suffixed TTL.
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "www.example.com"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.10"),
+            ("ttl", "5m"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok");
+    assert_eq!(added["response"]["zone"]["name"], "example.com");
+    let record = &added["response"]["addedRecord"];
+    assert_eq!(record["name"], "www.example.com");
+    assert_eq!(record["type"], "A");
+    assert_eq!(record["ttl"], 300);
+    assert_eq!(record["ttlString"], "5m");
+    assert_eq!(record["rData"]["ipAddress"], "192.0.2.10");
+
+    // Duplicate add without overwrite fails.
+    let duplicate = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "www.example.com"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.10"),
+        ],
+    )
+    .await;
+    assert_eq!(duplicate["status"], "error");
+    assert!(
+        duplicate["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("already exists")
+    );
+
+    // A second A record and a TXT / MX / AAAA / SRV record.
+    add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "www.example.com"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.11"),
+        ],
+    )
+    .await;
+    let txt = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "txt.example.com"),
+            ("type", "TXT"),
+            ("text", "hello world"),
+            ("ttl", "60"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        txt["response"]["addedRecord"]["rData"]["text"],
+        "hello world"
+    );
+    assert_eq!(
+        txt["response"]["addedRecord"]["rData"]["characterStrings"][0],
+        "hello world"
+    );
+    let mx = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "example.com"),
+            ("type", "MX"),
+            ("preference", "10"),
+            ("exchange", "mail.example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(mx["response"]["addedRecord"]["rData"]["preference"], 10);
+    assert_eq!(
+        mx["response"]["addedRecord"]["rData"]["exchange"],
+        "mail.example.com"
+    );
+    add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "v6.example.com"),
+            ("type", "AAAA"),
+            ("ipAddress", "2001:db8::1"),
+        ],
+    )
+    .await;
+    let srv = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "_sip._tcp.example.com"),
+            ("type", "SRV"),
+            ("priority", "1"),
+            ("weight", "2"),
+            ("port", "5060"),
+            ("target", "sip.example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(srv["response"]["addedRecord"]["rData"]["port"], 5060);
+    assert_eq!(
+        srv["response"]["addedRecord"]["rData"]["target"],
+        "sip.example.com"
+    );
+
+    // CNAME forces overwrite after the first one.
+    let cname = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "alias.example.com"),
+            ("type", "CNAME"),
+            ("cname", "www.example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        cname["response"]["addedRecord"]["rData"]["cname"],
+        "www.example.com"
+    );
+    let cname_again = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "alias.example.com"),
+            ("type", "CNAME"),
+            ("cname", "v6.example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(cname_again["status"], "error");
+    assert!(
+        cname_again["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("Record already exists")
+    );
+    let cname_overwrite = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "alias.example.com"),
+            ("type", "CNAME"),
+            ("cname", "v6.example.com"),
+            ("overwrite", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(cname_overwrite["status"], "ok");
+
+    // records/get for one owner and for the whole zone.
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=www.example.com&zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(got["status"], "ok");
+    assert_eq!(got["response"]["zone"]["name"], "example.com");
+    let records = got["response"]["records"].as_array().expect("records");
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|record| record["type"] == "A"));
+    assert_eq!(records[0]["ttl"], 300);
+
+    let (_, all) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=example.com&zone=example.com&listZone=true&token={token}"
+        ))
+        .await;
+    let all_records = all["response"]["records"].as_array().expect("records");
+    let types: Vec<&str> = all_records
+        .iter()
+        .map(|record| record["type"].as_str().expect("type"))
+        .collect();
+    for expected in ["SOA", "NS", "A", "AAAA", "TXT", "MX", "SRV", "CNAME"] {
+        assert!(types.contains(&expected), "missing {expected} in {types:?}");
+    }
+
+    // Delete a specific A record.
+    let deleted = add_record_delete(
+        &server,
+        &token,
+        &[
+            ("domain", "www.example.com"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.10"),
+        ],
+    )
+    .await;
+    assert_eq!(deleted["status"], "ok");
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=www.example.com&zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(
+        got["response"]["records"]
+            .as_array()
+            .expect("records")
+            .len(),
+        1
+    );
+    assert_eq!(
+        got["response"]["records"][0]["rData"]["ipAddress"],
+        "192.0.2.11"
+    );
+
+    // Deleting a CNAME removes the RRset without a target.
+    let deleted = add_record_delete(
+        &server,
+        &token,
+        &[("domain", "alias.example.com"), ("type", "CNAME")],
+    )
+    .await;
+    assert_eq!(deleted["status"], "ok");
+    let deleted_again = add_record_delete(
+        &server,
+        &token,
+        &[("domain", "alias.example.com"), ("type", "CNAME")],
+    )
+    .await;
+    assert_eq!(deleted_again["status"], "error");
+    assert!(
+        deleted_again["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("no such record exists")
+    );
+
+    // Export is plain text with an attachment filename.
+    let (status, headers, body) = server
+        .send(get_request(&format!(
+            "/api/zones/export?zone=example.com&token={token}"
+        )))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .expect("content type")
+            .starts_with("text/plain")
+    );
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment;filename=example.com.zone"
+    );
+    let text = String::from_utf8(body.to_vec()).expect("utf8");
+    assert!(text.contains("$ORIGIN example.com."));
+    assert!(text.contains("www.example.com."));
+
+    // Resync only applies to secondary/stub zones.
+    let (_, resync) = server
+        .get_json(&format!("/api/zones/resync?zone=example.com&token={token}"))
+        .await;
+    assert_eq!(resync["status"], "error");
+
+    // Disable removes the zone from service; enable brings it back.
+    let (_, disabled) = server
+        .get_json(&format!(
+            "/api/zones/disable?zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(disabled["status"], "ok");
+    let (_, enabled) = server
+        .get_json(&format!("/api/zones/enable?zone=example.com&token={token}"))
+        .await;
+    assert_eq!(enabled["status"], "ok");
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=www.example.com&zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(got["status"], "ok");
+
+    // Reverse-zone notation for literal IP addresses.
+    let reverse = create_zone(&server, &token, "192.0.2.1").await;
+    assert_eq!(reverse["status"], "ok");
+    assert_eq!(reverse["response"]["domain"], "1.2.0.192.in-addr.arpa");
+
+    // Secondary zone creation; non-TCP transfer protocols are rejected.
+    let secondary = create_zone_with(
+        &server,
+        &token,
+        &[
+            ("zone", "secondary.example"),
+            ("type", "Secondary"),
+            ("primaryNameServerAddresses", "192.0.2.53"),
+        ],
+    )
+    .await;
+    assert_eq!(secondary["status"], "ok");
+    assert_eq!(secondary["response"]["domain"], "secondary.example");
+    let bad_secondary = create_zone_with(
+        &server,
+        &token,
+        &[
+            ("zone", "bad-secondary.example"),
+            ("type", "Secondary"),
+            ("primaryNameServerAddresses", "192.0.2.53"),
+            ("zoneTransferProtocol", "Tls"),
+        ],
+    )
+    .await;
+    assert_eq!(bad_secondary["status"], "error");
+
+    // Bulk delete reports deleted and failed names.
+    let (_, bulk) = server
+        .get_json(&format!(
+            "/api/zones/delete?zones=example.com,missing.example&token={token}"
+        ))
+        .await;
+    assert_eq!(bulk["status"], "ok");
+    assert_eq!(bulk["response"]["deleted"], json!(["example.com"]));
+    assert!(bulk["response"]["failed"]["missing.example"].is_string());
+    let (_, list) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    let names: Vec<&str> = list["response"]["zones"]
+        .as_array()
+        .expect("zones")
+        .iter()
+        .map(|zone| zone["name"].as_str().expect("name"))
+        .collect();
+    assert!(!names.contains(&"example.com"));
+    assert!(names.contains(&"secondary.example"));
+}
+
+async fn create_zone_with(server: &TestServer, token: &str, pairs: &[(&str, &str)]) -> Value {
+    let mut all = pairs.to_vec();
+    all.push(("token", token));
+    let (status, value) = server.post_form_json("/api/zones/create", &all).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+}
+
+async fn add_record_delete(server: &TestServer, token: &str, pairs: &[(&str, &str)]) -> Value {
+    let mut all = pairs.to_vec();
+    all.push(("token", token));
+    let (status, value) = server
+        .post_form_json("/api/zones/records/delete", &all)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+}
+
+#[tokio::test]
+async fn read_only_secondary_blocks_compat_mutations_with_compat_envelope() {
+    let server = TestServer::with_config(|config, dir| {
+        config.cluster = ClusterConfig {
+            enabled: true,
+            role: ClusterRole::Secondary,
+            primary_url: Some("http://127.0.0.1:9".into()),
+            state_file: Some(dir.join("cluster-state.json")),
+            ..ClusterConfig::default()
+        };
+        assert!(config.cluster.secondary_read_only);
+    });
+    let token = server.login().await;
+
+    let (_, list) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    assert_eq!(list["status"], "ok");
+    assert_eq!(list["response"]["zones"], json!([]));
+
+    // GET mutation, POST form mutation and form cache flush all get the
+    // compatibility error envelope instead of a native HTTP 409.
+    let (status, value) = server
+        .get_json(&format!(
+            "/api/zones/create?zone=blocked.example&token={token}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "error");
+    assert!(
+        value["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("read-only cluster secondary"),
+        "{value}"
+    );
+
+    let (status, value) = server
+        .post_form_json(
+            "/api/zones/create",
+            &[("zone", "blocked2.example"), ("token", &token)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "error");
+    assert!(
+        value["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("read-only cluster secondary"),
+        "{value}"
+    );
+
+    let (status, value) = server
+        .post_form_json("/api/cache/flush", &[("token", &token)])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "error");
+    assert!(
+        value["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("read-only cluster secondary"),
+        "{value}"
+    );
+    let (_, list) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    assert_eq!(list["response"]["zones"], json!([]));
+
+    // Native flush keeps its HTTP 409 and node-local logout still works.
+    let (status, _, _) = server
+        .send(bearer_request(Method::POST, "/api/cache/flush", &token))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, value) = server
+        .get_json(&format!("/api/user/logout?token={token}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+}
+
+#[tokio::test]
+async fn metrics_and_cache_flush_modes() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    server.control.stats().record(
+        QuerySource::Authoritative,
+        ResponseCode::NoError,
+        RecordType::A,
+    );
+
+    let (status, value) = server
+        .get_json(&format!("/api/dashboard/metrics/json?token={token}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok");
+    assert!(value["response"]["uptimestamp"].is_string());
+    assert!(value["response"]["uptimeSeconds"].is_number());
+    let counters = &value["response"]["lifetimeCounters"];
+    assert_eq!(counters["totalQueries"], 1);
+    assert_eq!(counters["totalNoError"], 1);
+    assert_eq!(counters["totalAuthoritative"], 1);
+    assert_eq!(counters["totalClients"], 0);
+
+    let (status, headers, body) = server
+        .send(get_request(&format!(
+            "/api/dashboard/metrics/text?token={token}"
+        )))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .expect("content type")
+            .starts_with("text/plain")
+    );
+    let text = String::from_utf8(body.to_vec()).expect("utf8");
+    assert!(text.contains("# TYPE queries_total counter"));
+    assert!(text.contains("queries_total 1"));
+    assert!(text.contains("no_error_total 1"));
+    assert!(text.contains("authoritative_total 1"));
+    assert!(text.contains("uptime_seconds "));
+    assert!(text.contains("start_time "));
+
+    // Compatibility mode: token parameter, HTTP 200 envelope.
+    let (_, value) = server
+        .get_json(&format!("/api/cache/flush?token={token}"))
+        .await;
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["response"], json!({}));
+    assert_eq!(value["server"], "dns-server");
+
+    let (_, value) = server.get_json("/api/cache/flush?token=not-a-token").await;
+    assert_eq!(value["status"], "invalid-token");
+
+    // Native mode: Bearer header, HTTP 200 with both shapes.
+    let (status, _, body) = server
+        .send(bearer_request(Method::POST, "/api/cache/flush", &token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let value = body_json(&body);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["response"], json!({}));
+
+    // Native mode auth errors keep HTTP semantics.
+    let (status, _, _) = server
+        .send(with_peer(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/cache/flush")
+                .body(Body::empty())
+                .expect("request"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, body) = server
+        .send(bearer_request(
+            Method::POST,
+            "/api/cache/flush",
+            "not-a-token",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body_json(&body)["error"].is_string());
+}
+
+#[tokio::test]
+async fn compat_permissions_and_rbac() {
+    let server = TestServer::new();
+    let admin = server.login().await;
+    create_zone(&server, &admin, "rbac.example").await;
+
+    server
+        .control
+        .auth()
+        .create_user("viewer", "viewer password", &["Everyone".to_owned()], false)
+        .expect("viewer");
+    let viewer = server.login_as("viewer", "viewer password").await;
+
+    // Everyone can view dashboard metrics, lists and apps.
+    let (_, metrics) = server
+        .get_json(&format!("/api/dashboard/metrics/json?token={viewer}"))
+        .await;
+    assert_eq!(metrics["status"], "ok");
+    let (_, zones) = server
+        .get_json(&format!("/api/zones/list?token={viewer}"))
+        .await;
+    assert_eq!(zones["status"], "ok");
+    let (_, apps) = server
+        .get_json(&format!("/api/apps/list?token={viewer}"))
+        .await;
+    assert_eq!(apps["status"], "ok");
+    assert!(apps["response"]["apps"].is_array());
+
+    // Viewer cannot create/delete zones or records.
+    let denied = create_zone_with(&server, &viewer, &[("zone", "denied.example")]).await;
+    assert_eq!(denied["status"], "error");
+    assert_eq!(denied["errorMessage"], "Access was denied.");
+    let denied = add_record(
+        &server,
+        &viewer,
+        &[
+            ("domain", "www.rbac.example"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.1"),
+        ],
+    )
+    .await;
+    assert_eq!(denied["status"], "error");
+    assert_eq!(denied["errorMessage"], "Access was denied.");
+    let (_, denied) = server
+        .get_json(&format!("/api/cache/flush?token={viewer}"))
+        .await;
+    assert_eq!(denied["status"], "error");
+    assert_eq!(denied["errorMessage"], "Access was denied.");
+
+    // Native Bearer flush denies the viewer with 403.
+    let (status, _, _) = server
+        .send(bearer_request(Method::POST, "/api/cache/flush", &viewer))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn apps_compat_list_config_and_uninstall() {
+    let server = TestServer::new();
+    let token = server.login().await;
+
+    let app_dir = server.dir.path().join("apps").join("Test-App");
+    std::fs::create_dir_all(&app_dir).expect("app dir");
+    std::fs::write(
+        app_dir.join("app.toml"),
+        "library = \"missing.dll\"\nname = \"Test App\"\nconfig = \"manifest\"\n",
+    )
+    .expect("manifest");
+
+    let (_, listed) = server
+        .get_json(&format!("/api/apps/list?token={token}"))
+        .await;
+    assert_eq!(listed["status"], "ok");
+    let apps = listed["response"]["apps"].as_array().expect("apps");
+    assert!(apps.iter().any(|app| app["name"] == "Test-App"));
+
+    let (_, config) = server
+        .get_json(&format!("/api/apps/config/get?name=Test-App&token={token}"))
+        .await;
+    assert_eq!(config["status"], "ok");
+    assert_eq!(config["response"]["config"], "manifest");
+
+    let (_, saved) = server
+        .post_form_json(
+            "/api/apps/config/set",
+            &[
+                ("name", "Test-App"),
+                ("config", "from-compat"),
+                ("token", &token),
+            ],
+        )
+        .await;
+    assert_eq!(saved["status"], "ok");
+    assert_eq!(
+        std::fs::read_to_string(app_dir.join("dnsApp.config")).expect("config"),
+        "from-compat"
+    );
+
+    let (_, missing) = server
+        .post_form_json(
+            "/api/apps/config/set",
+            &[("name", "Test-App"), ("token", &token)],
+        )
+        .await;
+    assert_eq!(missing["status"], "error");
+    assert!(
+        missing["errorMessage"]
+            .as_str()
+            .expect("message")
+            .contains("config")
+    );
+
+    let (_, removed) = server
+        .get_json(&format!("/api/apps/uninstall?name=Test-App&token={token}"))
+        .await;
+    assert_eq!(removed["status"], "ok");
+    assert!(!app_dir.exists());
+
+    let (_, missing) = server
+        .get_json(&format!("/api/apps/uninstall?name=Test-App&token={token}"))
+        .await;
+    assert_eq!(missing["status"], "error");
+}

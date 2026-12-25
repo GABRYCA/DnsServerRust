@@ -8,6 +8,33 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Technitium-compatible HTTP API subset in `crates/tdns-api/src/compat.rs`:
+  `GET`/`POST` routes for `user/login`, `user/logout`,
+  `user/session/get`, `dashboard/metrics/json|text`,
+  `zones/list|create|delete|enable|disable|resync|export`,
+  `zones/records/get|add|delete` and
+  `apps/list|config/get|config/set|uninstall`, plus dual-mode
+  `/api/cache/flush` and `/api/status`. Parameters are read from the query
+  string or an `application/x-www-form-urlencoded` body (body values
+  override query values); the token comes from `Authorization: Bearer` or
+  the `token` parameter. Responses follow Technitium's HTTP 200 envelope
+  (`response`/`server`/`status`, with flat session routes and raw-text
+  metrics and zone export), errors use `status` `error`, `invalid-token` or
+  `2fa-required` (form bodies over 8 MiB get HTTP 413), JSON names carry no
+  trailing dot, and read-only cluster secondaries refuse compat mutations
+  with the compat error envelope. Zone creation handles Primary, Secondary,
+  Stub and Forwarder zones (literal IPs become reverse zones, subnets are
+  rejected), records handle A/AAAA/NS/CNAME/PTR/MX/TXT/SRV and APP types
+  with suffixed TTLs and overwrite, and `totalClients` is currently always
+  0. `/api/cache/flush` keeps native Bearer-only POST behaviour (compat
+  GET/form/`token` requires Cache DELETE; native POST requires Cache
+  MODIFY), and `/api/status` answers without a token with the public fields
+  while a valid token gets the native summary. Partial subset of upstream's
+  roughly 139 endpoints: settings, DHCP, admin/user management
+  (`createToken`, ...), logs, DNSSEC management, zone
+  options/import/clone/convert, other record types (CAA, DS, ...), TXT
+  `characterStringsBase64`/`splitText`, the `ptr` parameter and IP-subnet
+  reverse zones are not implemented.
 - Windows service support (`tdns service ...`): `install` registers the
   binary with the Service Control Manager (elevated prompt required;
   `--config` is validated and stored as an absolute path, start type `auto`

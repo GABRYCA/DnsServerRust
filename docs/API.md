@@ -26,17 +26,27 @@ Server version: `0.5.0` (compiled in from the workspace version and returned by 
 
 ## Authentication
 
-Every `/api/*` route except `POST /api/login` and the `/api/sso/*` routes, and also `/metrics`,
-requires a **bearer token** in the `Authorization` header:
+Every native `/api/*` route except `POST /api/login` and the `/api/sso/*` routes, and also
+`/metrics`, requires a **bearer token** in the `Authorization` header:
 
 ```
 Authorization: Bearer <token>
 ```
 
 The scheme name is case-insensitive and surrounding whitespace around the token is trimmed.
-There are **no cookies and no query-string tokens** for authentication; the only accepted
-credential is the header. (The SSO callback carries OAuth `code`/`state` parameters in the query
-string, but it derives its session server-side and hands it to the console in the URL fragment.)
+For the native API there are **no cookies and no query-string tokens** for authentication; the
+only accepted credential is the header. (The SSO callback carries OAuth `code`/`state`
+parameters in the query string, but it derives its session server-side and hands it to the
+console in the URL fragment.)
+
+Two exceptions exist for compatibility with upstream Technitium (see
+[Compatibility with the Technitium API](#compatibility-with-the-technitium-api)):
+
+- The compatibility routes (`/api/user/*`, `/api/dashboard/metrics/*`, `/api/zones/list|create|...`,
+  `/api/apps/list|...`) also accept a `token` parameter in the query string or form body, and
+  answer errors with HTTP 200 envelopes instead of HTTP status codes.
+- `GET|POST /api/status` answers without a token with a small public object; presenting a token
+  (header or `token` parameter) upgrades it to the detailed summary below.
 
 Two kinds of token are accepted:
 
@@ -144,7 +154,12 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET | `/dns-query` | No | DNS-over-HTTPS, base64url `dns` parameter. |
 | POST | `/dns-query` | No | DNS-over-HTTPS, wire-format body. |
 | POST | `/api/logout` | Yes | Revoke the presented session. |
-| GET | `/api/status` | Yes | Server status summary. |
+| GET&#124;POST | `/api/status` | Optional | Server status summary; public shape without a token, detailed with a valid token. |
+| GET&#124;POST | `/api/user/login`, `/api/user/logout`, `/api/user/session/get` | Compat | Technitium-compatible session routes (flat envelope). |
+| GET&#124;POST | `/api/dashboard/metrics/json`, `/api/dashboard/metrics/text` | Compat | Technitium-compatible dashboard metrics (JSON envelope / raw text). |
+| GET&#124;POST | `/api/zones/list`, `/api/zones/create`, `/api/zones/delete`, `/api/zones/enable`, `/api/zones/disable`, `/api/zones/resync`, `/api/zones/export` | Compat | Technitium-compatible zone routes. |
+| GET&#124;POST | `/api/zones/records/get`, `/api/zones/records/add`, `/api/zones/records/delete` | Compat | Technitium-compatible record routes. |
+| GET&#124;POST | `/api/apps/list`, `/api/apps/config/get`, `/api/apps/config/set`, `/api/apps/uninstall` | Compat | Technitium-compatible app routes. |
 | GET | `/api/dashboard/stats` | Yes | Query counters and cache stats. |
 | GET | `/api/settings` | Yes | Effective configuration (read-only). |
 | GET | `/api/zones` | Yes | List zones. |
@@ -156,7 +171,7 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | DELETE | `/api/zones/{zone}/records` | Yes | Remove records (BIND lines). |
 | GET | `/api/zones/{zone}/export` | Yes | Export the zone file. |
 | POST | `/api/zones/{zone}/import` | Yes | Import a zone that does not exist yet. |
-| POST | `/api/cache/flush` | Yes | Flush the response cache. |
+| POST | `/api/cache/flush` | Yes | Flush the response cache (native Bearer POST; also accepts compat GET/form/`token`). |
 | GET | `/api/blocklist` | Yes | Block-list statistics. |
 | POST | `/api/blocklist/reload` | Yes | Reload block lists. |
 | POST | `/api/auth/token` | Yes | Create/rotate the API token. |
@@ -413,7 +428,24 @@ caller's own account: use `/api/auth/2fa/disable` instead.
 
 ### `GET /api/status`
 
-A summary of the running server.
+A summary of the running server. Also accepts `POST`.
+
+Without a token (no `Authorization: Bearer` header and no `token` query parameter) it returns
+only the public upstream Technitium status object:
+
+```json
+{
+  "hasDefaultCredentials": false,
+  "ssoEnabled": false,
+  "server": "dns-server",
+  "status": "ok"
+}
+```
+
+`hasDefaultCredentials` is always `false`: this server never seeds a known default password. An
+invalid token keeps the native `401`/`403` errors. With a valid token (Dashboard view) it
+returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `server` and
+`status`.
 
 ```json
 {
@@ -784,11 +816,17 @@ zone text, `500` if the file cannot be written.
 
 ### `POST /api/cache/flush`
 
-Flushes the response cache. Cache counters are not reset.
+Flushes the response cache. Cache counters are not reset. Requires Cache `MODIFY`
+permission.
 
 ```json
-{ "status": "ok" }
+{ "status": "ok", "server": "dns-server", "response": {} }
 ```
+
+This route is dual-mode. A `GET`, a form-encoded `POST`, or a request carrying a `token`
+parameter uses the Technitium compatibility envelope instead and requires Cache `DELETE`
+permission (see [Compatibility with the Technitium API](#compatibility-with-the-technitium-api));
+native errors keep their HTTP status codes.
 
 ### `GET /api/blocklist`
 
@@ -1032,9 +1070,11 @@ repoints it at another primary URL, persists the state and wakes the sync loop.
 
 - The API binds to loopback (`127.0.0.1:5380`) by default. The container listens on
   `0.0.0.0:5380`; expose it only behind a firewall or reverse proxy.
-- Authentication is a bearer header only (the SSO callback is the one exception: it is a browser
-  redirect flow that hands the session to the console in the URL fragment). Because no
-  authentication cookies are used, there is no CSRF surface.
+- Authentication is a bearer header only for the native API (the SSO callback is one exception:
+  it is a browser redirect flow that hands the session to the console in the URL fragment; the
+  Technitium-compatible routes additionally accept a `token` parameter, as upstream does — prefer
+  the header form, and note that query-string tokens can end up in proxy/access logs on upstream
+  deployments too). Because no authentication cookies are used, there is no CSRF surface.
 - No CORS layer is configured: the bundled console is same-origin, and cross-origin browser
   clients are blocked by the browser unless a reverse proxy adds CORS headers.
 - There is no TLS in-process on the API listener. Put a reverse proxy in front for HTTPS; DoH is
@@ -1053,8 +1093,81 @@ repoints it at another primary URL, persists the state and wakes the sync loop.
 
 ## Compatibility with the Technitium API
 
-This is a deliberately small subset of the Technitium DNS Server HTTP API: the routes listed above,
-with this project's own path names, request bodies and bearer-only authentication. Upstream
-Technitium exposes roughly 139 API endpoints; here anything not listed in the route table falls
-through to the JSON `404` response. A client or script written against Technitium's API will not
-work unchanged against this server; use the endpoints documented here instead.
+On top of the native API above, a subset of the upstream Technitium DNS Server (15.6.2) HTTP API
+is implemented in `crates/tdns-api/src/compat.rs`. It provides 20 compatibility routes (the 19
+routes in the table below plus the dual-mode `/api/cache/flush`); `/api/status` is also
+dual-mode. Everything else uses the native API documented above.
+
+### Request conventions
+
+- Every compatibility route accepts both `GET` and `POST`.
+- Parameters come from the query string; for `POST` with
+  `Content-Type: application/x-www-form-urlencoded`, they also come from the body, and body
+  values override query values.
+- The token is read from `Authorization: Bearer <token>` or from the `token` parameter (the
+  header is checked first).
+- Form bodies larger than 8 MiB are rejected with HTTP `413` and the compatibility error
+  envelope.
+
+### Response envelope
+
+- Success is HTTP `200` with `{"response": {...}, "server": "<server.domain>", "status": "ok"}`.
+  - `/api/user/login`, `/api/user/logout` and `/api/user/session/get` are flat: `server` and
+    `status` are merged into the object and there is no `response` wrapper.
+  - `/api/dashboard/metrics/text` returns raw Prometheus-style text and `/api/zones/export`
+    returns the zone file as a plain-text attachment.
+- Errors are HTTP `200` with
+  `{"server": "<server.domain>", "status": "error" | "invalid-token" | "2fa-required", "errorMessage": "..."}`
+  (the oversized-body `413` above is the exception). Permission denials use the message
+  `Access was denied.`.
+- Domain names in JSON carry no trailing dot; the root name is `""`.
+- On a read-only cluster secondary, compatibility mutations are refused with the compatibility
+  error envelope; reads, login and logout still work.
+
+### Routes
+
+| Path | Parameters and behaviour |
+| --- | --- |
+| `/api/user/login` | `pass` (required), `user`, `totp`, `includeInfo` (boolean). Flat response; a missing TOTP code returns `status: "2fa-required"`. |
+| `/api/user/logout` | Flat response. |
+| `/api/user/session/get` | Flat response; `invalid-token` when the session is missing or expired. |
+| `/api/dashboard/metrics/json` | Lifetime metrics as JSON; `totalClients` is currently always `0`. |
+| `/api/dashboard/metrics/text` | The same metrics as Prometheus-style text (raw body). |
+| `/api/zones/list` | `filterName`, `filterType`, `pageNumber`, `zonesPerPage`. |
+| `/api/zones/create` | `zone` (or `domain`), `type` = `Primary` (default), `Secondary`, `Stub` or `Forwarder`; `primaryNameServerAddresses` for Secondary/Stub; `zoneTransferProtocol` must be `Tcp` if present; `tsigKeyName` (Secondary only, must exist); `forwarder` and `protocol` = `Udp`, `Tcp`, `Tls` or `Https` for Forwarder zones. A literal IPv4/IPv6 `zone` is converted to its reverse zone; IP subnet notation is rejected. |
+| `/api/zones/delete` | `zone` (or `domain`), or a comma-separated bulk `zones` list returning `{deleted, failed}`. |
+| `/api/zones/enable` | `zone` (or `domain`). |
+| `/api/zones/disable` | `zone` (or `domain`). |
+| `/api/zones/resync` | `zone` (or `domain`); Secondary and Stub zones only. |
+| `/api/zones/export` | `zone`; returns the zone file as a plain-text attachment. |
+| `/api/zones/records/get` | `domain` (required), `zone` (optional), `listZone` (boolean). |
+| `/api/zones/records/add` | `domain` and `type` (required); `ttl` as plain seconds or suffixed (`5m`, `1h30m`, ...); `overwrite` (boolean). Types: `A`, `AAAA`, `NS`, `CNAME`, `PTR`, `MX`, `TXT`, `SRV` and APP records via `appName`/`classPath`/`recordData`. `A`/`AAAA` accept `request-ip-address`. The `ptr` parameter and TXT `characterStringsBase64`/`splitText` are not supported. |
+| `/api/zones/records/delete` | `domain` and `type`; for `CNAME` and APP types the whole RRset is deleted, otherwise the specific rdata must be supplied. |
+| `/api/apps/list` | Lists apps. |
+| `/api/apps/config/get` | `name`. |
+| `/api/apps/config/set` | `name`, `config`. |
+| `/api/apps/uninstall` | `name`. |
+
+### Dual-mode routes
+
+- `/api/cache/flush`: a `GET`, a form-encoded `POST`, or a request carrying the `token` parameter
+  uses the compatibility envelope and requires Cache `DELETE` permission. A `POST` authenticated
+  only with `Authorization: Bearer` keeps the native behaviour (Cache `MODIFY` permission, native
+  HTTP 4xx errors). Both return `response: {}` and `status: "ok"` on success.
+- `/api/status`: without a token it returns HTTP `200` with the public object
+  `{"hasDefaultCredentials": false, "ssoEnabled": <bool>, "server": <server.domain>, "status": "ok"}`.
+  With a valid token it returns the detailed native status summary plus those fields. An invalid
+  token returns the native HTTP `401`/`403` errors.
+
+### Known gaps
+
+- Upstream Technitium exposes roughly 139 API endpoints; only the 20 compatibility routes above
+  and the dual-mode `/api/status` are implemented; anything else falls through to the JSON `404`
+  response.
+- Not implemented: compatibility routes for settings, DHCP, admin/user management (`createToken`,
+  ...), logs, DNSSEC management, zone options/import/clone/convert, other record types (`CAA`,
+  `DS`, ...), TXT `characterStringsBase64`/`splitText`, the `ptr` parameter, and IP-subnet reverse
+  zones.
+- `totalClients` in the metrics responses is currently always `0`.
+- Zone DNSSEC status mapping is partial: only `Unsigned`, `SignedWithNSEC` and
+  `SignedWithNSEC3` are reported.

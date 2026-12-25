@@ -14,6 +14,7 @@
 mod admin;
 mod apps;
 mod cluster;
+mod compat;
 mod dhcp;
 mod doh;
 mod doh3;
@@ -79,7 +80,6 @@ impl ApiState {
 pub fn router(state: ApiState) -> Router {
     let mut protected = Router::new()
         .route("/api/logout", post(admin::logout))
-        .route("/api/status", get(status::status))
         .route("/api/dashboard/stats", get(status::dashboard_stats))
         .route(
             "/api/settings",
@@ -133,7 +133,6 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/zones/{zone}/resync", post(zones::resync))
         .route("/api/zones/{zone}/clone", post(zones::clone))
         .route("/api/zones/{zone}/convert", post(zones::convert))
-        .route("/api/cache/flush", post(admin::flush_cache))
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))
         .route("/api/apps", get(apps::list))
@@ -204,10 +203,17 @@ pub fn router(state: ApiState) -> Router {
             state.clone(),
             request::enforce_secondary_read_only,
         ));
+    // Compatibility routes authenticate themselves (Bearer or `token`
+    // parameter) but still obey the read-only secondary guard.
+    let compat = compat::routes().route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        request::enforce_secondary_read_only,
+    ));
 
     Router::new()
         .route("/", get(public::index))
         .route("/health", get(public::health))
+        .route("/api/status", get(status::status).post(status::status))
         .route(
             "/api/login",
             post(public::login).layer(DefaultBodyLimit::max(4 * 1024)),
@@ -219,11 +225,21 @@ pub fn router(state: ApiState) -> Router {
                 .post(doh::query_post)
                 .layer(DefaultBodyLimit::max(65_535)),
         )
+        .merge(compat)
         .merge(cluster_notify)
         .merge(protected)
         .fallback(not_found)
         .layer(middleware::from_fn(request::security_headers))
-        .layer(TraceLayer::new_for_http())
+        // Log only the path: query strings can carry credentials or tokens.
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<axum::body::Body>| {
+                tracing::debug_span!(
+                    "request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                )
+            },
+        ))
         .layer(ServiceBuilder::new().layer(ConcurrencyLimitLayer::new(1024)))
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT))
         .with_state(state)

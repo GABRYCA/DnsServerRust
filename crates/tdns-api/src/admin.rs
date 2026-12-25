@@ -419,16 +419,6 @@ pub async fn delete_group(
     Ok(Json(json!({ "status": "ok" })))
 }
 
-/// `POST /api/cache/flush`
-pub async fn flush_cache(
-    State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
-) -> Result<Json<Value>, ApiError> {
-    require(&principal, Section::Cache, Permissions::MODIFY)?;
-    state.control().cache().flush().await;
-    Ok(Json(json!({ "status": "ok" })))
-}
-
 /// `GET /api/blocklist`
 pub async fn blocklist(
     State(state): State<ApiState>,

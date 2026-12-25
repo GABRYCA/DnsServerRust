@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use tdns_core::{
     auth::{Permissions, Principal, Section},
     config::Config,
+    control::ServerControl,
 };
 
 use crate::{ApiState, error::ApiError};
@@ -66,7 +67,7 @@ where
 
 /// The peer address, or the first `X-Forwarded-For` entry when the peer is a
 /// configured trusted proxy.
-fn client_ip(parts: &Parts, config: &Config) -> IpAddr {
+pub(crate) fn client_ip(parts: &Parts, config: &Config) -> IpAddr {
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -134,21 +135,32 @@ pub async fn require_auth(
     Ok(next.run(request).await)
 }
 
+/// Whether this node is currently a read-only cluster secondary.
+///
+/// The role is read from the runtime state, so a promotion or step-down takes
+/// effect without a restart.
+pub(crate) fn is_read_only_secondary(control: &ServerControl) -> bool {
+    use tdns_core::config::ClusterRole;
+
+    let cluster = &control.config().cluster;
+    cluster.enabled
+        && cluster.secondary_read_only
+        && control.cluster_role() == ClusterRole::Secondary
+}
+
 /// Reject mutating API calls on a cluster secondary when
 /// `cluster.secondary_read_only` is set. Node-local auth operations stay
 /// allowed, and so does the notify endpoint (it is outside the protected
-/// router). Upstream instead proxies primary-only calls to the primary; a
-/// hard lock is simpler and matches this project's documented intent.
+/// router). Requests handled by the compatibility layer are skipped here: it
+/// enforces the same guard itself so the rejection uses its own envelope.
+/// Upstream instead proxies primary-only calls to the primary; a hard lock is
+/// simpler and matches this project's documented intent.
 pub async fn enforce_secondary_read_only(
     State(state): State<ApiState>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    use tdns_core::config::ClusterRole;
-
     let control = state.control();
-    let config = control.config();
-    let cluster = &config.cluster;
     let mutating = matches!(
         *request.method(),
         axum::http::Method::POST
@@ -156,17 +168,19 @@ pub async fn enforce_secondary_read_only(
             | axum::http::Method::PATCH
             | axum::http::Method::DELETE
     );
-    // The role is read from the runtime state: a promotion or step-down
-    // takes effect without a restart.
-    if cluster.enabled
-        && control.cluster_role() == ClusterRole::Secondary
-        && cluster.secondary_read_only
-        && mutating
-    {
+    if is_read_only_secondary(control) && mutating && !crate::compat::handles_read_only(&request) {
         let path = request.uri().path();
         let node_local = matches!(
             path,
-            "/api/logout" | "/api/auth/token" | "/api/auth/password" | "/api/cluster/promote"
+            "/api/logout"
+                | "/api/auth/token"
+                | "/api/auth/password"
+                | "/api/cluster/promote"
+                | "/api/status"
+                | "/api/user/login"
+                | "/api/user/logout"
+                | "/api/user/session/get"
+                | "/api/user/createToken"
         );
         if !node_local {
             return Err(ApiError::conflict(

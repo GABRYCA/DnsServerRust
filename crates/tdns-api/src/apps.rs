@@ -40,13 +40,9 @@ fn app_json(info: &tdns_core::apps::AppInfo) -> Value {
     })
 }
 
-/// `GET /api/apps` - installed apps with their loaded DNS apps.
-pub async fn list(
-    State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
-) -> Result<Json<Value>, ApiError> {
-    require(&principal, Section::Apps, Permissions::VIEW)?;
-    let control = state.control();
+/// Loaded and installed apps plus loader warnings. Shared by the native
+/// `/api/apps` route and the Technitium-compatible `/api/apps/list` route.
+pub(crate) fn apps_value(control: &tdns_core::control::ServerControl) -> Value {
     let config = &control.config().apps;
     let (installed, warnings) = loader::scan_installed(config);
 
@@ -74,7 +70,16 @@ pub async fn list(
         }));
     }
     apps.extend(unowned);
-    Ok(Json(json!({ "apps": apps, "warnings": warnings })))
+    json!({ "apps": apps, "warnings": warnings })
+}
+
+/// `GET /api/apps` - installed apps with their loaded DNS apps.
+pub async fn list(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Apps, Permissions::VIEW)?;
+    Ok(Json(apps_value(state.control())))
 }
 
 /// `GET /api/apps/{name}/config`
