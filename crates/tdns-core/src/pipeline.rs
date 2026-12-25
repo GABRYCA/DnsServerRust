@@ -74,6 +74,30 @@ pub async fn resolve(
             QuerySource::Error,
         ));
     }
+    // EDNS Client Cookies (RFC 7873): when enabled, a well-formed COOKIE
+    // option gets a server cookie on every response built from this
+    // builder; a malformed length is FORMERR. Disabled (the default, for
+    // upstream parity) the option is ignored entirely.
+    if control.config().server.edns_cookies_enabled {
+        match control
+            .cookies()
+            .evaluate(request.cookie(), peer, crate::cookies::now_unix())
+        {
+            Some(crate::cookies::CookieDecision::Malformed) => {
+                return Some(finish(
+                    control,
+                    request,
+                    peer,
+                    builder.rcode(ResponseCode::FormErr).into_message(),
+                    QuerySource::Error,
+                ));
+            }
+            Some(crate::cookies::CookieDecision::Send(cookie)) => {
+                builder.set_cookie_option(&cookie);
+            }
+            None => {}
+        }
+    }
     // NOTIFY (RFC 1996) is a query-opcode message handled before the
     // "not implemented" reply for every other non-QUERY opcode.
     if request.op_code() == OpCode::Notify {

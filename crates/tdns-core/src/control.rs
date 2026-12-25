@@ -334,6 +334,8 @@ pub struct ServerControl {
     notify_rx: Mutex<Option<mpsc::Receiver<(Name, u32)>>>,
     /// Enabled DNS apps, sorted by preference. Empty disables every hook.
     apps: Arc<AppRegistry>,
+    /// EDNS cookie issuer/verifier (secret fixed at startup).
+    cookies: Arc<crate::cookies::CookieService>,
 }
 
 impl ServerControl {
@@ -459,6 +461,7 @@ impl ServerControl {
             None => Stats::new(),
         };
 
+        let cookies = Arc::new(crate::cookies::CookieService::from_config(&config.server));
         Ok(Arc::new(Self {
             config: Arc::new(config),
             runtime: ArcSwap::from_pointee(runtime),
@@ -484,6 +487,7 @@ impl ServerControl {
             cluster_last_error: Mutex::new(None),
             notify_rx: Mutex::new(Some(notify_rx)),
             apps: Arc::new(apps),
+            cookies,
         }))
     }
 
@@ -494,6 +498,11 @@ impl ServerControl {
     /// actually in force.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The EDNS cookie issuer/verifier.
+    pub fn cookies(&self) -> &crate::cookies::CookieService {
+        &self.cookies
     }
 
     pub fn zones(&self) -> &ZoneStore {

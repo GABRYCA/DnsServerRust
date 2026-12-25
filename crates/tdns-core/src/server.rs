@@ -895,13 +895,17 @@ pub async fn handle_packet(
         Transport::Tcp | Transport::Dot => QueryClass::Tcp,
         Transport::Doh => QueryClass::Doh,
     };
+    let mut pad_requested = false;
     let response = match control.qpm().check(peer, class) {
         QpmDecision::Allow => match RequestView::new(&message) {
-            Ok(request) => match control.resolve_transport(&request, peer, transport).await {
-                Some(response) => response,
-                // A request-controller app dropped the query silently.
-                None => return None,
-            },
+            Ok(request) => {
+                pad_requested = request.padding_requested();
+                match control.resolve_transport(&request, peer, transport).await {
+                    Some(response) => response,
+                    // A request-controller app dropped the query silently.
+                    None => return None,
+                }
+            }
             Err(error) => {
                 debug!(%error, "invalid DNS request");
                 tdns_proto::message::ResponseBuilder::from_raw(&message, ResponseCode::FormErr)
@@ -929,7 +933,7 @@ pub async fn handle_packet(
             return Some(PacketOutcome::RateLimited);
         }
     };
-    encode_response(control, &response, transport)
+    encode_response(control, &response, transport, pad_requested)
 }
 
 /// Encode `response` for `transport`, truncating to the negotiated payload.
@@ -937,6 +941,7 @@ fn encode_response(
     control: &ServerControl,
     response: &Message,
     transport: Transport,
+    pad_requested: bool,
 ) -> Option<PacketOutcome> {
     // Use the payload size negotiated with this client (EDNS or 512), never
     // more than we are willing to receive. This bounds amplification.
@@ -948,13 +953,43 @@ fn encode_response(
         .unwrap_or(512)
         .min(server_max);
 
-    match encode_truncated(response, transport, negotiated) {
-        Ok(bytes) => Some(PacketOutcome::Response(bytes)),
+    let bytes = match encode_truncated(response, transport, negotiated) {
+        Ok(bytes) => bytes,
         Err(error) => {
             error!(%error, "cannot encode DNS response");
-            None
+            return None;
+        }
+    };
+
+    // EDNS Padding (RFC 7830/8467): only on encrypted transports, only when
+    // the client sent the option and the response carries EDNS, and never
+    // on TSIG-signed responses (padding would invalidate the signature).
+    // Pad to the configured block (default 468) after truncation; when the
+    // next block would exceed the negotiated payload, send unpadded.
+    let server = &control.config().server;
+    if pad_requested
+        && server.edns_padding_enabled
+        && transport.is_encrypted()
+        && response.edns.is_some()
+        && response.signature().is_none()
+    {
+        let block = usize::from(server.edns_padding_block_size.max(16));
+        let mut padded = response.clone();
+        if let Some(edns) = padded.edns.as_mut() {
+            let added = tdns_proto::message::set_padding_option(edns, bytes.len(), block);
+            let total = bytes.len() + added;
+            let limit = usize::from(negotiated)
+                .max(bytes.len())
+                .min(usize::from(u16::MAX));
+            if total <= limit
+                && let Ok(encoded) = tdns_proto::wire::encode(&padded)
+            {
+                return Some(PacketOutcome::Response(encoded));
+            }
         }
     }
+
+    Some(PacketOutcome::Response(bytes))
 }
 
 /// Build AXFR/IXFR response messages when the payload is a zone-transfer

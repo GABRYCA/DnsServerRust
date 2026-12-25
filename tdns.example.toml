@@ -15,6 +15,18 @@ qpm_enabled = true
 qpm_limits = []
 qpm_bypass = []
 qpm_sample_minutes = 5
+# EDNS Client Cookies (RFC 7873/9018): off by default (upstream never sends
+# cookies). When on, clients carrying a cookie get a server cookie back.
+# cookie_secret is the optional shared 128-bit SipHash key (32 hex chars,
+# env: TDNS_COOKIE_SECRET) so several nodes verify each other's cookies;
+# unset uses a random per-process secret.
+edns_cookies_enabled = false
+# cookie_secret = "00000000000000000000000000000000"
+# EDNS Padding (RFC 7830/8467): pad to the block size on encrypted
+# transports when the client requests it (env: TDNS_EDNS_PADDING_ENABLED,
+# TDNS_EDNS_PADDING_BLOCK_SIZE).
+edns_padding_enabled = true
+edns_padding_block_size = 468
 # Persist lifetime query statistics across restarts (env: TDNS_STATS_FILE):
 # stats_file = "data/stats.json"
 

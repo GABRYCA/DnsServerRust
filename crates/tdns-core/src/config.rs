@@ -71,6 +71,19 @@ impl Config {
         if let Some(value) = env_str("TDNS_QUERY_TIMEOUT_MS") {
             self.server.query_timeout_ms = parse_value(&value, "TDNS_QUERY_TIMEOUT_MS")?;
         }
+        if let Some(value) = env_str("TDNS_EDNS_COOKIES_ENABLED") {
+            self.server.edns_cookies_enabled = parse_value(&value, "TDNS_EDNS_COOKIES_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_COOKIE_SECRET") {
+            self.server.cookie_secret = Some(value);
+        }
+        if let Some(value) = env_str("TDNS_EDNS_PADDING_ENABLED") {
+            self.server.edns_padding_enabled = parse_value(&value, "TDNS_EDNS_PADDING_ENABLED")?;
+        }
+        if let Some(value) = env_str("TDNS_EDNS_PADDING_BLOCK_SIZE") {
+            self.server.edns_padding_block_size =
+                parse_value(&value, "TDNS_EDNS_PADDING_BLOCK_SIZE")?;
+        }
         if let Some(value) = env_str("TDNS_RECURSION") {
             self.recursion.mode = RecursionMode::from_str(&value)
                 .map_err(|err| Error::Config(format!("TDNS_RECURSION: {err}")))?;
@@ -344,6 +357,18 @@ impl Config {
                 "server.query_timeout_ms must be greater than zero".into(),
             ));
         }
+        if let Some(secret) = &self.server.cookie_secret
+            && decode_cookie_secret(secret).is_none()
+        {
+            return Err(Error::Config(
+                "server.cookie_secret must be 32 hex characters (128-bit key)".into(),
+            ));
+        }
+        if self.server.edns_padding_block_size < 16 {
+            return Err(Error::Config(
+                "server.edns_padding_block_size must be at least 16".into(),
+            ));
+        }
         if self.recursion.mode == RecursionMode::UseSpecifiedNetworkAcl {
             NetworkAcl::parse(&self.recursion.network_acl)?;
         }
@@ -463,6 +488,9 @@ impl Config {
         };
         redact(&mut copy.api.ldap.bind_password);
         redact(&mut copy.api.sso.client_secret);
+        if let Some(secret) = &mut copy.server.cookie_secret {
+            redact(secret);
+        }
         if let Some(token) = &mut copy.cluster.api_token {
             redact(token);
         }
@@ -508,6 +536,24 @@ pub struct ServerConfig {
     pub qpm_bypass: Vec<String>,
     /// Averaging window for QPM limits, in minutes.
     pub qpm_sample_minutes: u32,
+    /// Answer EDNS Client Cookies (RFC 7873/9018): issue a server cookie to
+    /// clients carrying an 8-byte client cookie (`TDNS_EDNS_COOKIES_ENABLED`).
+    /// Off by default for upstream parity (Technitium never sends cookies).
+    pub edns_cookies_enabled: bool,
+    /// 128-bit SipHash key for server cookies, as 32 hex characters
+    /// (`TDNS_COOKIE_SECRET`). When unset a random secret is generated per
+    /// process, so cookies stop verifying across restarts (permitted by
+    /// RFC 9018: clients re-learn). Several anycast nodes sharing a secret
+    /// validate each other's cookies. Redacted in settings output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cookie_secret: Option<String>,
+    /// Pad responses to `edns_padding_block_size` on encrypted transports
+    /// when the client sent the EDNS Padding option (RFC 7830/8467)
+    /// (`TDNS_EDNS_PADDING_ENABLED`). Padding is never used on UDP or plain
+    /// TCP.
+    pub edns_padding_enabled: bool,
+    /// Response padding block size in octets (RFC 8467 recommends 468).
+    pub edns_padding_block_size: u16,
     /// File where lifetime query statistics are persisted across restarts.
     /// `None` disables stats persistence.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -529,6 +575,21 @@ pub struct QpmLimitConfig {
     pub tcp_per_min: u64,
 }
 
+/// Decode a configured cookie secret: exactly 32 hex characters (16 bytes).
+pub(crate) fn decode_cookie_secret(secret: &str) -> Option<[u8; 16]> {
+    let bytes = secret.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out[index] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -548,6 +609,10 @@ impl Default for ServerConfig {
             qpm_limits: Vec::new(),
             qpm_bypass: Vec::new(),
             qpm_sample_minutes: 5,
+            edns_cookies_enabled: false,
+            cookie_secret: None,
+            edns_padding_enabled: true,
+            edns_padding_block_size: 468,
             stats_file: None,
         }
     }

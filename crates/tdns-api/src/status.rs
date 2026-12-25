@@ -168,6 +168,9 @@ fn preserve_secrets(config: &mut Config, current: &Config) {
     if config.api.sso.client_secret.is_empty() || config.api.sso.client_secret == REDACTED {
         config.api.sso.client_secret = current.api.sso.client_secret.clone();
     }
+    if matches!(config.server.cookie_secret.as_deref(), Some("" | REDACTED)) {
+        config.server.cookie_secret = current.server.cookie_secret.clone();
+    }
     if let Some(token) = &mut config.cluster.api_token
         && (token.is_empty() || *token == REDACTED)
     {

@@ -71,6 +71,15 @@ tcp_idle_timeout_secs = 30
 max_udp_payload = 1232
 max_concurrent_queries = 4096
 query_timeout_ms = 10000             # overall budget per client query
+# EDNS Client Cookies (RFC 7873/9018): off by default (upstream never sends
+# cookies). When on, clients carrying a cookie get a server cookie back.
+edns_cookies_enabled = false
+# Optional shared 128-bit SipHash key (32 hex chars) so several nodes can
+# verify each other's cookies; unset = random per-process secret.
+# cookie_secret = "00000000000000000000000000000000"
+# EDNS Padding (RFC 7830/8467) on encrypted transports when requested.
+edns_padding_enabled = true
+edns_padding_block_size = 468
 
 [recursion]
 # allow | deny | allowOnlyForPrivateNetworks | useSpecifiedNetworkAcl
@@ -141,6 +150,10 @@ query_log = false                   # privacy-sensitive
 | `TDNS_SERVER_DOMAIN` | `server.domain` |
 | `TDNS_UDP_WORKERS` | `server.udp_workers` |
 | `TDNS_MAX_UDP_PAYLOAD` | `server.max_udp_payload` |
+| `TDNS_EDNS_COOKIES_ENABLED` | `server.edns_cookies_enabled` |
+| `TDNS_COOKIE_SECRET` | `server.cookie_secret` (32 hex chars) |
+| `TDNS_EDNS_PADDING_ENABLED` | `server.edns_padding_enabled` |
+| `TDNS_EDNS_PADDING_BLOCK_SIZE` | `server.edns_padding_block_size` |
 | `TDNS_QUERY_TIMEOUT_MS` | `server.query_timeout_ms` |
 | `TDNS_RECURSION` | `recursion.mode` |
 | `TDNS_RECURSION_NETWORK_ACL` | `recursion.network_acl` (comma-separated) |

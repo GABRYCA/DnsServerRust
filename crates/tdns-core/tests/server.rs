@@ -1397,6 +1397,178 @@ async fn soa_answer_carries_edns_expire_when_requested() {
 }
 
 #[tokio::test]
+async fn edns_cookies_are_issued_only_when_enabled() {
+    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+
+    fn cookie_option(message: &Message) -> Option<Vec<u8>> {
+        match message
+            .edns
+            .as_ref()
+            .and_then(|edns| edns.option(EdnsCode::Cookie))
+        {
+            Some(EdnsOption::Unknown(10, data)) => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    fn cookie_query(cookie: Vec<u8>) -> Message {
+        let mut message = query("www.example.com.", RecordType::A);
+        let mut edns = tdns_proto::dns::Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(10, cookie));
+        message.set_edns(edns);
+        message
+    }
+
+    // Disabled by default (upstream parity): the option is ignored.
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap()),
+        )
+        .unwrap();
+    let response = udp_query(running.udp, &cookie_query(vec![1, 2, 3, 4, 5, 6, 7, 8])).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert!(cookie_option(&response).is_none());
+    running.stop().await;
+
+    // Enabled: an 8-byte client cookie bootstraps a 24-byte server cookie,
+    // replaying it is echoed, and a malformed length is FORMERR.
+    let mut config = Config::default();
+    config.server.edns_cookies_enabled = true;
+    config.server.cookie_secret = Some("00".repeat(16));
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap()),
+        )
+        .unwrap();
+
+    let response = udp_query(running.udp, &cookie_query(vec![1, 2, 3, 4, 5, 6, 7, 8])).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(response.answers.len(), 1);
+    let cookie = cookie_option(&response).expect("server cookie issued");
+    assert_eq!(cookie.len(), 24);
+    assert_eq!(&cookie[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(cookie[8], 1);
+
+    let response = udp_query(running.udp, &cookie_query(cookie.clone())).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(cookie_option(&response), Some(cookie));
+
+    let response = udp_query(running.udp, &cookie_query(vec![0u8; 12])).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::FormErr,
+        "{response:?}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn edns_padding_applies_only_on_encrypted_transports() {
+    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+
+    fn padding_option(message: &Message) -> Option<Vec<u8>> {
+        match message
+            .edns
+            .as_ref()
+            .and_then(|edns| edns.option(EdnsCode::Padding))
+        {
+            Some(EdnsOption::Unknown(12, data)) => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    fn padded_query() -> Message {
+        let mut message = query("www.example.com.", RecordType::A);
+        let mut edns = tdns_proto::dns::Edns::new();
+        edns.set_max_payload(4096);
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(12, Vec::new()));
+        message.set_edns(edns);
+        message
+    }
+
+    // UDP: padding is never applied (RFC 7830 section 6).
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap()),
+        )
+        .unwrap();
+    let response = udp_query(running.udp, &padded_query()).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(padding_option(&response).is_none());
+    running.stop().await;
+
+    // DoT: the response is padded to a 468-byte multiple, zero-filled.
+    let certificate_dir = tempfile::tempdir().unwrap();
+    let (certificate, private_key, certificate_pem) = test_certificate(certificate_dir.path());
+    let mut config = Config::default();
+    config.transports.dot_enabled = true;
+    config.transports.dot_listen = vec!["127.0.0.1:0".parse().unwrap()];
+    config.transports.tls_certificate = Some(certificate);
+    config.transports.tls_private_key = Some(private_key);
+    let running = start(config).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("www.example.com."), 60, "192.0.2.55".parse().unwrap()),
+        )
+        .unwrap();
+
+    let response = dot_query(running.dot[0], &certificate_pem, &padded_query()).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    let padding = padding_option(&response).expect("padding option on DoT");
+    assert!(padding.iter().all(|byte| *byte == 0));
+    assert_eq!(wire::encode(&response).unwrap().len() % 468, 0);
+
+    // Without the Padding option in the request, DoT answers stay unpadded.
+    let mut plain = query("www.example.com.", RecordType::A);
+    let mut edns = tdns_proto::dns::Edns::new();
+    edns.set_max_payload(4096);
+    plain.set_edns(edns);
+    let response = dot_query(running.dot[0], &certificate_pem, &plain).await;
+    assert!(padding_option(&response).is_none());
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn transfer_responses_carry_edns_expire_when_requested() {
     use tdns_proto::{
         dns::Edns,

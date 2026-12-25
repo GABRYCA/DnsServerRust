@@ -32,6 +32,12 @@ impl Transport {
     pub fn is_stream(self) -> bool {
         matches!(self, Self::Tcp | Self::Doh | Self::Dot | Self::Doq)
     }
+
+    /// Whether the transport encrypts the query (RFC 7830 section 6 permits
+    /// EDNS Padding only on encrypted transports).
+    pub fn is_encrypted(self) -> bool {
+        matches!(self, Self::Doh | Self::Dot | Self::Doq)
+    }
 }
 
 /// A validated view over an incoming DNS request.
@@ -120,6 +126,27 @@ impl<'a> RequestView<'a> {
     pub fn expire_requested(&self) -> bool {
         self.edns().is_some_and(expire_requested)
     }
+
+    /// Raw bytes of the first EDNS COOKIE option (RFC 7873), if present.
+    ///
+    /// hickory has no typed Cookie variant, so the option travels as
+    /// `EdnsOption::Unknown(10, data)`. Only the first option is considered,
+    /// as RFC 7873 section 5.2 requires.
+    pub fn cookie(&self) -> Option<&[u8]> {
+        match self.edns()?.option(EdnsCode::Cookie)? {
+            EdnsOption::Unknown(10, data) => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Whether the client sent an EDNS Padding option (RFC 7830). Any
+    /// padding content is accepted; only presence matters.
+    pub fn padding_requested(&self) -> bool {
+        matches!(
+            self.edns().and_then(|edns| edns.option(EdnsCode::Padding)),
+            Some(EdnsOption::Unknown(12, _))
+        )
+    }
 }
 
 /// The EDNS EXPIRE value (RFC 7314, option code 9) carried by `edns`.
@@ -157,6 +184,22 @@ pub fn set_expire_request(edns: &mut Edns) {
         .insert(EdnsOption::Unknown(9, Vec::new()));
 }
 
+/// Response padding block size recommended by RFC 8467 section 4.1.
+pub const RESPONSE_PADDING_BLOCK: usize = 468;
+
+/// Insert (or replace) the EDNS Padding option (RFC 7830) in `edns` so a
+/// message of `message_len` bytes (without the padding option) plus the
+/// 4-byte option header lands on a multiple of `block`. Returns the number
+/// of bytes added (header plus data). Padding is always the last option:
+/// any existing Padding option is removed first.
+pub fn set_padding_option(edns: &mut Edns, message_len: usize, block: usize) -> usize {
+    edns.options_mut().remove(EdnsCode::Padding);
+    let pad = (block - ((message_len + 4) % block)) % block;
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(12, vec![0u8; pad]));
+    pad + 4
+}
+
 /// Builds a DNS response based on an incoming request.
 #[derive(Debug)]
 pub struct ResponseBuilder {
@@ -172,6 +215,9 @@ pub struct ResponseBuilder {
     client_subnet: Option<ClientSubnet>,
     /// EDNS EXPIRE value to advertise (RFC 7314), when one was requested.
     expire: Option<u32>,
+    /// Complete EDNS COOKIE option value to send back (RFC 7873), when a
+    /// cookie was issued or validated.
+    cookie: Option<Vec<u8>>,
     rcode: ResponseCode,
     authoritative: bool,
     recursion_available: bool,
@@ -195,6 +241,7 @@ impl ResponseBuilder {
             max_payload: request.max_payload(4096),
             client_subnet: None,
             expire: None,
+            cookie: None,
             rcode: ResponseCode::NoError,
             authoritative: false,
             recursion_available,
@@ -228,6 +275,7 @@ impl ResponseBuilder {
                 .max(512),
             client_subnet: None,
             expire: None,
+            cookie: None,
             rcode,
             authoritative: false,
             recursion_available: false,
@@ -276,6 +324,13 @@ impl ResponseBuilder {
     /// Ignored unless the request carried EDNS.
     pub fn set_expire_option(&mut self, expire: u32) {
         self.expire = Some(expire);
+    }
+
+    /// Send `cookie` as the response's EDNS COOKIE option (RFC 7873):
+    /// client cookie (8 bytes) followed by server cookie (16 bytes).
+    /// Ignored unless the request carried EDNS.
+    pub fn set_cookie_option(&mut self, cookie: &[u8]) {
+        self.cookie = Some(cookie.to_vec());
     }
 
     pub fn add_answer(&mut self, record: Record) -> &mut Self {
@@ -330,6 +385,9 @@ impl ResponseBuilder {
             }
             if let Some(expire) = self.expire {
                 set_expire_option(&mut edns, expire);
+            }
+            if let Some(cookie) = self.cookie {
+                edns.options_mut().insert(EdnsOption::Unknown(10, cookie));
             }
             message.edns = Some(edns);
         }
@@ -601,6 +659,71 @@ mod tests {
         );
         assert_eq!(parsed.source_prefix(), 24);
         assert_eq!(parsed.scope_prefix(), 0);
+    }
+
+    #[test]
+    fn reads_cookie_and_padding_options() {
+        let mut message = request();
+        let view = RequestView::new(&message).unwrap();
+        assert!(view.cookie().is_none());
+        assert!(!view.padding_requested());
+
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(10, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(12, vec![9, 9]));
+        message.set_edns(edns);
+        let view = RequestView::new(&message).unwrap();
+        assert_eq!(view.cookie(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+        assert!(view.padding_requested());
+
+        assert!(Transport::Dot.is_encrypted());
+        assert!(Transport::Doh.is_encrypted());
+        assert!(Transport::Doq.is_encrypted());
+        assert!(!Transport::Udp.is_encrypted());
+        assert!(!Transport::Tcp.is_encrypted());
+    }
+
+    #[test]
+    fn response_builder_carries_cookie_when_requested() {
+        let mut message = request();
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(10, vec![0u8; 8]));
+        message.set_edns(edns);
+        let view = RequestView::new(&message).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.set_cookie_option(&[7u8; 24]);
+        let response = builder.into_message();
+        let edns = response.edns.as_ref().expect("response EDNS");
+        assert!(matches!(
+            edns.option(EdnsCode::Cookie),
+            Some(EdnsOption::Unknown(10, data)) if data == &vec![7u8; 24]
+        ));
+
+        // Without EDNS in the request there is no OPT to carry the option.
+        let plain = request();
+        let view = RequestView::new(&plain).unwrap();
+        let mut builder = ResponseBuilder::from_request(&view, true);
+        builder.set_cookie_option(&[7u8; 24]);
+        assert!(builder.into_message().edns.is_none());
+    }
+
+    #[test]
+    fn padding_option_aligns_message_to_block() {
+        for len in [0usize, 1, 100, 463, 464, 465, 1000, 4096] {
+            let mut edns = Edns::new();
+            let added = set_padding_option(&mut edns, len, RESPONSE_PADDING_BLOCK);
+            assert_eq!((len + added) % RESPONSE_PADDING_BLOCK, 0, "len {len}");
+            // Replacing keeps exactly one padding option.
+            let again = set_padding_option(&mut edns, len, RESPONSE_PADDING_BLOCK);
+            assert_eq!(added, again);
+            assert!(matches!(
+                edns.option(EdnsCode::Padding),
+                Some(EdnsOption::Unknown(12, data)) if data.iter().all(|b| *b == 0)
+            ));
+        }
     }
 
     #[test]

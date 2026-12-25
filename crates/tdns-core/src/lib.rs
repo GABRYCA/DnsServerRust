@@ -10,6 +10,7 @@ pub mod client;
 pub mod cluster;
 pub mod config;
 pub mod control;
+pub mod cookies;
 pub mod dhcp;
 pub mod dnssec;
 pub mod dnssec_validate;

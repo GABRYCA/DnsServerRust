@@ -8,6 +8,19 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- EDNS Client Cookies (RFC 7873/9018, opt-in) and EDNS Padding (RFC
+  7830/8467). Cookies: `server.edns_cookies_enabled` (off by default, as
+  upstream never sends them) issues RFC 9018 v1 server cookies
+  (SipHash-2-4 over client cookie + version/reserved/timestamp + client
+  IP; 1 h past / 5 min future acceptance, renewal after 30 min), answers
+  normally with a fresh cookie for client-only or invalid cookies, and
+  FORMERRs malformed lengths; `server.cookie_secret` (32 hex chars,
+  redacted) optionally shares verification across nodes, otherwise a
+  random per-process secret is used. Padding: responses on encrypted
+  transports (DoT/DoH/DoQ) are zero-padded to 468-byte blocks
+  (`server.edns_padding_block_size`) when the client sent the Padding
+  option, never on UDP/plain TCP, never past the negotiated payload, and
+  never on TSIG-signed responses.
 - DNS Rebinding Protection builtin (enabled with
   `[apps] enabled = ["dns-rebinding-protection"]`): post-processor stripping
   private-network A/AAAA answers from non-authoritative responses, exempting
