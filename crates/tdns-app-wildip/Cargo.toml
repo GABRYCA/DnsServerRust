@@ -1,0 +1,19 @@
+[package]
+name = "tdns-app-wildip"
+description = "Wild IP DNS app plugin (WildIp.App) for the tdns-app-abi ABI: answers with the IP embedded in the subdomain (sslip.io style)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "tdns_app_wildip"
+crate-type = ["cdylib"]
+
+[dependencies]
+tdns-app-abi = { workspace = true }
+serde_json = "1.0.157"
+ipnet = "2.12.3"

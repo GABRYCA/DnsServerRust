@@ -1,0 +1,12 @@
+# Wild IP app manifest installed under apps.folder/<folder>/app.toml.
+#
+# `library` is resolved inside this folder only (a bare name tries the
+# platform's shared-library file names). `name` is the display name; the app
+# name an APP record references is declared by the plugin descriptor itself.
+library = "tdns_app_wildip"
+name = "Wild IP"
+preference = 100
+description = "Returns the IP address that was embedded in the subdomain name for A and AAAA queries, including compact hexadecimal IPv4 labels. It works similar to sslip.io."
+version = "9.0"
+# This app requires no global configuration; the optional allowedNetworks
+# list lives in each APP record, e.g. {"allowedNetworks":["0.0.0.0/0","::/0"]}.

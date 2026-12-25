@@ -777,6 +777,104 @@ async fn weighted_round_robin_builtin_answers_address_and_cname() {
     running.stop().await;
 }
 
+/// Locate the Wild IP plugin built for this target directory.
+fn wildip_library() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let target = executable.parent()?.parent()?;
+    let candidates = if cfg!(windows) {
+        vec!["tdns_app_wildip.dll"]
+    } else if cfg!(target_os = "macos") {
+        vec!["libtdns_app_wildip.dylib"]
+    } else {
+        vec!["libtdns_app_wildip.so"]
+    };
+    candidates
+        .into_iter()
+        .map(|candidate| target.join(candidate))
+        .find(|path| path.is_file())
+}
+
+#[tokio::test]
+async fn wildip_plugin_answers_embedded_ips_from_app_folder() {
+    let Some(library) = wildip_library() else {
+        eprintln!("skipping: tdns-app-wildip has not been built");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let apps_folder = dir.path().join("apps");
+    let app_folder = apps_folder.join("Wild-IP-Full");
+    std::fs::create_dir_all(&app_folder).unwrap();
+    std::fs::copy(&library, app_folder.join(library.file_name().unwrap())).unwrap();
+    std::fs::write(
+        app_folder.join("app.toml"),
+        format!(
+            "library = {:?}\nname = \"Wild IP\"\npreference = 10\n",
+            library.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut config = Config::default();
+    config.apps.folder = apps_folder;
+    let running = start(config).await;
+
+    let loaded = running.control.apps().find("Wild IP").expect("app loaded");
+    assert_eq!(loaded.app_class_path(), Some("WildIp.App"));
+
+    running
+        .control
+        .zones()
+        .create(&name("example.com."))
+        .unwrap();
+    add_app_record(
+        &running.control,
+        "example.com.",
+        "ip.example.com.",
+        "Wild IP",
+        "WildIp.App",
+        "",
+    );
+
+    // Dotted decimal IPv4 embedded in the subdomain.
+    let response = udp_query(
+        running.udp,
+        &query("192.168.1.10.ip.example.com.", RecordType::A),
+    )
+    .await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    match &response.answers[0].data {
+        tdns_proto::dns::RData::A(address) => {
+            assert_eq!(address.0, Ipv4Addr::new(192, 168, 1, 10))
+        }
+        other => panic!("unexpected answer {other:?}"),
+    }
+
+    // Non-A/AAAA below the owner is an explicit NODATA with the zone SOA.
+    let response = udp_query(
+        running.udp,
+        &query("192.168.1.10.ip.example.com.", RecordType::TXT),
+    )
+    .await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(response.answers.is_empty());
+    assert!(
+        response
+            .authorities
+            .iter()
+            .any(|record| record.record_type() == RecordType::SOA)
+    );
+    running.stop().await;
+}
+
 #[test]
 fn loader_and_registry_are_reexported() {
     // Keep the module paths used above stable.

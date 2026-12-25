@@ -8,6 +8,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Wild IP DNS app full port (`crates/tdns-app-wildip`, `WildIp.App`):
+  sslip.io-style answers for IPs embedded in the subdomain — dotted or
+  dashed decimal IPv4, compact 8-hex IPv4 labels, dashed IPv6 and compact
+  32-hex IPv6 labels — with the optional per-record `allowedNetworks`
+  restriction, NODATA for family mismatches and non-A/AAAA qtypes, and
+  abstention for unparseable names. Four-group dashed labels read as IPv4
+  (upstream's IPv6-first parse reads them as IPv6 groups). The
+  `tdns-app-example` crate stays as the minimal ABI demo.
 - Weighted Round Robin DNS app (builtin, enabled with
   `[apps] enabled = ["weighted-round-robin"]`): `WeightedRoundRobin.Address`
   answers A/AAAA and `WeightedRoundRobin.CNAME` answers CNAME from per-record

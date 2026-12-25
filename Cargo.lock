@@ -3522,6 +3522,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdns-app-wildip"
+version = "0.5.0"
+dependencies = [
+ "ipnet",
+ "serde_json",
+ "tdns-app-abi",
+]
+
+[[package]]
 name = "tdns-core"
 version = "0.5.0"
 dependencies = [

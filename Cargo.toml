@@ -8,6 +8,7 @@ members = [
     "crates/tdns-app-example",
     "crates/tdns-app-nodata",
     "crates/tdns-app-whatismydns",
+    "crates/tdns-app-wildip",
     "crates/tdns-core",
     "crates/tdns-proto",
     "xtask",
