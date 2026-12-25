@@ -39,9 +39,10 @@ pub mod loader;
 pub mod record;
 
 use arc_swap::ArcSwap;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
 use tdns_proto::{
-    dns::{DNSClass, Message, Name, OpCode, Record, RecordType, ResponseCode},
+    dns::{DNSClass, Message, Name, OpCode, RData, Record, RecordType, ResponseCode},
     message::{RequestView, Transport},
     name::NameExt,
     record as rr,
@@ -441,6 +442,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "refuse-list",
         "query-logger",
         "weighted-round-robin",
+        "dns-rebinding-protection",
     ]
 }
 
@@ -465,6 +467,7 @@ pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
             "refuse-list" => Box::new(RefuseListApp::default()),
             "query-logger" => Box::new(QueryLoggerApp::default()),
             "weighted-round-robin" => Box::new(WeightedRoundRobinApp),
+            "dns-rebinding-protection" => Box::new(RebindingProtectionApp::default()),
             other => {
                 let warning = format!(
                     "unknown app {other:?}; built-in apps are {:?}",
@@ -959,6 +962,174 @@ impl DnsApp for WeightedRoundRobinApp {
     }
 }
 
+/// Upstream `dnsApp.config` defaults for DNS rebinding protection.
+const REBINDING_DEFAULT_NETWORKS: &[&str] = &[
+    "10.0.0.0/8",
+    "127.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RebindingConfig {
+    #[serde(default = "default_true")]
+    enable_protection: bool,
+    #[serde(default)]
+    bypass_networks: Vec<String>,
+    #[serde(default = "default_private_networks")]
+    private_networks: Vec<String>,
+    #[serde(default = "default_private_domains")]
+    private_domains: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_private_networks() -> Vec<String> {
+    REBINDING_DEFAULT_NETWORKS
+        .iter()
+        .map(|network| (*network).to_owned())
+        .collect()
+}
+
+fn default_private_domains() -> Vec<String> {
+    vec!["home.arpa".to_owned()]
+}
+
+fn parse_networks(texts: &[String]) -> Result<Vec<IpNet>, String> {
+    texts
+        .iter()
+        .map(|text| {
+            let text = text.trim();
+            match text.parse::<IpNet>() {
+                Ok(network) => Ok(network),
+                Err(_) => text
+                    .parse::<IpAddr>()
+                    .map(IpNet::from)
+                    .map_err(|error| format!("invalid network {text:?}: {error}")),
+            }
+        })
+        .collect()
+}
+
+fn network_contains(networks: &[IpNet], address: IpAddr) -> bool {
+    networks
+        .iter()
+        .any(|network| match (network.addr(), address) {
+            (IpAddr::V4(net_addr), IpAddr::V4(addr)) => {
+                Ipv4Net::new(net_addr, network.prefix_len()).is_ok_and(|net| net.contains(&addr))
+            }
+            (IpAddr::V6(net_addr), IpAddr::V6(addr)) => {
+                Ipv6Net::new(net_addr, network.prefix_len()).is_ok_and(|net| net.contains(&addr))
+            }
+            _ => false,
+        })
+}
+
+/// `DNS Rebinding Protection` builtin: strips private-network A/AAAA
+/// answers from non-authoritative responses unless the owner is under a
+/// configured private domain or the client is on a bypass network (port of
+/// upstream's DnsRebindingProtectionApp; enable with
+/// `[apps] enabled = ["dns-rebinding-protection"]`).
+///
+/// Configuration (JSON): `enableProtection` (default true),
+/// `privateNetworks` (default: the upstream `dnsApp.config` list),
+/// `privateDomains` (default `["home.arpa"]`), `bypassNetworks` (default
+/// none). An empty configuration uses those defaults. Deviation: blocked
+/// responses are not distinguishable in the modelled response, so the
+/// upstream blocked-response exemption cannot be honoured; block-list
+/// address-mode answers in a private range would be stripped too.
+#[derive(Debug, Default)]
+pub struct RebindingProtectionApp {
+    enable: bool,
+    private_networks: Vec<IpNet>,
+    private_domains: HashSet<String>,
+    bypass_networks: Vec<IpNet>,
+}
+
+impl RebindingProtectionApp {
+    fn is_private_domain(&self, name: &Name) -> bool {
+        let full = name.to_string();
+        let mut domain = full.trim_end_matches('.').to_ascii_lowercase();
+        loop {
+            if self.private_domains.contains(domain.as_str()) {
+                return true;
+            }
+            match domain.find('.') {
+                Some(index) => domain.drain(..=index),
+                None => return false,
+            };
+        }
+    }
+
+    fn is_rebinding_attempt(&self, record: &Record) -> bool {
+        let address = match &record.data {
+            RData::A(address) => IpAddr::V4(address.0),
+            RData::AAAA(address) => IpAddr::V6(address.0),
+            _ => return false,
+        };
+        !self.is_private_domain(&record.name) && network_contains(&self.private_networks, address)
+    }
+}
+
+impl DnsApp for RebindingProtectionApp {
+    fn name(&self) -> &'static str {
+        "DNS Rebinding Protection"
+    }
+
+    fn builtin(&self) -> bool {
+        true
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some("Protects from DNS rebinding attacks using configured private domains and networks.")
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: RebindingConfig = if config.trim().is_empty() {
+            RebindingConfig {
+                enable_protection: true,
+                bypass_networks: Vec::new(),
+                private_networks: default_private_networks(),
+                private_domains: default_private_domains(),
+            }
+        } else {
+            serde_json::from_str(config)
+                .map_err(|error| format!("invalid dns-rebinding-protection config: {error}"))?
+        };
+        self.enable = parsed.enable_protection;
+        self.private_networks = parse_networks(&parsed.private_networks)?;
+        self.bypass_networks = parse_networks(&parsed.bypass_networks)?;
+        self.private_domains = parsed
+            .private_domains
+            .into_iter()
+            .map(|domain| domain.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .collect();
+        Ok(())
+    }
+
+    fn post_process(&self, request: &RequestInfo, response: &mut AppResponse) -> PostAction {
+        // Do not filter authoritative responses: rebinding there is
+        // intentional (the zone is hosted locally).
+        if !self.enable || response.authoritative {
+            return PostAction::Continue;
+        }
+        if network_contains(&self.bypass_networks, request.peer) {
+            return PostAction::Continue;
+        }
+        response
+            .answers
+            .retain(|record| !self.is_rebinding_attempt(record));
+        PostAction::Continue
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,6 +1206,101 @@ mod tests {
             "missing property yields no entries"
         );
         assert!(wrr_addresses("junk", "ipv4Addresses", false).is_empty());
+    }
+
+    #[test]
+    fn rebinding_protection_filters_private_answers_unless_exempt() {
+        let mut app = RebindingProtectionApp::default();
+        app.initialize("").expect("defaults");
+        let info = request_info("rebind.example.com.", RecordType::A);
+        let mut response = AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: false,
+            answers: vec![
+                rr::a(
+                    Name::from_ascii("rebind.example.com.").unwrap(),
+                    60,
+                    Ipv4Addr::new(192, 168, 1, 5),
+                ),
+                rr::a(
+                    Name::from_ascii("rebind.example.com.").unwrap(),
+                    60,
+                    Ipv4Addr::new(203, 0, 113, 9),
+                ),
+                rr::txt(
+                    Name::from_ascii("rebind.example.com.").unwrap(),
+                    60,
+                    "kept".to_owned(),
+                ),
+            ],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert_eq!(app.post_process(&info, &mut response), PostAction::Continue);
+        // The private A record is stripped; public A and TXT stay.
+        assert_eq!(response.answers.len(), 2);
+        assert!(
+            matches!(response.answers[0].data, RData::A(ip) if ip.0 == Ipv4Addr::new(203, 0, 113, 9))
+        );
+
+        // Private domains keep their private answers (parent-domain walk).
+        let mut response = AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: false,
+            answers: vec![rr::a(
+                Name::from_ascii("host.home.arpa.").unwrap(),
+                60,
+                Ipv4Addr::new(192, 168, 1, 5),
+            )],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        app.post_process(&info, &mut response);
+        assert_eq!(response.answers.len(), 1);
+
+        // Authoritative responses are never filtered.
+        response.authoritative = true;
+        response.answers = vec![rr::a(
+            Name::from_ascii("rebind.example.com.").unwrap(),
+            60,
+            Ipv4Addr::new(192, 168, 1, 5),
+        )];
+        app.post_process(&info, &mut response);
+        assert_eq!(response.answers.len(), 1);
+    }
+
+    #[test]
+    fn rebinding_protection_honours_bypass_networks_and_disable_flag() {
+        let mut app = RebindingProtectionApp::default();
+        app.initialize(r#"{"bypassNetworks":["198.51.100.0/24"]}"#)
+            .expect("config");
+        let mut info = request_info("rebind.example.com.", RecordType::A);
+        info.peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let mut response = AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: false,
+            answers: vec![rr::a(
+                Name::from_ascii("rebind.example.com.").unwrap(),
+                60,
+                Ipv4Addr::new(10, 0, 0, 9),
+            )],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        app.post_process(&info, &mut response);
+        assert_eq!(response.answers.len(), 1, "bypass client is exempt");
+
+        let mut disabled = RebindingProtectionApp::default();
+        disabled
+            .initialize(r#"{"enableProtection":false}"#)
+            .expect("config");
+        info.peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        disabled.post_process(&info, &mut response);
+        assert_eq!(
+            response.answers.len(),
+            1,
+            "disabled protection never filters"
+        );
     }
 
     fn request_info(value: &str, qtype: RecordType) -> RequestInfo {

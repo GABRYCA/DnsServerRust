@@ -8,6 +8,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- DNS Rebinding Protection builtin (enabled with
+  `[apps] enabled = ["dns-rebinding-protection"]`): post-processor stripping
+  private-network A/AAAA answers from non-authoritative responses, exempting
+  configured private domains (default `home.arpa`, matched by parent walk)
+  and `bypassNetworks` clients; empty configuration uses upstream's default
+  private ranges. Blocked responses cannot be exempted (the modelled
+  response has no blocked tag).
 - Wild IP DNS app full port (`crates/tdns-app-wildip`, `WildIp.App`):
   sslip.io-style answers for IPs embedded in the subdomain — dotted or
   dashed decimal IPv4, compact 8-hex IPv4 labels, dashed IPv6 and compact

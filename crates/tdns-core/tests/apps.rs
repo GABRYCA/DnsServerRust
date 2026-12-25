@@ -875,6 +875,56 @@ async fn wildip_plugin_answers_embedded_ips_from_app_folder() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn rebinding_protection_strips_private_answers_through_the_pipeline() {
+    // Upstream that answers every A query with a private address.
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        loop {
+            let Ok((received, peer)) = upstream.recv_from(&mut buffer).await else {
+                break;
+            };
+            let query = wire::decode(&buffer[..received]).unwrap();
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            for question in &query.queries {
+                response.add_query(question.clone());
+                response.add_answer(rr::a(
+                    question.name().clone(),
+                    60,
+                    Ipv4Addr::new(192, 168, 55, 5),
+                ));
+            }
+            response.metadata.recursion_available = true;
+            let _ = upstream
+                .send_to(&wire::encode(&response).unwrap(), peer)
+                .await;
+        }
+    });
+
+    let mut config = Config::default();
+    config.recursion.forwarders = vec![upstream_address];
+    let running = start(config).await;
+    let mut protection = apps::RebindingProtectionApp::default();
+    protection.initialize("").expect("rebinding defaults");
+    running.control.apps().replace(vec![Arc::new(protection)]);
+
+    // Public name resolving to a private address: stripped by the app.
+    let response = udp_query(running.udp, &query("rebind.example.com.", RecordType::A)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(response.answers.is_empty(), "{response:?}");
+
+    // Private domain (home.arpa by default): the answer survives.
+    let response = udp_query(running.udp, &query("host.home.arpa.", RecordType::A)).await;
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    running.stop().await;
+}
+
 #[test]
 fn loader_and_registry_are_reexported() {
     // Keep the module paths used above stable.
