@@ -714,6 +714,69 @@ async fn autoptr_plugin_answers_ptr_and_nodata_from_app_folder() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn weighted_round_robin_builtin_answers_address_and_cname() {
+    let running = start(Config::default()).await;
+    running
+        .control
+        .zones()
+        .create(&name("example.com."))
+        .unwrap();
+    running
+        .control
+        .apps()
+        .replace(vec![Arc::new(apps::WeightedRoundRobinApp)]);
+
+    // Single surviving entry (the other is disabled / weight 0), so the
+    // weighted pick is deterministic.
+    add_app_record(
+        &running.control,
+        "example.com.",
+        "app.example.com.",
+        "Weighted Round Robin",
+        "WeightedRoundRobin.Address",
+        r#"{"ipv4Addresses":[
+            {"address":"192.0.2.1","weight":5,"enabled":false},
+            {"address":"192.0.2.2","weight":0},
+            {"address":"192.0.2.3","weight":1}
+        ]}"#,
+    );
+    let response = udp_query(running.udp, &query("app.example.com.", RecordType::A)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    match &response.answers[0].data {
+        tdns_proto::dns::RData::A(address) => assert_eq!(address.0, Ipv4Addr::new(192, 0, 2, 3)),
+        other => panic!("unexpected answer {other:?}"),
+    }
+
+    add_app_record(
+        &running.control,
+        "example.com.",
+        "alias.example.com.",
+        "Weighted Round Robin",
+        "WeightedRoundRobin.CNAME",
+        r#"{"cnames":[{"domain":"target.example.com","weight":1}]}"#,
+    );
+    let response = udp_query(running.udp, &query("alias.example.com.", RecordType::CNAME)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    match &response.answers[0].data {
+        tdns_proto::dns::RData::CNAME(target) => {
+            assert_eq!(target.0, name("target.example.com."))
+        }
+        other => panic!("unexpected answer {other:?}"),
+    }
+    running.stop().await;
+}
+
 #[test]
 fn loader_and_registry_are_reexported() {
     // Keep the module paths used above stable.

@@ -8,6 +8,15 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Weighted Round Robin DNS app (builtin, enabled with
+  `[apps] enabled = ["weighted-round-robin"]`): `WeightedRoundRobin.Address`
+  answers A/AAAA and `WeightedRoundRobin.CNAME` answers CNAME from per-record
+  JSON address/domain lists with upstream's weighted 1..100 selection
+  (disabled or malformed entries are skipped). DNS apps may now register
+  several APP class paths (`DnsApp::app_class_paths`), the dynamic loader
+  only rejects same-name apps with overlapping class paths, and the apps API
+  reports all class paths. At the zone apex CNAME is answered instead of
+  upstream's ANAME, which this server does not implement.
 - What Is My Dns and NO DATA DNS app ports: `crates/tdns-app-whatismydns`
   (`WhatIsMyDns.App`) answers A/AAAA/TXT at the APP owner (or wildcard) with
   the client's own address, and `crates/tdns-app-nodata` (`NoData.App`)

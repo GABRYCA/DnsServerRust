@@ -169,6 +169,18 @@ pub trait DnsApp: Send + Sync {
         None
     }
 
+    /// Every class path handled for APP records. Defaults to the single
+    /// [`app_class_path`](DnsApp::app_class_path); apps with several handlers
+    /// (upstream's `WeightedRoundRobin.Address` + `.CNAME`) override this.
+    fn app_class_paths(&self) -> Vec<&str> {
+        self.app_class_path().into_iter().collect()
+    }
+
+    /// Compiled into this build rather than loaded from `apps.folder`.
+    fn builtin(&self) -> bool {
+        false
+    }
+
     /// Human readable description (shown by the apps API).
     fn description(&self) -> Option<&str> {
         None
@@ -269,7 +281,7 @@ impl AppSnapshot {
         });
         let mut app_handlers = HashMap::new();
         for app in &apps {
-            if let Some(class_path) = app.app_class_path() {
+            for class_path in app.app_class_paths() {
                 app_handlers
                     .entry((app.name().to_owned(), class_path.to_owned()))
                     .or_insert_with(|| Arc::clone(app));
@@ -305,6 +317,8 @@ pub struct AppInfo {
     pub name: String,
     pub preference: u32,
     pub class_path: Option<String>,
+    /// Every APP class path this app handles (first is `class_path`).
+    pub class_paths: Vec<String>,
     pub description: Option<String>,
     pub version: Option<String>,
     /// Installation folder of a dynamically loaded app.
@@ -315,14 +329,20 @@ pub struct AppInfo {
 
 impl AppInfo {
     fn from_app(app: &dyn DnsApp) -> Self {
+        let class_paths: Vec<String> = app
+            .app_class_paths()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         Self {
             name: app.name().to_owned(),
             preference: app.preference(),
-            class_path: app.app_class_path().map(str::to_owned),
+            class_path: class_paths.first().cloned(),
+            class_paths,
             description: app.description().map(str::to_owned),
             version: app.version().map(str::to_owned),
             folder: app.folder().map(str::to_owned),
-            builtin: builtin_names().contains(&app.name()),
+            builtin: app.builtin(),
         }
     }
 }
@@ -416,7 +436,12 @@ impl AppRegistry {
 
 /// Names of the apps compiled into this build.
 pub fn builtin_names() -> &'static [&'static str] {
-    &["synthesizer", "refuse-list", "query-logger"]
+    &[
+        "synthesizer",
+        "refuse-list",
+        "query-logger",
+        "weighted-round-robin",
+    ]
 }
 
 /// Build the complete app list described by `[apps]`: the enabled built-ins
@@ -439,6 +464,7 @@ pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
             "synthesizer" => Box::new(SynthesizerApp::default()),
             "refuse-list" => Box::new(RefuseListApp::default()),
             "query-logger" => Box::new(QueryLoggerApp::default()),
+            "weighted-round-robin" => Box::new(WeightedRoundRobinApp),
             other => {
                 let warning = format!(
                     "unknown app {other:?}; built-in apps are {:?}",
@@ -573,6 +599,10 @@ impl DnsApp for SynthesizerApp {
         "synthesizer"
     }
 
+    fn builtin(&self) -> bool {
+        true
+    }
+
     fn initialize(&mut self, config: &str) -> Result<(), String> {
         let parsed: SynthesizerConfig = serde_json::from_str(config)
             .map_err(|error| format!("invalid synthesizer config: {error}"))?;
@@ -651,6 +681,10 @@ impl DnsApp for RefuseListApp {
         "refuse-list"
     }
 
+    fn builtin(&self) -> bool {
+        true
+    }
+
     fn initialize(&mut self, config: &str) -> Result<(), String> {
         let parsed: RefuseListConfig = serde_json::from_str(config)
             .map_err(|error| format!("invalid refuse-list config: {error}"))?;
@@ -697,6 +731,10 @@ impl DnsApp for QueryLoggerApp {
         "query-logger"
     }
 
+    fn builtin(&self) -> bool {
+        true
+    }
+
     fn initialize(&mut self, config: &str) -> Result<(), String> {
         let parsed: QueryLoggerConfig = serde_json::from_str(config)
             .map_err(|error| format!("invalid query-logger config: {error}"))?;
@@ -728,6 +766,196 @@ impl DnsApp for QueryLoggerApp {
         if let Err(error) = written {
             debug!(%error, path = %path.display(), "query-logger write failed");
         }
+    }
+}
+
+/// `Weighted Round Robin` builtin: weighted-random A/AAAA/CNAME answers
+/// from APP records (port of upstream's WeightedRoundRobinApp; enable with
+/// `[apps] enabled = ["weighted-round-robin"]`).
+///
+/// The Address handler (`WeightedRoundRobin.Address`) reads
+/// `{"ipv4Addresses":[{"address":"1.1.1.1","weight":5,"enabled":true}],"ipv6Addresses":[...]}`;
+/// the CNAME handler (`WeightedRoundRobin.CNAME`) reads
+/// `{"cnames":[{"domain":"example.com","weight":5,"enabled":true}]}`.
+/// Selection mirrors upstream's weighted 1..100 ranges. Deviations: at the
+/// zone apex upstream answers its proprietary ANAME type, which this server
+/// does not implement, so CNAME is answered there too; malformed entries
+/// (bad address/domain, missing or non-positive weight, non-boolean
+/// `enabled`) are skipped instead of failing the whole handler.
+#[derive(Debug, Default)]
+pub struct WeightedRoundRobinApp;
+
+fn wrr_enabled(entry: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match entry.get("enabled") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(_) => false,
+    }
+}
+
+fn wrr_weight(entry: &serde_json::Map<String, serde_json::Value>) -> Option<i64> {
+    let weight = entry.get("weight")?.as_i64()?;
+    (weight >= 1).then_some(weight)
+}
+
+/// Upstream's selection: a uniform 1..=100 draw walks cumulative
+/// `weight * 100 / total` ranges (integer division), with the last entry
+/// extended to 100.
+fn wrr_pick(weights: &[i64], selection: i64) -> Option<usize> {
+    let total: i64 = weights.iter().sum();
+    if total <= 0 || !(1..=100).contains(&selection) {
+        return None;
+    }
+    let mut range_to: i64 = 0;
+    for (index, weight) in weights.iter().enumerate() {
+        let range_from = range_to + 1;
+        if index == weights.len() - 1 {
+            range_to = 100;
+        } else {
+            range_to += weight * 100 / total;
+        }
+        if (range_from..=range_to).contains(&selection) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn wrr_addresses(data: &str, property: &str, ipv6: bool) -> Vec<(IpAddr, i64)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Vec::new();
+    };
+    let Some(entries) = value.get(property).and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        if !wrr_enabled(entry) {
+            continue;
+        }
+        let Some(address) = entry
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.trim().parse::<IpAddr>().ok())
+        else {
+            continue;
+        };
+        if address.is_ipv6() != ipv6 {
+            continue;
+        }
+        let Some(weight) = wrr_weight(entry) else {
+            continue;
+        };
+        out.push((address, weight));
+    }
+    out
+}
+
+fn wrr_cnames(data: &str) -> Vec<(Name, i64)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Vec::new();
+    };
+    let Some(entries) = value.get("cnames").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        if !wrr_enabled(entry) {
+            continue;
+        }
+        let Some(domain) = entry
+            .get("domain")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| parse_fqdn(text).ok())
+        else {
+            continue;
+        };
+        let Some(weight) = wrr_weight(entry) else {
+            continue;
+        };
+        out.push((domain, weight));
+    }
+    out
+}
+
+impl DnsApp for WeightedRoundRobinApp {
+    fn name(&self) -> &'static str {
+        "Weighted Round Robin"
+    }
+
+    fn builtin(&self) -> bool {
+        true
+    }
+
+    fn app_class_path(&self) -> Option<&str> {
+        Some("WeightedRoundRobin.Address")
+    }
+
+    fn app_class_paths(&self) -> Vec<&str> {
+        vec!["WeightedRoundRobin.Address", "WeightedRoundRobin.CNAME"]
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some("Returns A, AAAA and CNAME records using weighted round-robin load balancing.")
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some("5.0")
+    }
+
+    fn app_record(
+        &self,
+        request: &RequestInfo,
+        context: &AppRecordContext<'_>,
+    ) -> Option<AppResponse> {
+        let wildcard = context.owner.to_string().starts_with('*');
+        if request.name.canonical() != context.owner.canonical() && !wildcard {
+            return None;
+        }
+        let ttl = context.ttl;
+        let answer = match context.data.class_path() {
+            "WeightedRoundRobin.Address" => {
+                let (property, ipv6) = match request.qtype {
+                    RecordType::A => ("ipv4Addresses", false),
+                    RecordType::AAAA => ("ipv6Addresses", true),
+                    _ => return None,
+                };
+                let entries = wrr_addresses(context.data.data(), property, ipv6);
+                if entries.is_empty() {
+                    return None;
+                }
+                let weights: Vec<i64> = entries.iter().map(|entry| entry.1).collect();
+                let index = wrr_pick(&weights, rand::random_range(1..=100))?;
+                match entries[index].0 {
+                    IpAddr::V4(address) => rr::a(request.name.clone(), ttl, address),
+                    IpAddr::V6(address) => rr::aaaa(request.name.clone(), ttl, address),
+                }
+            }
+            "WeightedRoundRobin.CNAME" => {
+                // Upstream answers regardless of qtype; keep that.
+                let entries = wrr_cnames(context.data.data());
+                if entries.is_empty() {
+                    return None;
+                }
+                let weights: Vec<i64> = entries.iter().map(|entry| entry.1).collect();
+                let index = wrr_pick(&weights, rand::random_range(1..=100))?;
+                rr::cname(request.name.clone(), ttl, entries[index].0.clone())
+            }
+            _ => return None,
+        };
+        Some(AppResponse {
+            rcode: ResponseCode::NoError,
+            authoritative: true,
+            answers: vec![answer],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        })
     }
 }
 
@@ -767,6 +995,46 @@ mod tests {
         fn authoritative(&self, _request: &RequestInfo) -> Option<AppResponse> {
             panic!("authoritative panic");
         }
+    }
+
+    #[test]
+    fn wrr_pick_matches_upstream_weighted_ranges() {
+        // Template weights 5 and 3: total 8, first range 1..=62, last 63..=100.
+        assert_eq!(wrr_pick(&[5, 3], 1), Some(0));
+        assert_eq!(wrr_pick(&[5, 3], 62), Some(0));
+        assert_eq!(wrr_pick(&[5, 3], 63), Some(1));
+        assert_eq!(wrr_pick(&[5, 3], 100), Some(1));
+        // Equal weights split at 50.
+        assert_eq!(wrr_pick(&[1, 1], 50), Some(0));
+        assert_eq!(wrr_pick(&[1, 1], 51), Some(1));
+        // A single entry always wins; empty/zero totals never do.
+        assert_eq!(wrr_pick(&[7], 100), Some(0));
+        assert_eq!(wrr_pick(&[], 1), None);
+        assert_eq!(wrr_pick(&[0], 1), None);
+        assert_eq!(wrr_pick(&[1], 0), None);
+        assert_eq!(wrr_pick(&[1], 101), None);
+    }
+
+    #[test]
+    fn wrr_parsing_skips_disabled_and_malformed_entries() {
+        let data = r#"{"ipv4Addresses":[
+            {"address":"192.0.2.1","weight":5,"enabled":false},
+            {"address":"bogus","weight":5},
+            {"address":"192.0.2.3"},
+            {"address":"192.0.2.4","weight":0},
+            {"address":"192.0.2.5","weight":2},
+            {"address":"2001:db8::1","weight":9}
+        ]}"#;
+        assert_eq!(
+            wrr_addresses(data, "ipv4Addresses", false),
+            vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)), 2)]
+        );
+        assert_eq!(
+            wrr_addresses(data, "ipv6Addresses", true).len(),
+            0,
+            "missing property yields no entries"
+        );
+        assert!(wrr_addresses("junk", "ipv4Addresses", false).is_empty());
     }
 
     fn request_info(value: &str, qtype: RecordType) -> RequestInfo {

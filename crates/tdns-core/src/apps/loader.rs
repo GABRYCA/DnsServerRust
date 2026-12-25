@@ -412,10 +412,20 @@ pub fn load_dynamic_apps(
         match load_app(config, &installed_app) {
             Ok(loaded) => {
                 for candidate in loaded {
-                    if apps
-                        .iter()
-                        .any(|existing| existing.name() == candidate.name())
-                    {
+                    // Duplicate only when the same app name claims an
+                    // overlapping APP class path (or claims none at all):
+                    // two libraries may share a display name as long as
+                    // their handlers are disjoint.
+                    let candidate_paths = candidate.app_class_paths();
+                    let duplicate = apps.iter().any(|existing| {
+                        existing.name() == candidate.name()
+                            && (candidate_paths.is_empty()
+                                || existing
+                                    .app_class_paths()
+                                    .iter()
+                                    .any(|path| candidate_paths.contains(path)))
+                    });
+                    if duplicate {
                         let warning = format!(
                             "app {:?} from folder {:?} is already loaded; skipping",
                             candidate.name(),

@@ -34,6 +34,7 @@ fn app_json(info: &tdns_core::apps::AppInfo) -> Value {
         "preference": info.preference,
         "builtin": info.builtin,
         "classPath": info.class_path,
+        "classPaths": info.class_paths,
         "description": info.description,
         "version": info.version,
         "isAppRecordRequestHandler": info.class_path.is_some(),
