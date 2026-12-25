@@ -450,6 +450,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "dns-rebinding-protection",
         "nxdomain-override",
         "nx-domain",
+        "drop-requests",
     ]
 }
 
@@ -477,6 +478,7 @@ pub fn build_apps(config: &AppsConfig, server_domain: &str) -> (Vec<Arc<dyn DnsA
             "dns-rebinding-protection" => Box::new(RebindingProtectionApp::default()),
             "nxdomain-override" => Box::new(NxDomainOverrideApp::default()),
             "nx-domain" => Box::new(NxDomainApp::default()),
+            "drop-requests" => Box::new(DropRequestsApp::default()),
             other => {
                 let warning = format!(
                     "unknown app {other:?}; built-in apps are {:?}",
@@ -1448,6 +1450,221 @@ impl DnsApp for NxDomainApp {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DropRequestsConfig {
+    enable_blocking: bool,
+    #[serde(default)]
+    drop_malformed_requests: bool,
+    #[serde(default)]
+    allowed_networks: Vec<String>,
+    #[serde(default)]
+    blocked_networks: Vec<String>,
+    #[serde(default)]
+    allowed_local_end_points: Vec<String>,
+    #[serde(default)]
+    blocked_questions: Vec<BlockedQuestionConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockedQuestionConfig {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    block_zone: bool,
+    #[serde(default, rename = "type")]
+    record_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BlockedQuestion {
+    /// Normalized lower-case name without trailing dot, when configured.
+    name: Option<String>,
+    block_zone: bool,
+    qtype: Option<RecordType>,
+}
+
+impl BlockedQuestion {
+    fn matches(&self, name: &Name, qtype: RecordType) -> bool {
+        let full = name.to_string();
+        let qname = full.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(blocked) = &self.name {
+            if self.block_zone {
+                if !blocked.is_empty()
+                    && qname != *blocked
+                    && !qname.ends_with(&format!(".{blocked}"))
+                {
+                    return false;
+                }
+            } else if qname != *blocked {
+                return false;
+            }
+        }
+        self.qtype.is_none_or(|wanted| wanted == qtype)
+    }
+}
+
+fn validate_local_endpoint(text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("allowedLocalEndPoints entry must not be empty".into());
+    }
+    let host: &str = if let Some(rest) = text.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("invalid local endpoint {text:?}"))?;
+        if !port.is_empty() {
+            let port = port
+                .strip_prefix(':')
+                .ok_or_else(|| format!("invalid local endpoint {text:?}"))?;
+            port.parse::<u16>()
+                .map_err(|_| format!("invalid port in local endpoint {text:?}"))?;
+        }
+        host
+    } else if text.parse::<IpAddr>().is_ok() {
+        text
+    } else if let Some((host, port)) = text.rsplit_once(':') {
+        port.parse::<u16>()
+            .map_err(|_| format!("invalid port in local endpoint {text:?}"))?;
+        host
+    } else {
+        text
+    };
+    if host.is_empty() {
+        return Err(format!("invalid local endpoint {text:?}"));
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(format!("invalid local endpoint {text:?}"));
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            return Err(format!("invalid local endpoint {text:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// `Drop Requests` builtin: silently drops queries from blocked networks or
+/// matching the configured blocked questions (port of upstream's
+/// DropRequestsApp; enable with `[apps] enabled = ["drop-requests"]`).
+///
+/// Configuration (JSON): `enableBlocking` (required), `allowedNetworks`
+/// (always allowed, checked before blocks), `blockedNetworks`,
+/// `blockedQuestions` (entries with optional `name`, `blockZone` and
+/// `type`), plus `dropMalformedRequests` and `allowedLocalEndPoints`, which
+/// are accepted for config compatibility. Deviations: malformed packets
+/// never reach app hooks (they are dropped or answered FORMERR by the
+/// pipeline) so `dropMalformedRequests` has no effect, and the request
+/// carries no local-endpoint metadata, so a non-empty
+/// `allowedLocalEndPoints` fails closed: after the allowed and blocked
+/// network checks, requests are dropped silently.
+#[derive(Debug, Default)]
+pub struct DropRequestsApp {
+    enable: bool,
+    allowed_networks: Vec<IpNet>,
+    blocked_networks: Vec<IpNet>,
+    has_allowed_local_endpoints: bool,
+    blocked_questions: Vec<BlockedQuestion>,
+}
+
+impl DnsApp for DropRequestsApp {
+    fn name(&self) -> &'static str {
+        "Drop Requests"
+    }
+
+    fn builtin(&self) -> bool {
+        true
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some(
+            "Drops incoming DNS requests that match list of blocked networks or blocked questions.",
+        )
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some("8.1")
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: DropRequestsConfig = serde_json::from_str(config)
+            .map_err(|error| format!("invalid drop-requests config: {error}"))?;
+        if parsed.drop_malformed_requests {
+            debug!(
+                "drop-requests: dropMalformedRequests cannot be enforced in the app hook; \
+                 malformed packets are handled before app hooks"
+            );
+        }
+        self.enable = parsed.enable_blocking;
+        self.allowed_networks = parse_networks(&parsed.allowed_networks)?;
+        self.blocked_networks = parse_networks(&parsed.blocked_networks)?;
+        for endpoint in &parsed.allowed_local_end_points {
+            validate_local_endpoint(endpoint)?;
+        }
+        self.has_allowed_local_endpoints = !parsed.allowed_local_end_points.is_empty();
+        let mut blocked_questions = Vec::with_capacity(parsed.blocked_questions.len());
+        for entry in parsed.blocked_questions {
+            let qtype = match entry
+                .record_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(value) => Some(
+                    value
+                        .to_ascii_uppercase()
+                        .parse::<RecordType>()
+                        .map_err(|_| format!("DNS record type is not supported: {value}"))?,
+                ),
+                None => None,
+            };
+            let name = entry
+                .name
+                .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase());
+            blocked_questions.push(BlockedQuestion {
+                name,
+                block_zone: entry.block_zone,
+                qtype,
+            });
+        }
+        self.blocked_questions = blocked_questions;
+        Ok(())
+    }
+
+    fn request_controller(&self, request: &RequestInfo) -> ControllerAction {
+        if !self.enable {
+            return ControllerAction::Allow;
+        }
+        if network_contains(&self.allowed_networks, request.peer) {
+            return ControllerAction::Allow;
+        }
+        if network_contains(&self.blocked_networks, request.peer) {
+            return ControllerAction::DropSilently;
+        }
+        if self.has_allowed_local_endpoints {
+            return ControllerAction::DropSilently;
+        }
+        if self
+            .blocked_questions
+            .iter()
+            .any(|question| question.matches(&request.name, request.qtype))
+        {
+            return ControllerAction::DropSilently;
+        }
+        ControllerAction::Allow
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,6 +1970,177 @@ mod tests {
         assert!(app.authoritative(&info).is_none());
         let mut bad = NxDomainApp::default();
         assert!(bad.initialize(r#"{"blocked":[]}"#).is_err());
+    }
+
+    #[test]
+    fn drop_requests_network_rules_follow_upstream_order() {
+        let mut app = DropRequestsApp::default();
+        app.initialize(
+            r#"{
+                "enableBlocking": true,
+                "allowedNetworks": ["203.0.113.0/24"],
+                "blockedNetworks": ["203.0.113.0/24", "198.51.100.0/24"],
+                "blockedQuestions": [{"name": "example.com"}]
+            }"#,
+        )
+        .expect("config");
+
+        // Allowed network wins over the overlapping blocked network and the
+        // blocked question.
+        let mut info = request_info("example.com.", RecordType::A);
+        info.peer = "203.0.113.9".parse().unwrap();
+        assert_eq!(app.request_controller(&info), ControllerAction::Allow);
+
+        // Blocked network drops even when the question is not blocked.
+        let mut info = request_info("open.example.org.", RecordType::A);
+        info.peer = "198.51.100.7".parse().unwrap();
+        assert_eq!(
+            app.request_controller(&info),
+            ControllerAction::DropSilently
+        );
+
+        // Other networks fall through to the question rules.
+        let mut info = request_info("example.com.", RecordType::A);
+        info.peer = "192.0.2.1".parse().unwrap();
+        assert_eq!(
+            app.request_controller(&info),
+            ControllerAction::DropSilently
+        );
+        let mut info = request_info("open.example.org.", RecordType::A);
+        info.peer = "192.0.2.1".parse().unwrap();
+        assert_eq!(app.request_controller(&info), ControllerAction::Allow);
+
+        // Disabled means allow regardless of the rules.
+        let mut disabled = DropRequestsApp::default();
+        disabled
+            .initialize(r#"{"enableBlocking": false, "blockedNetworks": ["0.0.0.0/0"]}"#)
+            .expect("config");
+        assert_eq!(disabled.request_controller(&info), ControllerAction::Allow);
+    }
+
+    #[test]
+    fn drop_requests_question_matching_handles_names_zones_and_types() {
+        let mut app = DropRequestsApp::default();
+        app.initialize(
+            r#"{
+                "enableBlocking": true,
+                "blockedQuestions": [
+                    {"name": "exact.example", "type": "A"},
+                    {"name": "zone.example", "blockZone": true},
+                    {"name": "", "blockZone": true, "type": "TXT"}
+                ]
+            }"#,
+        )
+        .expect("config");
+
+        // Exact name + type.
+        assert_eq!(
+            app.request_controller(&request_info("exact.example.", RecordType::A)),
+            ControllerAction::DropSilently
+        );
+        assert_eq!(
+            app.request_controller(&request_info("exact.example.", RecordType::AAAA)),
+            ControllerAction::Allow
+        );
+        // Exact name does not cover subdomains.
+        assert_eq!(
+            app.request_controller(&request_info("sub.exact.example.", RecordType::A)),
+            ControllerAction::Allow
+        );
+        // blockZone covers the name (case-insensitive) and subdomains.
+        assert_eq!(
+            app.request_controller(&request_info("ZONE.example.", RecordType::MX)),
+            ControllerAction::DropSilently
+        );
+        assert_eq!(
+            app.request_controller(&request_info("deep.sub.zone.example.", RecordType::A)),
+            ControllerAction::DropSilently
+        );
+        assert_eq!(
+            app.request_controller(&request_info("notzone.example.", RecordType::A)),
+            ControllerAction::Allow
+        );
+        // Empty blockZone name + type TXT drops TXT queries for any name only.
+        assert_eq!(
+            app.request_controller(&request_info("anything.test.", RecordType::TXT)),
+            ControllerAction::DropSilently
+        );
+        assert_eq!(
+            app.request_controller(&request_info("anything.test.", RecordType::A)),
+            ControllerAction::Allow
+        );
+
+        // A type-only entry filters by qtype: ANY matches only ANY queries,
+        // and a missing type matches every qtype.
+        let mut typed = DropRequestsApp::default();
+        typed
+            .initialize(
+                r#"{
+                    "enableBlocking": true,
+                    "blockedQuestions": [
+                        {"type": "ANY"},
+                        {"name": "alltypes.example"}
+                    ]
+                }"#,
+            )
+            .expect("config");
+        assert_eq!(
+            typed.request_controller(&request_info("whatever.test.", RecordType::ANY)),
+            ControllerAction::DropSilently
+        );
+        assert_eq!(
+            typed.request_controller(&request_info("whatever.test.", RecordType::A)),
+            ControllerAction::Allow
+        );
+        assert_eq!(
+            typed.request_controller(&request_info("alltypes.example.", RecordType::AAAA)),
+            ControllerAction::DropSilently
+        );
+        assert_eq!(
+            typed.request_controller(&request_info("alltypes.example.", RecordType::MX)),
+            ControllerAction::DropSilently
+        );
+    }
+
+    #[test]
+    fn drop_requests_validation_and_local_endpoint_fail_closed() {
+        let mut bad = DropRequestsApp::default();
+        assert!(
+            bad.initialize(r#"{"blockedQuestions": []}"#).is_err(),
+            "enableBlocking is required"
+        );
+        assert!(
+            bad.initialize(r#"{"enableBlocking": true, "blockedQuestions": [{"type": "NOPE"}]}"#)
+                .is_err()
+        );
+        assert!(
+            bad.initialize(r#"{"enableBlocking": true, "blockedNetworks": ["not-a-net"]}"#)
+                .is_err()
+        );
+        assert!(
+            bad.initialize(r#"{"enableBlocking": true, "allowedLocalEndPoints": ["bad host!"]}"#)
+                .is_err()
+        );
+
+        let mut app = DropRequestsApp::default();
+        app.initialize(
+            r#"{
+                "enableBlocking": true,
+                "allowedNetworks": ["192.0.2.0/24"],
+                "allowedLocalEndPoints": ["127.0.0.1:853", "[::1]:443", "dns.example.com", "192.0.2.10"]
+            }"#,
+        )
+        .expect("config");
+        // Local endpoint metadata is unavailable: requests outside the
+        // allowed networks fail closed.
+        let mut info = request_info("example.com.", RecordType::A);
+        info.peer = "198.51.100.1".parse().unwrap();
+        assert_eq!(
+            app.request_controller(&info),
+            ControllerAction::DropSilently
+        );
+        info.peer = "192.0.2.1".parse().unwrap();
+        assert_eq!(app.request_controller(&info), ControllerAction::Allow);
     }
 
     fn request_info(value: &str, qtype: RecordType) -> RequestInfo {

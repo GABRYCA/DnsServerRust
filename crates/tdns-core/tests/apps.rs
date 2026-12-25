@@ -1008,6 +1008,107 @@ async fn nx_domain_blocks_names_through_the_pipeline() {
     running.stop().await;
 }
 
+async fn expect_no_udp_response(address: SocketAddr, message: &Message) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&wire::encode(message).unwrap(), address)
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 4096];
+    match timeout(Duration::from_millis(250), socket.recv_from(&mut buffer)).await {
+        Err(_) => {}
+        Ok(Ok((received, _))) => {
+            panic!(
+                "unexpected response: {:?}",
+                wire::decode(&buffer[..received])
+            );
+        }
+        Ok(Err(error)) => panic!("recv error: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn drop_requests_controller_drops_blocked_queries_through_the_pipeline() {
+    let running = start(Config::default()).await;
+    let origin = name("example.com.");
+    running.control.zones().create(&origin).unwrap();
+    running
+        .control
+        .zones()
+        .add_record(
+            &origin,
+            rr::a(name("ok.example.com."), 60, Ipv4Addr::new(192, 0, 2, 1)),
+        )
+        .unwrap();
+
+    let mut app = apps::DropRequestsApp::default();
+    app.initialize(
+        r#"{
+            "enableBlocking": true,
+            "blockedQuestions": [
+                {"name": "blocked.example.com", "blockZone": true, "type": "A"},
+                {"type": "ANY"}
+            ]
+        }"#,
+    )
+    .expect("drop-requests config");
+    running.control.apps().replace(vec![Arc::new(app)]);
+
+    // Unmatched query answered normally.
+    let response = udp_query(running.udp, &query("ok.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+
+    // Blocked question is silently dropped, including subdomains.
+    expect_no_udp_response(running.udp, &query("blocked.example.com.", RecordType::A)).await;
+    expect_no_udp_response(
+        running.udp,
+        &query("sub.blocked.example.com.", RecordType::A),
+    )
+    .await;
+    // Type filter: AAAA for the same name is not dropped.
+    let response = udp_query(
+        running.udp,
+        &query("blocked.example.com.", RecordType::AAAA),
+    )
+    .await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NXDomain,
+        "{response:?}"
+    );
+    assert!(response.answers.is_empty());
+    // Type-only ANY blocks ANY queries only.
+    expect_no_udp_response(running.udp, &query("ok.example.com.", RecordType::ANY)).await;
+    let response = udp_query(running.udp, &query("ok.example.com.", RecordType::A)).await;
+    assert_eq!(response.answers.len(), 1);
+
+    // Allowed networks win over blocked networks and blocked questions.
+    let mut app = apps::DropRequestsApp::default();
+    app.initialize(
+        r#"{
+            "enableBlocking": true,
+            "allowedNetworks": ["127.0.0.0/8"],
+            "blockedNetworks": ["127.0.0.0/8"],
+            "blockedQuestions": [{"name": "example.com", "blockZone": true}]
+        }"#,
+    )
+    .expect("config");
+    running.control.apps().replace(vec![Arc::new(app)]);
+    let response = udp_query(running.udp, &query("ok.example.com.", RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+
+    // Blocked network drops silently.
+    let mut app = apps::DropRequestsApp::default();
+    app.initialize(r#"{"enableBlocking": true, "blockedNetworks": ["127.0.0.0/8"]}"#)
+        .expect("config");
+    running.control.apps().replace(vec![Arc::new(app)]);
+    expect_no_udp_response(running.udp, &query("ok.example.com.", RecordType::A)).await;
+
+    running.stop().await;
+}
+
 #[test]
 fn loader_and_registry_are_reexported() {
     // Keep the module paths used above stable.

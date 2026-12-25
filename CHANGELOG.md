@@ -8,6 +8,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Drop Requests builtin (enabled with `[apps] enabled = ["drop-requests"]`):
+  request controller silently dropping queries from `blockedNetworks` or
+  matching `blockedQuestions` (optional `name`, `blockZone` for suffix
+  matching, and qtype `type` where `ANY` matches ANY queries only);
+  `allowedNetworks` are checked before blocks and win. `dropMalformedRequests`
+  is accepted for config compatibility but has no effect (malformed packets
+  are handled before app hooks), and a non-empty `allowedLocalEndPoints`
+  fails closed because requests carry no local-endpoint metadata.
 - NX Domain builtin (enabled with `[apps] enabled = ["nx-domain"]`):
   blocks configured domains and subdomains with NXDOMAIN and a synthesized
   SOA (upstream's serial/timers, TTL 60, owned by the blocked domain's
