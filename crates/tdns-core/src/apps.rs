@@ -443,6 +443,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "query-logger",
         "weighted-round-robin",
         "dns-rebinding-protection",
+        "nxdomain-override",
     ]
 }
 
@@ -468,6 +469,7 @@ pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
             "query-logger" => Box::new(QueryLoggerApp::default()),
             "weighted-round-robin" => Box::new(WeightedRoundRobinApp),
             "dns-rebinding-protection" => Box::new(RebindingProtectionApp::default()),
+            "nxdomain-override" => Box::new(NxDomainOverrideApp::default()),
             other => {
                 let warning = format!(
                     "unknown app {other:?}; built-in apps are {:?}",
@@ -1130,6 +1132,165 @@ impl DnsApp for RebindingProtectionApp {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NxDomainOverrideConfig {
+    #[serde(default = "default_true")]
+    enable_override: bool,
+    #[serde(default = "default_override_ttl")]
+    default_ttl: u32,
+    #[serde(default)]
+    domain_set_map: std::collections::HashMap<String, Vec<String>>,
+    #[serde(default)]
+    sets: Vec<NxDomainSet>,
+}
+
+fn default_override_ttl() -> u32 {
+    300
+}
+
+#[derive(Debug, Deserialize)]
+struct NxDomainSet {
+    name: String,
+    #[serde(default)]
+    addresses: Vec<String>,
+}
+
+/// `NX Domain Override` builtin: answers NXDOMAIN responses with configured
+/// A/AAAA addresses (port of upstream's NxDomainOverrideApp; enable with
+/// `[apps] enabled = ["nxdomain-override"]`).
+///
+/// Configuration (JSON): `enableOverride` (default true), `defaultTtl`
+/// (default 300), `domainSetMap` (`{"example.com":["set1"],"*":["set2"]}`),
+/// `sets` (`[{"name":"set1","addresses":["192.168.10.1"]}]`). Mapping walks
+/// the qname, each `*.parent`, each parent, and finally `*`. Non-A/AAAA
+/// NXDOMAIN answers become NOERROR with their sections kept; A/AAAA
+/// overrides append the set addresses (owner: the CNAME target when the
+/// NXDOMAIN answer carries a CNAME, else the qname) and drop the
+/// authority/additional sections, like upstream. DNSSEC-requesting queries
+/// (DO) and non-query opcodes are never overridden.
+#[derive(Debug, Default)]
+pub struct NxDomainOverrideApp {
+    enable: bool,
+    default_ttl: u32,
+    domain_set_map: HashMap<String, Vec<String>>,
+    sets: HashMap<String, Vec<IpAddr>>,
+}
+
+impl NxDomainOverrideApp {
+    fn mapped_sets(&self, domain: &Name) -> Option<&Vec<String>> {
+        let full = domain.to_string();
+        let mut current = full.trim_end_matches('.').to_ascii_lowercase();
+        loop {
+            if let Some(sets) = self.domain_set_map.get(current.as_str()) {
+                return Some(sets);
+            }
+            match current.find('.') {
+                None => return self.domain_set_map.get("*"),
+                Some(index) => {
+                    let parent = &current[index + 1..];
+                    let wildcard = format!("*.{parent}");
+                    if let Some(sets) = self.domain_set_map.get(wildcard.as_str()) {
+                        return Some(sets);
+                    }
+                    current = parent.to_owned();
+                }
+            }
+        }
+    }
+}
+
+impl DnsApp for NxDomainOverrideApp {
+    fn name(&self) -> &'static str {
+        "NX Domain Override"
+    }
+
+    fn builtin(&self) -> bool {
+        true
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some(
+            "Overrides NX Domain response with custom A/AAAA record response for configured domain names.",
+        )
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: NxDomainOverrideConfig = serde_json::from_str(config)
+            .map_err(|error| format!("invalid nxdomain-override config: {error}"))?;
+        self.enable = parsed.enable_override;
+        self.default_ttl = parsed.default_ttl;
+        self.domain_set_map = parsed
+            .domain_set_map
+            .into_iter()
+            .map(|(domain, sets)| {
+                (
+                    domain.trim().trim_end_matches('.').to_ascii_lowercase(),
+                    sets,
+                )
+            })
+            .collect();
+        self.sets = HashMap::new();
+        for set in parsed.sets {
+            let mut addresses = Vec::with_capacity(set.addresses.len());
+            for text in &set.addresses {
+                let address: IpAddr = text.trim().parse().map_err(|error| {
+                    format!("invalid address {text:?} in set {:?}: {error}", set.name)
+                })?;
+                addresses.push(address);
+            }
+            self.sets.insert(set.name, addresses);
+        }
+        Ok(())
+    }
+
+    fn post_process(&self, request: &RequestInfo, response: &mut AppResponse) -> PostAction {
+        if !self.enable
+            || request.dnssec_ok
+            || request.opcode != OpCode::Query
+            || response.rcode != ResponseCode::NXDomain
+        {
+            return PostAction::Continue;
+        }
+        if !matches!(request.qtype, RecordType::A | RecordType::AAAA) {
+            // NO DATA conversion: sections are kept, only the rcode changes.
+            response.rcode = ResponseCode::NoError;
+            return PostAction::Continue;
+        }
+        let mut nx_domain = request.name.clone();
+        for record in &response.answers {
+            if let RData::CNAME(target) = &record.data {
+                nx_domain = target.0.clone();
+            }
+        }
+        let Some(set_names) = self.mapped_sets(&nx_domain) else {
+            return PostAction::Continue;
+        };
+        let want_ipv6 = request.qtype == RecordType::AAAA;
+        let mut additions = Vec::new();
+        for set_name in set_names.clone() {
+            if let Some(addresses) = self.sets.get(&set_name) {
+                for address in addresses {
+                    match (*address, want_ipv6) {
+                        (IpAddr::V4(ip), false) => {
+                            additions.push(rr::a(nx_domain.clone(), self.default_ttl, ip))
+                        }
+                        (IpAddr::V6(ip), true) => {
+                            additions.push(rr::aaaa(nx_domain.clone(), self.default_ttl, ip))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        response.answers.extend(additions);
+        response.authorities.clear();
+        response.additionals.clear();
+        response.rcode = ResponseCode::NoError;
+        PostAction::Continue
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,6 +1462,83 @@ mod tests {
             1,
             "disabled protection never filters"
         );
+    }
+
+    #[test]
+    fn nxdomain_override_maps_sets_and_rewrites_nxdomain() {
+        let mut app = NxDomainOverrideApp::default();
+        app.initialize(
+            r#"{
+                "defaultTtl": 120,
+                "domainSetMap": {"*": ["all"], "*.example.com": ["wild"], "exact.example.org": ["one"]},
+                "sets": [
+                    {"name": "all", "addresses": ["192.0.2.1"]},
+                    {"name": "wild", "addresses": ["192.0.2.2", "2001:db8::2"]},
+                    {"name": "one", "addresses": ["192.0.2.3"]}
+                ]
+            }"#,
+        )
+        .expect("config");
+
+        let nx = |_name: &str| AppResponse {
+            rcode: ResponseCode::NXDomain,
+            authoritative: false,
+            answers: Vec::new(),
+            authorities: vec![rr::ns(
+                Name::from_ascii("example.com.").unwrap(),
+                60,
+                Name::from_ascii("ns1.example.com.").unwrap(),
+            )],
+            additionals: Vec::new(),
+        };
+
+        // *.example.com wildcard mapping wins over "*".
+        let info = request_info("deep.sub.example.com.", RecordType::A);
+        let mut response = nx("deep.sub.example.com.");
+        app.post_process(&info, &mut response);
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
+        assert!(
+            matches!(response.answers[0].data, RData::A(ip) if ip.0 == Ipv4Addr::new(192, 0, 2, 2))
+        );
+        assert_eq!(response.answers[0].ttl, 120);
+        assert!(response.authorities.is_empty(), "override drops authority");
+
+        // AAAA picks the IPv6 member of the same set.
+        let info = request_info("deep.sub.example.com.", RecordType::AAAA);
+        let mut response = nx("deep.sub.example.com.");
+        app.post_process(&info, &mut response);
+        assert_eq!(response.answers.len(), 1);
+        assert!(matches!(response.answers[0].data, RData::AAAA(_)));
+
+        // Exact mapping and the "*" fallback.
+        let info = request_info("exact.example.org.", RecordType::A);
+        let mut response = nx("exact.example.org.");
+        app.post_process(&info, &mut response);
+        assert!(
+            matches!(response.answers[0].data, RData::A(ip) if ip.0 == Ipv4Addr::new(192, 0, 2, 3))
+        );
+        let info = request_info("other.test.", RecordType::A);
+        let mut response = nx("other.test.");
+        app.post_process(&info, &mut response);
+        assert!(
+            matches!(response.answers[0].data, RData::A(ip) if ip.0 == Ipv4Addr::new(192, 0, 2, 1))
+        );
+
+        // Non-A qtypes become NOERROR with sections kept.
+        let info = request_info("deep.sub.example.com.", RecordType::TXT);
+        let mut response = nx("deep.sub.example.com.");
+        app.post_process(&info, &mut response);
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert!(response.answers.is_empty());
+        assert_eq!(response.authorities.len(), 1);
+
+        // DO set: never overridden.
+        let mut info = request_info("deep.sub.example.com.", RecordType::A);
+        info.dnssec_ok = true;
+        let mut response = nx("deep.sub.example.com.");
+        app.post_process(&info, &mut response);
+        assert_eq!(response.rcode, ResponseCode::NXDomain);
     }
 
     fn request_info(value: &str, qtype: RecordType) -> RequestInfo {

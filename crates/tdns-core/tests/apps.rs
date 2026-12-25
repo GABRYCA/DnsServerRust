@@ -925,6 +925,57 @@ async fn rebinding_protection_strips_private_answers_through_the_pipeline() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn nxdomain_override_rewrites_upstream_nxdomain_through_the_pipeline() {
+    // Upstream that answers every query with NXDOMAIN.
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        loop {
+            let Ok((received, peer)) = upstream.recv_from(&mut buffer).await else {
+                break;
+            };
+            let query = wire::decode(&buffer[..received]).unwrap();
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            response.metadata.response_code = ResponseCode::NXDomain;
+            for question in &query.queries {
+                response.add_query(question.clone());
+            }
+            response.metadata.recursion_available = true;
+            let _ = upstream
+                .send_to(&wire::encode(&response).unwrap(), peer)
+                .await;
+        }
+    });
+
+    let mut config = Config::default();
+    config.recursion.forwarders = vec![upstream_address];
+    let running = start(config).await;
+    let mut app = apps::NxDomainOverrideApp::default();
+    app.initialize(
+        r#"{"defaultTtl":120,"domainSetMap":{"*":["fallback"]},"sets":[{"name":"fallback","addresses":["192.0.2.99"]}]}"#,
+    )
+    .expect("nxdomain-override config");
+    running.control.apps().replace(vec![Arc::new(app)]);
+
+    let response = udp_query(running.udp, &query("missing.example.com.", RecordType::A)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    assert_eq!(response.answers[0].ttl, 120);
+    match &response.answers[0].data {
+        tdns_proto::dns::RData::A(address) => {
+            assert_eq!(address.0, Ipv4Addr::new(192, 0, 2, 99))
+        }
+        other => panic!("unexpected answer {other:?}"),
+    }
+    running.stop().await;
+}
+
 #[test]
 fn loader_and_registry_are_reexported() {
     // Keep the module paths used above stable.

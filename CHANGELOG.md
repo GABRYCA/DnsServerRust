@@ -8,6 +8,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- NX Domain Override builtin (enabled with `[apps]
+  enabled = ["nxdomain-override"]`): NXDOMAIN answers become NOERROR —
+  NODATA with sections kept for non-A/AAAA qtypes, or appended with the
+  mapped set's addresses at `defaultTtl` for A/AAAA (owner follows a CNAME
+  target when present; authority/additional dropped, like upstream).
+  Domain mapping walks the qname, `*.parent` entries and parents, then
+  `*`; DO queries are never overridden.
 - EDNS Client Cookies (RFC 7873/9018, opt-in) and EDNS Padding (RFC
   7830/8467). Cookies: `server.edns_cookies_enabled` (off by default, as
   upstream never sends them) issues RFC 9018 v1 server cookies
