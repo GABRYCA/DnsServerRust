@@ -8,6 +8,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- NX Domain builtin (enabled with `[apps] enabled = ["nx-domain"]`):
+  blocks configured domains and subdomains with NXDOMAIN and a synthesized
+  SOA (upstream's serial/timers, TTL 60, owned by the blocked domain's
+  parent), with the `source=nx-domain-app; domain=...` TXT report when
+  enabled; `appPreference` is honored. The EDE option is omitted (the
+  modelled app response has no EDNS options). Apps now receive the server
+  domain at registry build (`DnsApp::set_server_domain`).
 - NX Domain Override builtin (enabled with `[apps]
   enabled = ["nxdomain-override"]`): NXDOMAIN answers become NOERROR —
   NODATA with sections kept for non-A/AAAA qtypes, or appended with the

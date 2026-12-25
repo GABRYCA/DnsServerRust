@@ -976,6 +976,38 @@ async fn nxdomain_override_rewrites_upstream_nxdomain_through_the_pipeline() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn nx_domain_blocks_names_through_the_pipeline() {
+    let running = start(Config::default()).await;
+    let mut app = apps::NxDomainApp::default();
+    app.set_server_domain("dns-server");
+    app.initialize(
+        r#"{"enableBlocking":true,"allowTxtBlockingReport":true,"blocked":["mask.icloud.com"]}"#,
+    )
+    .expect("nx-domain config");
+    running.control.apps().replace(vec![Arc::new(app)]);
+
+    let response = udp_query(running.udp, &query("mask.icloud.com.", RecordType::A)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NXDomain,
+        "{response:?}"
+    );
+    assert!(!response.metadata.authoritative);
+    assert_eq!(response.authorities.len(), 1, "{response:?}");
+    assert_eq!(response.authorities[0].record_type(), RecordType::SOA);
+    assert_eq!(response.authorities[0].name.to_string(), "icloud.com.");
+
+    let response = udp_query(running.udp, &query("sub.mask.icloud.com.", RecordType::TXT)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert_eq!(response.answers.len(), 1, "{response:?}");
+    running.stop().await;
+}
+
 #[test]
 fn loader_and_registry_are_reexported() {
     // Keep the module paths used above stable.

@@ -454,7 +454,8 @@ pub fn load_dynamic_apps(
 /// Rebuild the whole app registry from configuration and the apps folder and
 /// swap it in atomically. In-flight queries keep their previous snapshot.
 pub fn reload(control: &ServerControl) -> (usize, Vec<String>) {
-    let (apps, warnings) = super::build_apps(&control.config().apps);
+    let (apps, warnings) =
+        super::build_apps(&control.config().apps, &control.config().server.domain);
     let count = apps.len();
     control.apps().replace(apps);
     (count, warnings)

@@ -399,7 +399,7 @@ impl ServerControl {
 
         // A bad app (unknown name, invalid config) is logged and skipped by
         // `from_config`; it must never stop the server from booting.
-        let (apps, _warnings) = AppRegistry::from_config(&config.apps);
+        let (apps, _warnings) = AppRegistry::from_config(&config.apps, &config.server.domain);
 
         let query_limit = Arc::new(Semaphore::new(config.server.max_concurrent_queries.max(1)));
         let runtime = RuntimeSettings {

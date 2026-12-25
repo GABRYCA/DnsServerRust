@@ -204,6 +204,11 @@ pub trait DnsApp: Send + Sync {
         Ok(())
     }
 
+    /// Server identity hint, provided once at registry build time before
+    /// [`initialize`](DnsApp::initialize). Apps that synthesize responses
+    /// naming the server (e.g. an SOA) override this.
+    fn set_server_domain(&mut self, _domain: &str) {}
+
     /// First hook: run before built-ins and zone lookup.
     fn request_controller(&self, request: &RequestInfo) -> ControllerAction {
         let _ = request;
@@ -385,8 +390,8 @@ impl AppRegistry {
     /// Unknown names and initialization failures are collected as warnings
     /// (and logged) and the app is skipped: a bad app config must not stop the
     /// server from booting.
-    pub fn from_config(config: &AppsConfig) -> (Self, Vec<String>) {
-        let (apps, warnings) = build_apps(config);
+    pub fn from_config(config: &AppsConfig, server_domain: &str) -> (Self, Vec<String>) {
+        let (apps, warnings) = build_apps(config, server_domain);
         (Self::new(apps), warnings)
     }
 
@@ -444,6 +449,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "weighted-round-robin",
         "dns-rebinding-protection",
         "nxdomain-override",
+        "nx-domain",
     ]
 }
 
@@ -452,7 +458,7 @@ pub fn builtin_names() -> &'static [&'static str] {
 ///
 /// Never fails: every problem is a warning, so a broken app cannot stop the
 /// server (or a reload) from working.
-pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
+pub fn build_apps(config: &AppsConfig, server_domain: &str) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut apps: Vec<Arc<dyn DnsApp>> = Vec::new();
     let mut seen = HashSet::new();
@@ -470,6 +476,7 @@ pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
             "weighted-round-robin" => Box::new(WeightedRoundRobinApp),
             "dns-rebinding-protection" => Box::new(RebindingProtectionApp::default()),
             "nxdomain-override" => Box::new(NxDomainOverrideApp::default()),
+            "nx-domain" => Box::new(NxDomainApp::default()),
             other => {
                 let warning = format!(
                     "unknown app {other:?}; built-in apps are {:?}",
@@ -480,6 +487,7 @@ pub fn build_apps(config: &AppsConfig) -> (Vec<Arc<dyn DnsApp>>, Vec<String>) {
                 continue;
             }
         };
+        app.set_server_domain(server_domain);
         let app_config = config.configs.get(name).map(String::as_str).unwrap_or("");
         if let Err(error) = app.initialize(app_config) {
             let warning = format!("app {name:?} failed to initialize: {error}");
@@ -1291,6 +1299,155 @@ impl DnsApp for NxDomainOverrideApp {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NxDomainConfig {
+    #[serde(default = "default_app_preference")]
+    app_preference: u32,
+    enable_blocking: bool,
+    allow_txt_blocking_report: bool,
+    #[serde(default)]
+    blocked: Vec<String>,
+}
+
+fn default_app_preference() -> u32 {
+    20
+}
+
+/// `NX Domain` builtin: blocks configured domains and their subdomains with
+/// NXDOMAIN (port of upstream's NxDomainApp; enable with
+/// `[apps] enabled = ["nx-domain"]`).
+///
+/// Configuration (JSON): `appPreference` (default 20), `enableBlocking` and
+/// `allowTxtBlockingReport` (required), `blocked` (domain list). Blocked
+/// names get NXDOMAIN with a synthesized SOA (serial 1, refresh 14400,
+/// retry 3600, expire 604800, minimum 60, TTL 60) owned by the blocked
+/// domain's parent; with the TXT report allowed, TXT queries instead get
+/// `source=nx-domain-app; domain=<blocked domain>`. Deviations: the EDE
+/// (Extended DNS Error) option cannot be expressed in the modelled app
+/// response and is omitted; local zones are consulted before this app in
+/// the pipeline, so a blocked name inside a local zone resolves normally.
+#[derive(Debug, Default)]
+pub struct NxDomainApp {
+    preference_value: u32,
+    enable: bool,
+    allow_txt: bool,
+    blocked: HashSet<String>,
+    server_domain: Option<Name>,
+}
+
+impl NxDomainApp {
+    fn blocked_match(&self, name: &Name) -> Option<String> {
+        let full = name.to_string();
+        let mut domain = full.trim_end_matches('.').to_ascii_lowercase();
+        loop {
+            if self.blocked.contains(domain.as_str()) {
+                return Some(domain);
+            }
+            let index = domain.find('.')?;
+            domain.drain(..=index);
+        }
+    }
+
+    fn synthetic_soa(&self, parent: &str) -> Option<Record> {
+        let owner = if parent.is_empty() {
+            Name::from_ascii(".").ok()?
+        } else {
+            parse_fqdn(parent).ok()?
+        };
+        let mname = self.server_domain.clone().unwrap_or_else(|| owner.clone());
+        let rname_text = if mname.to_string() == "." {
+            "hostmaster.".to_owned()
+        } else {
+            format!("hostmaster.{mname}")
+        };
+        let rname = parse_fqdn(&rname_text).ok()?;
+        Some(rr::soa(
+            owner.clone(),
+            60,
+            mname,
+            rname,
+            1,
+            14400,
+            3600,
+            604_800,
+            60,
+        ))
+    }
+}
+
+impl DnsApp for NxDomainApp {
+    fn name(&self) -> &'static str {
+        "NX Domain"
+    }
+
+    fn builtin(&self) -> bool {
+        true
+    }
+
+    fn preference(&self) -> u32 {
+        self.preference_value
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some("Blocks configured domain names with a NX Domain response.")
+    }
+
+    fn set_server_domain(&mut self, domain: &str) {
+        self.server_domain = parse_fqdn(domain).ok();
+    }
+
+    fn initialize(&mut self, config: &str) -> Result<(), String> {
+        let parsed: NxDomainConfig = serde_json::from_str(config)
+            .map_err(|error| format!("invalid nx-domain config: {error}"))?;
+        if parsed.app_preference > u32::from(u8::MAX) {
+            return Err(format!(
+                "appPreference must be at most 255, got {}",
+                parsed.app_preference
+            ));
+        }
+        self.preference_value = parsed.app_preference;
+        self.enable = parsed.enable_blocking;
+        self.allow_txt = parsed.allow_txt_blocking_report;
+        self.blocked = parsed
+            .blocked
+            .into_iter()
+            .map(|domain| domain.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .collect();
+        Ok(())
+    }
+
+    fn authoritative(&self, request: &RequestInfo) -> Option<AppResponse> {
+        if !self.enable {
+            return None;
+        }
+        let blocked_domain = self.blocked_match(&request.name)?;
+        if self.allow_txt && request.qtype == RecordType::TXT {
+            let text = format!("source=nx-domain-app; domain={blocked_domain}");
+            return Some(AppResponse {
+                rcode: ResponseCode::NoError,
+                authoritative: false,
+                answers: vec![rr::txt(request.name.clone(), 60, text)],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+            });
+        }
+        let parent = match blocked_domain.find('.') {
+            Some(index) => &blocked_domain[index + 1..],
+            None => "",
+        };
+        let soa = self.synthetic_soa(parent)?;
+        Some(AppResponse {
+            rcode: ResponseCode::NXDomain,
+            authoritative: false,
+            answers: Vec::new(),
+            authorities: vec![soa],
+            additionals: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,6 +1698,63 @@ mod tests {
         assert_eq!(response.rcode, ResponseCode::NXDomain);
     }
 
+    #[test]
+    fn nx_domain_blocks_configured_names_with_synthetic_soa() {
+        let mut app = NxDomainApp::default();
+        app.set_server_domain("dns-server");
+        app.initialize(
+            r#"{"enableBlocking":true,"allowTxtBlockingReport":true,"blocked":["mask.icloud.com","ads.example"]}"#,
+        )
+        .expect("config");
+        assert_eq!(app.preference(), 20);
+
+        // Subdomain of a blocked name: NXDOMAIN with SOA owned by the
+        // blocked domain's parent.
+        let info = request_info("sub.mask.icloud.com.", RecordType::A);
+        let response = app.authoritative(&info).expect("blocked");
+        assert_eq!(response.rcode, ResponseCode::NXDomain);
+        assert!(!response.authoritative);
+        assert_eq!(response.authorities.len(), 1);
+        let soa = &response.authorities[0];
+        assert_eq!(soa.name.to_string(), "icloud.com.");
+        assert_eq!(soa.ttl, 60);
+        match &soa.data {
+            RData::SOA(soa) => {
+                assert_eq!(soa.mname.to_string(), "dns-server.");
+                assert_eq!(soa.rname.to_string(), "hostmaster.dns-server.");
+                assert_eq!(soa.serial, 1);
+                assert_eq!(soa.refresh, 14400);
+                assert_eq!(soa.retry, 3600);
+                assert_eq!(soa.expire, 604_800);
+                assert_eq!(soa.minimum, 60);
+            }
+            other => panic!("unexpected authority {other:?}"),
+        }
+
+        // TXT report names the matched blocked domain.
+        let info = request_info("mask.icloud.com.", RecordType::TXT);
+        let response = app.authoritative(&info).expect("blocked");
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
+        match &response.answers[0].data {
+            RData::TXT(txt) => {
+                let text: String = txt
+                    .txt_data
+                    .iter()
+                    .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                    .collect();
+                assert_eq!(text, "source=nx-domain-app; domain=mask.icloud.com");
+            }
+            other => panic!("unexpected answer {other:?}"),
+        }
+
+        // Unblocked names abstain; missing required config fails init.
+        let info = request_info("open.example.org.", RecordType::A);
+        assert!(app.authoritative(&info).is_none());
+        let mut bad = NxDomainApp::default();
+        assert!(bad.initialize(r#"{"blocked":[]}"#).is_err());
+    }
+
     fn request_info(value: &str, qtype: RecordType) -> RequestInfo {
         let mut message = Message::query();
         message.add_query(Query::query(Name::from_ascii(value).unwrap(), qtype));
@@ -1586,7 +1800,7 @@ mod tests {
             enabled: vec!["does-not-exist".into()],
             ..AppsConfig::default()
         };
-        let (registry, warnings) = AppRegistry::from_config(&config);
+        let (registry, warnings) = AppRegistry::from_config(&config, "dns-server");
         assert!(registry.is_empty());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("does-not-exist"));
@@ -1601,7 +1815,7 @@ mod tests {
         config
             .configs
             .insert("synthesizer".into(), "not json".into());
-        let (registry, warnings) = AppRegistry::from_config(&config);
+        let (registry, warnings) = AppRegistry::from_config(&config, "dns-server");
         assert!(registry.is_empty());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("synthesizer"));
@@ -1620,7 +1834,7 @@ mod tests {
         config
             .configs
             .insert("query-logger".into(), r#"{"path":"q.log"}"#.into());
-        let (registry, warnings) = AppRegistry::from_config(&config);
+        let (registry, warnings) = AppRegistry::from_config(&config, "dns-server");
         assert!(warnings.is_empty());
         // Same default preference: ordered by name.
         let snapshot = registry.snapshot();
