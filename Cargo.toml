@@ -6,6 +6,8 @@ members = [
     "crates/tdns-app-abi",
     "crates/tdns-app-autoptr",
     "crates/tdns-app-example",
+    "crates/tdns-app-nodata",
+    "crates/tdns-app-whatismydns",
     "crates/tdns-core",
     "crates/tdns-proto",
     "xtask",

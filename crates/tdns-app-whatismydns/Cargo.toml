@@ -1,0 +1,17 @@
+[package]
+name = "tdns-app-whatismydns"
+description = "What Is My Dns DNS app plugin (WhatIsMyDns.App) for the tdns-app-abi ABI: answers with the client's own IP address"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "tdns_app_whatismydns"
+crate-type = ["cdylib"]
+
+[dependencies]
+tdns-app-abi = { workspace = true }

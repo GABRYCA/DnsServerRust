@@ -8,6 +8,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- What Is My Dns and NO DATA DNS app ports: `crates/tdns-app-whatismydns`
+  (`WhatIsMyDns.App`) answers A/AAAA/TXT at the APP owner (or wildcard) with
+  the client's own address, and `crates/tdns-app-nodata` (`NoData.App`)
+  answers blocked record types from the per-record `blockedTypes` list with
+  an empty NOERROR. The pipeline now treats an explicit empty NOERROR APP
+  answer as terminal in forwarder zones too (it is not forwarded upstream),
+  while an abstention still falls through to the FWD upstreams.
 - Auto PTR DNS app port (`crates/tdns-app-autoptr`, `AutoPtr.App`): an APP
   record in a reverse zone generates PTR answers for IPv4 (`in-addr.arpa`)
   and IPv6 (`ip6.arpa`) queries from the per-record JSON template

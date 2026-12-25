@@ -1,0 +1,12 @@
+# NO DATA app manifest installed under apps.folder/<folder>/app.toml.
+#
+# `library` is resolved inside this folder only (a bare name tries the
+# platform's shared-library file names). `name` is the display name; the app
+# name an APP record references is declared by the plugin descriptor itself.
+library = "tdns_app_nodata"
+name = "NO DATA"
+preference = 100
+description = "Returns a NO DATA response for requests that query for the blocked resource record types in Conditional Forwarder zones."
+version = "1.0"
+# This app requires no global configuration; the blocked types live in each
+# APP record, e.g. {"blockedTypes":["A","AAAA","ANY"]}.

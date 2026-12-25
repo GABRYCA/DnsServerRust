@@ -472,6 +472,81 @@ async fn forwarder_zone_falls_through_to_upstream() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn explicit_empty_app_answer_short_circuits_forwarder_zone() {
+    // Upstream that answers every query with 192.0.2.99.
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        loop {
+            let Ok((received, peer)) = upstream.recv_from(&mut buffer).await else {
+                break;
+            };
+            let query = wire::decode(&buffer[..received]).unwrap();
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            for question in &query.queries {
+                response.add_query(question.clone());
+                response.add_answer(rr::a(
+                    question.name().clone(),
+                    60,
+                    Ipv4Addr::new(192, 0, 2, 99),
+                ));
+            }
+            response.metadata.recursion_available = true;
+            let _ = upstream
+                .send_to(&wire::encode(&response).unwrap(), peer)
+                .await;
+        }
+    });
+
+    let mut config = Config::default();
+    config.recursion.forwarders = vec![upstream_address];
+    let running = start(config).await;
+    running
+        .control
+        .zones()
+        .create_with_options(
+            &name("fwd.example."),
+            ZoneCreateOptions {
+                kind: ZoneKind::Forwarder {
+                    targets: vec![FwdTarget {
+                        socket: upstream_address,
+                        protocol: FwdProtocol::Udp,
+                        host: None,
+                        path: None,
+                        sni: None,
+                    }],
+                },
+                xfr_tsig_keys: Vec::new(),
+            },
+        )
+        .unwrap();
+    running
+        .control
+        .apps()
+        .replace(vec![Arc::new(ExplicitNodataApp)]);
+    add_app_record(
+        &running.control,
+        "fwd.example.",
+        "app.fwd.example.",
+        "explicit-nodata-app",
+        "ExplicitNodata.App",
+        "-",
+    );
+
+    // The handler's explicit empty answer is terminal: the upstream is
+    // never queried (it would have answered 192.0.2.99).
+    let response = udp_query(running.udp, &query("sub.app.fwd.example.", RecordType::A)).await;
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::NoError,
+        "{response:?}"
+    );
+    assert!(response.answers.is_empty(), "{response:?}");
+    running.stop().await;
+}
+
 /// Locate the example plugin built for this target directory.
 fn example_library() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;

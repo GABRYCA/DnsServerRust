@@ -1,0 +1,18 @@
+[package]
+name = "tdns-app-nodata"
+description = "NO DATA DNS app plugin (NoData.App) for the tdns-app-abi ABI: returns NODATA for blocked record types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "tdns_app_nodata"
+crate-type = ["cdylib"]
+
+[dependencies]
+tdns-app-abi = { workspace = true }
+serde_json = "1.0.157"

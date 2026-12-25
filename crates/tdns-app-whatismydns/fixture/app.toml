@@ -1,0 +1,11 @@
+# What Is My Dns app manifest installed under apps.folder/<folder>/app.toml.
+#
+# `library` is resolved inside this folder only (a bare name tries the
+# platform's shared-library file names). `name` is the display name; the app
+# name an APP record references is declared by the plugin descriptor itself.
+library = "tdns_app_whatismydns"
+name = "What Is My Dns"
+preference = 100
+description = "Returns the IP address of the user's DNS Server for A, AAAA, and TXT queries."
+version = "1.0"
+# This app requires no configuration and the APP record data is unused.
