@@ -8,6 +8,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Windows service support (`tdns service ...`): `install` registers the
+  binary with the Service Control Manager (elevated prompt required;
+  `--config` is validated and stored as an absolute path, start type `auto`
+  by default, `LocalSystem`), `uninstall` stops and removes it, `start`,
+  `stop`, `restart` and `status` drive it through the SCM with a 45 s state
+  wait, and `service run` is the internal SCM entry point. The service runs
+  the same DNS server with the SCM stop/shutdown control cancelling the
+  graceful-shutdown token (so persistence and task shutdown still run) and
+  switches to the configuration directory so relative data paths resolve
+  next to the config instead of `System32`. Non-Windows builds keep the
+  subcommand but report that service management is Windows-only. The
+  upstream WinForms tray companion is not ported yet.
 - Stats and cache persistence across restarts. `server.stats_file` (or
   `TDNS_STATS_FILE`) stores the lifetime query counters, per-rcode, per-source
   and per-qtype breakdowns, the QPS ring and the uptime origin in a JSON file

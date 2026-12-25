@@ -19,9 +19,13 @@ tdns-api = { workspace = true }
 tdns-core = { workspace = true }
 tdns-proto = { workspace = true }
 tokio = { version = "1.55.0", features = ["full"] }
+tokio-util = "0.7.20"
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json", "fmt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

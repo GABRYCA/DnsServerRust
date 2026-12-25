@@ -5,6 +5,7 @@ installation methods:
 
 - [Ubuntu/Debian install script](#ubuntudebian-install-script)
 - [Docker](#docker)
+- [Windows service](#windows-service)
 - [Docker Desktop on Windows](#docker-desktop-on-windows)
 - [ARM64 images with buildx](#arm64-images-with-buildx)
 - [From source](#from-source)
@@ -111,6 +112,41 @@ docker cp tdns:/etc/tdns/tdns.toml ./tdns.toml
 docker cp ./tdns.toml tdns:/etc/tdns/tdns.toml
 docker restart tdns
 ```
+
+## Windows service
+
+On Windows `tdns` can register itself with the Service Control Manager. Run
+these commands from an elevated (Administrator) PowerShell prompt; the
+configuration file is required so the service knows what to load and is
+validated at install time.
+
+```powershell
+tdns --config C:\tdns\tdns.toml service install
+tdns service start
+tdns service status
+tdns service stop
+tdns service uninstall
+```
+
+- `service install` registers the service as `tdns` (display name
+  `TechnitiumDNSRust`) with start type `auto`, running as `LocalSystem`.
+  Use `--name`, `--display-name`, `--description` and
+  `--start manual|disabled` to customise it. The configuration path is
+  stored as an absolute path in the service command line.
+- The service starts in the configuration file's directory, so relative
+  paths in the config (`zones.dir`, `api.auth_file`, `server.stats_file`,
+  `cache.persist_file`, app folders) resolve next to the configuration file
+  instead of `C:\Windows\System32`.
+- A service has no console: configure `[logging]` with a `file` path (and
+  set `console = false`) to capture logs.
+- `service stop` asks the service to shut down gracefully; the server
+  cancels its tasks, persists stats/cache when configured, and reports
+  stopped. `service restart` stops then starts it. `service status` prints
+  the state and process id. `service uninstall` stops the service when
+  running and removes it from the SCM.
+- `tdns service run` is the internal entry point launched by the SCM; it
+  refuses to run outside the Service Control Manager — use `tdns serve` for
+  a foreground server.
 
 ## Docker Desktop on Windows
 

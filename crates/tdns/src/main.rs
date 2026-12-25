@@ -1,5 +1,7 @@
 //! `tdns` command-line entry point.
 
+mod service;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -57,6 +59,11 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:5380/health")]
         url: String,
     },
+    /// Manage the Windows service (install, start, stop, status, uninstall).
+    Service {
+        #[command(subcommand)]
+        action: service::ServiceAction,
+    },
 }
 
 fn main() -> Result<()> {
@@ -65,6 +72,15 @@ fn main() -> Result<()> {
     // code (LDAP, DoT/DoQ/DoH3, HTTPS clients) can run.
     tdns_core::util::install_crypto_provider();
     let cli = Cli::parse();
+    // The SCM dispatcher must own the main thread; the service body runs on
+    // its own thread and builds its own Tokio runtime.
+    #[cfg(windows)]
+    if let Command::Service {
+        action: service::ServiceAction::Run { name },
+    } = &cli.command
+    {
+        return service::run_dispatcher(name.clone(), cli.config.clone());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -74,7 +90,8 @@ fn main() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Serve => serve(cli.config.as_deref()).await,
+        Command::Serve => serve(cli.config.as_deref(), None).await,
+        Command::Service { action } => service::run_action(action, cli.config.as_deref()),
         Command::CheckConfig => {
             let config = Config::load(cli.config.as_deref())?;
             println!("configuration is valid");
@@ -121,7 +138,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn serve(config_path: Option<&Path>) -> Result<()> {
+async fn serve(
+    config_path: Option<&Path>,
+    service_shutdown: Option<tokio_util::sync::CancellationToken>,
+) -> Result<()> {
     let config = Config::load(config_path)?;
     let _logging_guard = init_logging(&config.logging)?;
 
@@ -304,6 +324,14 @@ async fn serve(config_path: Option<&Path>) -> Result<()> {
     tokio::select! {
         _ = shutdown_signal() => {
             info!("shutdown requested");
+        }
+        _ = async {
+            match &service_shutdown {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            info!("shutdown requested by the Windows service control");
         }
         joined = tasks.join_next() => {
             match joined {

@@ -110,3 +110,63 @@ fn healthcheck_against_mock_http_server() {
         .success();
     server.join().unwrap();
 }
+
+#[test]
+fn service_help_lists_lifecycle_commands() {
+    tdns()
+        .args(["service", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("install"))
+        .stdout(predicate::str::contains("uninstall"))
+        .stdout(predicate::str::contains("start"))
+        .stdout(predicate::str::contains("stop"))
+        .stdout(predicate::str::contains("restart"))
+        .stdout(predicate::str::contains("status"));
+}
+
+#[test]
+fn service_install_requires_a_configuration_file() {
+    tdns()
+        .args(["service", "install", "--name", "tdns-test-zzz"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--config"));
+}
+
+#[cfg(windows)]
+#[test]
+fn service_run_outside_the_scm_fails_with_guidance() {
+    tdns()
+        .args([
+            "--config",
+            "tdns.toml",
+            "service",
+            "run",
+            "--name",
+            "tdns-test-zzz",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Service Control Manager"));
+}
+
+#[cfg(windows)]
+#[test]
+fn service_status_reports_a_missing_service() {
+    tdns()
+        .args(["service", "status", "--name", "tdns-missing-service-zzz"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("tdns-missing-service-zzz"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn service_management_is_windows_only() {
+    tdns()
+        .args(["service", "status"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only available on Windows"));
+}
