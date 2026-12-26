@@ -548,6 +548,38 @@
   }
   .answer-list li.muted { font-family: inherit; background: transparent; border: none; padding: 2px 0; }
 
+  /* Checkboxes, settings forms, subtabs and console panels */
+  input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); margin-bottom: 8px; cursor: pointer; }
+  .check input { margin: 0; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px 16px; align-items: start; }
+  .settings-grid .field { margin-bottom: 0; }
+  .field-full { grid-column: 1 / -1; }
+  textarea { min-height: 84px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  .sub-tabs { margin-bottom: 14px; }
+  .sub-tabs .tab { padding: 6px 12px; font-size: 12.5px; }
+  .sub-pane > .panel { margin-bottom: 14px; }
+  .zone-sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 16px; }
+  .zone-sections .panel { background: #10151b; margin-bottom: 0; }
+  .info-list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0 0 12px; font-size: 13px; }
+  .info-list dt { color: var(--muted); }
+  .info-list dd { margin: 0; overflow-wrap: anywhere; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .perm-row { display: grid; grid-template-columns: 160px repeat(3, 72px); gap: 6px; align-items: center; font-size: 12.5px; margin-bottom: 4px; }
+  .perm-row .label { color: var(--muted); }
+  .section-note { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: rgba(87, 201, 139, .5); }
+  .pill.off { color: var(--danger); border-color: rgba(229, 100, 110, .45); }
+  .apps-warning { margin: 0 0 12px; }
+  html.light { color-scheme: light; --bg: #f2f5f8; --panel: #ffffff; --panel-2: #f8fafc; --border: #d5dde7; --text: #17212b; --muted: #5b6b7d; --accent: #1f6fb2; --accent-dim: #cfe4f5; --ok: #1d7f4f; --warn: #946200; --danger: #b3261e; }
+  html.light body { background: radial-gradient(1200px 500px at 20% -10%, #e3edf8 0%, var(--bg) 55%); }
+  html.light input:not([type="radio"]):not([type="checkbox"]), html.light select, html.light textarea, html.light code, html.light .record-list li, html.light .answer-list li, html.light .range-btn { background: #ffffff; }
+  html.light .panel, html.light .main-panel .panel-heading, html.light .tab.active, html.light .zone-sections .panel, html.light .tab-pane > .panel { background: var(--panel); }
+  html.light .data-table td { border-bottom-color: rgba(35, 44, 56, .14); }
+  html.light .dropdown-menu, html.light .toast-container .alert { background: #ffffff; }
+  html.light .chart-tooltip { background: #ffffff; }
+
   [hidden] { display: none !important; }
 
   @media (max-width: 900px) {
@@ -570,6 +602,7 @@
   <div class="row" id="session" hidden>
     <span class="muted" id="server-domain"></span>
     <span class="muted" id="uptime"></span>
+    <button class="ghost" id="theme-toggle" type="button" title="Switch light or dark theme">Theme</button>
     <button class="ghost" id="logout" type="button">Log out</button>
   </div>
 </header>
@@ -606,8 +639,16 @@
       <div class="nav-tabs" role="tablist" aria-label="Console sections">
         <button type="button" class="tab active" id="tab-btn-dashboard" role="tab" aria-selected="true" aria-controls="tab-dashboard" data-tab="dashboard">Dashboard</button>
         <button type="button" class="tab" id="tab-btn-zones" role="tab" aria-selected="false" aria-controls="tab-zones" data-tab="zones" tabindex="-1">Zones</button>
-        <button type="button" class="tab" id="tab-btn-security" role="tab" aria-selected="false" aria-controls="tab-security" data-tab="security" tabindex="-1">Security</button>
-        <button type="button" class="tab" id="tab-btn-server" role="tab" aria-selected="false" aria-controls="tab-server" data-tab="server" tabindex="-1">Server</button>
+        <button type="button" class="tab" id="tab-btn-cache" role="tab" aria-selected="false" aria-controls="tab-cache" data-tab="cache" tabindex="-1">Cache</button>
+        <button type="button" class="tab" id="tab-btn-allowed" role="tab" aria-selected="false" aria-controls="tab-allowed" data-tab="allowed" tabindex="-1">Allowed</button>
+        <button type="button" class="tab" id="tab-btn-blocked" role="tab" aria-selected="false" aria-controls="tab-blocked" data-tab="blocked" tabindex="-1">Blocked</button>
+        <button type="button" class="tab" id="tab-btn-apps" role="tab" aria-selected="false" aria-controls="tab-apps" data-tab="apps" tabindex="-1">Apps</button>
+        <button type="button" class="tab" id="tab-btn-dnsclient" role="tab" aria-selected="false" aria-controls="tab-dnsclient" data-tab="dnsclient" tabindex="-1">DNS Client</button>
+        <button type="button" class="tab" id="tab-btn-settings" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings" tabindex="-1">Settings</button>
+        <button type="button" class="tab" id="tab-btn-dhcp" role="tab" aria-selected="false" aria-controls="tab-dhcp" data-tab="dhcp" tabindex="-1">DHCP</button>
+        <button type="button" class="tab" id="tab-btn-admin" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin" tabindex="-1">Administration</button>
+        <button type="button" class="tab" id="tab-btn-logs" role="tab" aria-selected="false" aria-controls="tab-logs" data-tab="logs" tabindex="-1">Logs</button>
+        <button type="button" class="tab" id="tab-btn-about" role="tab" aria-selected="false" aria-controls="tab-about" data-tab="about" tabindex="-1">About</button>
       </div>
 
       <section id="tab-dashboard" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-dashboard">
@@ -842,6 +883,13 @@
             <h2>Zones</h2>
             <form class="inline" id="create-zone-form">
               <input id="new-zone" placeholder="example.com" aria-label="New zone name" required>
+              <select id="new-zone-type" aria-label="Zone type">
+                <option value="primary">Primary</option>
+                <option value="secondary">Secondary</option>
+                <option value="stub">Stub</option>
+                <option value="forwarder">Forwarder</option>
+              </select>
+              <input id="new-zone-servers" placeholder="1.1.1.1:53, 1.0.0.1:53" aria-label="Zone servers" hidden>
               <button class="primary" type="submit">Create zone</button>
             </form>
           </div>
@@ -852,81 +900,511 @@
           <div class="panel-head">
             <h2 id="zone-title">Zone</h2>
             <div class="row">
+              <button id="zone-enable" type="button" hidden>Enable</button>
+              <button id="zone-disable" type="button" hidden>Disable</button>
+              <button id="zone-resync" type="button">Resync</button>
               <button id="export-zone" type="button">Export</button>
               <button class="danger" id="delete-zone" type="button">Delete zone</button>
             </div>
           </div>
+          <p class="muted" id="zone-meta"></p>
           <ul id="record-list" class="record-list"></ul>
           <form class="inline" id="add-record-form">
             <input id="new-record" placeholder="www 300 IN A 192.0.2.1" aria-label="BIND record line" required>
             <button class="primary" type="submit">Add record</button>
           </form>
+
+          <div class="zone-sections">
+            <div class="panel">
+              <h2>Zone Options</h2>
+              <div id="zone-options-alert"></div>
+              <label class="check"><input type="checkbox" id="zone-opt-notify"> Send NOTIFY after changes</label>
+              <label class="check"><input type="checkbox" id="zone-opt-disabled"> Zone disabled</label>
+              <p class="muted" id="zone-opt-kind"></p>
+              <div class="btn-row">
+                <button type="button" class="primary" id="zone-opt-save">Save options</button>
+              </div>
+            </div>
+            <div class="panel">
+              <h2>DNSSEC</h2>
+              <div id="zone-dnssec-alert"></div>
+              <p class="muted" id="zone-dnssec-status">&mdash;</p>
+              <div class="btn-row">
+                <button type="button" id="zone-dnssec-sign">Sign (NSEC)</button>
+                <button type="button" id="zone-dnssec-nsec3">Sign (NSEC3)</button>
+                <button type="button" id="zone-dnssec-nsec">Convert to NSEC</button>
+                <button type="button" class="danger" id="zone-dnssec-unsigned">Unsign</button>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="zone-rollover-start">Start ZSK rollover</button>
+                <button type="button" id="zone-rollover-switch">Switch to new ZSK</button>
+                <button type="button" id="zone-rollover-retire">Retire old ZSK</button>
+                <button type="button" class="ghost" id="zone-rollover-abort">Abort rollover</button>
+              </div>
+              <p class="muted" id="zone-rollover-status"></p>
+            </div>
+            <div class="panel">
+              <h2>Clone &amp; Convert</h2>
+              <div id="zone-tools-alert"></div>
+              <div class="inline" style="margin-bottom:10px">
+                <input id="zone-clone-target" placeholder="copy.example.com" aria-label="Clone target zone">
+                <button type="button" id="zone-clone">Clone</button>
+              </div>
+              <div class="inline">
+                <select id="zone-convert-kind" aria-label="Convert zone type">
+                  <option value="primary">Primary</option>
+                  <option value="secondary">Secondary</option>
+                  <option value="stub">Stub</option>
+                  <option value="forwarder">Forwarder</option>
+                </select>
+                <input id="zone-convert-servers" placeholder="Servers for secondary/stub/forwarder" aria-label="Zone servers">
+                <button type="button" id="zone-convert">Convert</button>
+              </div>
+              <p class="hint muted">Converting away from primary discards the zone's records.</p>
+            </div>
+          </div>
         </div>
       </section>
 
-      <section id="tab-security" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-security" hidden>
-        <div class="panel" id="security-panel">
+      <section id="tab-cache" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-cache" hidden>
+        <div class="panel">
           <div class="panel-head">
-            <h2>Security</h2>
-            <span class="muted" id="twofa-status">Checking 2FA status&hellip;</span>
+            <h2>Cache</h2>
+            <div class="row">
+              <form class="inline" id="cache-filter-form" style="min-width:260px">
+                <input id="txtCacheDomain" placeholder="Filter domain (example.com)" aria-label="Cache domain filter">
+                <button type="submit">Browse</button>
+              </form>
+              <button class="danger" id="flush-cache" type="button">Flush cache</button>
+            </div>
           </div>
-          <div class="row">
-            <button id="twofa-enable-start" type="button" hidden>Enable 2FA</button>
-            <button id="twofa-disable-start" class="danger" type="button" hidden>Disable 2FA</button>
+          <div id="divCacheZones" class="row" style="margin-bottom:10px"></div>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="Cached responses">
+              <thead>
+                <tr>
+                  <th>Domain</th>
+                  <th>Type</th>
+                  <th>Class</th>
+                  <th>TTL</th>
+                  <th>Security</th>
+                  <th>Records</th>
+                  <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody id="tableCacheBody"></tbody>
+            </table>
           </div>
-          <p class="status-line" id="twofa-message" role="status"></p>
-          <div id="twofa-setup" hidden>
-            <div class="twofa-grid">
-              <div class="qr" id="twofa-qr" role="img" aria-label="QR code for the authenticator app"></div>
-              <div class="twofa-fields">
-                <div>
-                  <p class="field-label">Secret</p>
-                  <div class="copy-row">
-                    <code id="twofa-secret"></code>
-                    <button type="button" class="ghost" data-copy="twofa-secret" aria-label="Copy secret">Copy</button>
+        </div>
+      </section>
+
+      <section id="tab-allowed" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-allowed" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Allowed List</h2>
+            <form class="inline" id="allowed-add-form">
+              <input id="txtAllowedDomain" placeholder="example.com" aria-label="Domain to allow" required>
+              <button class="primary" type="submit">Allow</button>
+            </form>
+          </div>
+          <p class="section-note">Domains allowed here override loaded block lists. Manual overrides live in memory until the server restarts.</p>
+          <div class="btn-row" style="margin-bottom:10px">
+            <button id="allowed-export" type="button">Export</button>
+            <button id="allowed-import-btn" type="button">Import</button>
+            <input type="file" id="allowed-import-file" accept=".txt,text/plain" hidden>
+            <button class="danger" id="allowed-flush" type="button">Flush</button>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="Allowed domains">
+              <thead><tr><th>Domain</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+              <tbody id="tableAllowedBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-blocked" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-blocked" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Blocked List</h2>
+            <form class="inline" id="blocked-add-form">
+              <input id="txtBlockedDomain" placeholder="example.com" aria-label="Domain to block" required>
+              <button class="primary" type="submit">Block</button>
+            </form>
+          </div>
+          <p class="section-note">Manually blocked domains take precedence over block lists and live in memory until the server restarts.</p>
+          <div class="btn-row" style="margin-bottom:10px">
+            <button id="blocked-export" type="button">Export</button>
+            <button id="blocked-import-btn" type="button">Import</button>
+            <input type="file" id="blocked-import-file" accept=".txt,text/plain" hidden>
+            <button class="danger" id="blocked-flush" type="button">Flush</button>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="Blocked domains">
+              <thead><tr><th>Domain</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+              <tbody id="tableBlockedBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Block Lists</h2>
+            <div class="row">
+              <span class="muted" id="blocklist-info"></span>
+              <button id="reload-blocklist" type="button">Reload block list</button>
+            </div>
+          </div>
+          <p class="section-note">Block list files, URLs and blocking mode are configured in Settings &rarr; Blocking.</p>
+        </div>
+      </section>
+
+      <section id="tab-apps" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-apps" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Apps</h2>
+            <div class="row">
+              <button id="apps-reload" type="button">Reload</button>
+              <button id="apps-install-btn" type="button">Install</button>
+              <input type="file" id="apps-install-file" accept=".zip,application/zip" hidden>
+            </div>
+          </div>
+          <p class="section-note">Apps are plugin packages. Install reads a .zip package and enables it from the apps folder.</p>
+          <div id="apps-alert" class="apps-warning"></div>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="Installed apps">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Version</th>
+                  <th>Preference</th>
+                  <th>DNS Apps</th>
+                  <th>Description</th>
+                  <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody id="tableAppsBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel" id="app-config-panel" hidden>
+          <div class="panel-head">
+            <h2 id="app-config-title">App Config</h2>
+            <button class="ghost" id="app-config-close" type="button">Close</button>
+          </div>
+          <div id="app-config-alert"></div>
+          <textarea id="app-config-text" rows="8" spellcheck="false" aria-label="App configuration"></textarea>
+          <div class="btn-row">
+            <button class="primary" id="app-config-save" type="button">Save config</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-dnsclient" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-dnsclient" hidden>
+        <div class="panel">
+          <h2>DNS Client</h2>
+          <div id="dnsclient-slot"></div>
+        </div>
+      </section>
+
+      <section id="tab-settings" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Settings</h2>
+            <div class="row">
+              <button id="settings-reload" type="button">Reload</button>
+              <button id="btnSaveSettings" class="primary" type="button">Save Settings</button>
+            </div>
+          </div>
+          <div id="settings-alert"></div>
+          <div class="nav-tabs sub-tabs" role="tablist" aria-label="Settings sections">
+            <button type="button" class="tab active" data-subtab="general">General</button>
+            <button type="button" class="tab" data-subtab="webservice">Web Service</button>
+            <button type="button" class="tab" data-subtab="protocols">Optional Protocols</button>
+            <button type="button" class="tab" data-subtab="tsig">TSIG</button>
+            <button type="button" class="tab" data-subtab="recursion">Recursion</button>
+            <button type="button" class="tab" data-subtab="cache">Cache</button>
+            <button type="button" class="tab" data-subtab="blocking">Blocking</button>
+            <button type="button" class="tab" data-subtab="proxy">Proxy &amp; Forwarders</button>
+            <button type="button" class="tab" data-subtab="logging">Logging</button>
+          </div>
+
+          <div id="settings-general" class="sub-pane">
+            <p class="section-note">Fields marked (restart) apply after a server restart. The change is reported after saving.</p>
+            <div class="settings-grid">
+              <div class="field"><label for="set-dnsServerDomain">DNS Server Domain (restart)</label><input id="set-dnsServerDomain"></div>
+              <div class="field"><label for="set-defaultRecordTtl">Default Record TTL (s, restart)</label><input type="number" id="set-defaultRecordTtl" min="0"></div>
+              <div class="field"><label for="set-udpPayloadSize">EDNS UDP Payload Size (restart)</label><input type="number" id="set-udpPayloadSize" min="512" max="4096"></div>
+              <label class="check"><input type="checkbox" id="set-dnssecValidation"> DNSSEC Validation (restart)</label>
+              <label class="check"><input type="checkbox" id="set-qnameMinimization"> QNAME Minimization (restart)</label>
+              <label class="check"><input type="checkbox" id="set-randomizeName"> 0x20 Name Randomization</label>
+              <label class="check"><input type="checkbox" id="set-eDnsClientSubnet"> EDNS Client Subnet</label>
+              <div class="field"><label for="set-eDnsClientSubnetIPv4PrefixLength">ECS IPv4 Prefix Length</label><input type="number" id="set-eDnsClientSubnetIPv4PrefixLength" min="0" max="32"></div>
+              <div class="field"><label for="set-eDnsClientSubnetIPv6PrefixLength">ECS IPv6 Prefix Length</label><input type="number" id="set-eDnsClientSubnetIPv6PrefixLength" min="0" max="128"></div>
+            </div>
+          </div>
+
+          <div id="settings-recursion" class="sub-pane" hidden>
+            <p class="section-note">Recursion policy for recursive queries.</p>
+            <div class="settings-grid">
+              <div class="field"><label for="set-recursion">Recursion Mode</label><select id="set-recursion"><option value="Allow">Allow</option><option value="Deny">Deny</option><option value="AllowOnlyForPrivateNetworks">Allow Only For Private Networks</option><option value="UseSpecifiedNetworkAcl">Use Specified Network ACL</option></select></div>
+            </div>
+            <div class="field field-full" style="margin-top:12px"><label for="set-recursionNetworkACL">Recursion Network ACL (one IP, CIDR or range per line)</label><textarea id="set-recursionNetworkACL" rows="3"></textarea></div>
+          </div>
+
+          <div id="settings-proxy" class="sub-pane" hidden>
+            <p class="section-note">Forwarders used when recursion receives no answer from the root servers. Leave empty to recurse from root hints.</p>
+            <div class="field field-full"><label for="set-forwarders">Forwarders (one IP or ip:port per line)</label><textarea id="set-forwarders" rows="3"></textarea></div>
+            <div class="settings-grid" style="margin-top:12px">
+              <div class="field"><label for="set-resolverRetries">Resolver Retries</label><input type="number" id="set-resolverRetries" min="0" max="10"></div>
+              <div class="field"><label for="set-resolverTimeout">Resolver Timeout (ms)</label><input type="number" id="set-resolverTimeout" min="100"></div>
+            </div>
+            <p class="section-note" style="margin-top:14px">Outbound proxy for upstream traffic (configure in tdns.toml):</p>
+            <dl class="info-list" id="settings-proxy-info"></dl>
+          </div>
+
+          <div id="settings-cache" class="sub-pane" hidden>
+            <div class="settings-grid">
+              <label class="check"><input type="checkbox" id="set-serveStale"> Serve Stale (RFC 8767)</label>
+              <label class="check"><input type="checkbox" id="set-enableCachePrefetch"> Enable Cache Prefetch</label>
+              <label class="check"><input type="checkbox" id="set-saveCache"> Save Cache to Disk (restart)</label>
+              <div class="field"><label for="set-cacheMaximumEntries">Maximum Cache Entries (restart)</label><input type="number" id="set-cacheMaximumEntries" min="1"></div>
+              <div class="field"><label for="set-cacheMinimumRecordTtl">Minimum Record TTL (s)</label><input type="number" id="set-cacheMinimumRecordTtl" min="0"></div>
+              <div class="field"><label for="set-cacheMaximumRecordTtl">Maximum Record TTL (s)</label><input type="number" id="set-cacheMaximumRecordTtl" min="0"></div>
+              <div class="field"><label for="set-cacheNegativeRecordTtl">Negative Record TTL (s)</label><input type="number" id="set-cacheNegativeRecordTtl" min="0"></div>
+              <div class="field"><label for="set-serveStaleTtl">Serve Stale TTL (s)</label><input type="number" id="set-serveStaleTtl" min="0" max="604800"></div>
+              <div class="field"><label for="set-serveStaleAnswerTtl">Serve Stale Answer TTL (s)</label><input type="number" id="set-serveStaleAnswerTtl" min="0"></div>
+              <div class="field"><label for="set-serveStaleResetTtl">Serve Stale Reset TTL (s)</label><input type="number" id="set-serveStaleResetTtl" min="10" max="900"></div>
+              <div class="field"><label for="set-serveStaleMaxWaitTime">Serve Stale Max Wait (ms)</label><input type="number" id="set-serveStaleMaxWaitTime" min="0" max="10000"></div>
+              <div class="field"><label for="set-cachePrefetchTrigger">Prefetch Trigger (s remaining, 0 = off)</label><input type="number" id="set-cachePrefetchTrigger" min="0"></div>
+              <div class="field"><label for="set-cachePrefetchEligibility">Prefetch Eligibility (s, min original TTL)</label><input type="number" id="set-cachePrefetchEligibility" min="0"></div>
+            </div>
+          </div>
+
+          <div id="settings-blocking" class="sub-pane" hidden>
+            <div class="settings-grid">
+              <label class="check"><input type="checkbox" id="set-enableBlocking"> Enable Blocking</label>
+              <div class="field"><label for="set-blockingType">Blocking Type</label><select id="set-blockingType"><option value="NxDomain">NX Domain</option><option value="Refused">Refused</option><option value="CustomAddress">Custom Address</option></select></div>
+              <div class="field"><label for="set-blockingAnswerTtl">Blocking Answer TTL (s)</label><input type="number" id="set-blockingAnswerTtl" min="0"></div>
+              <label class="check"><input type="checkbox" id="set-allowTxtBlockingReport"> Allow TXT Blocking Report</label>
+              <div class="field field-full"><label for="set-customBlockingAddresses">Custom Blocking Addresses (IPv4 and IPv6, one per line)</label><textarea id="set-customBlockingAddresses" rows="2"></textarea></div>
+              <div class="field field-full"><label for="set-blockListUrls">Block List URLs (one per line)</label><textarea id="set-blockListUrls" rows="3"></textarea></div>
+              <div class="field field-full"><label for="set-blockListFilePaths">Block List File Paths (one per line)</label><textarea id="set-blockListFilePaths" rows="3"></textarea></div>
+              <div class="field field-full"><label for="set-allowListDomains">Allow List Domains (one per line, never blocked)</label><textarea id="set-allowListDomains" rows="3"></textarea></div>
+            </div>
+            <div class="btn-row" style="margin-top:12px">
+              <input type="number" id="temp-disable-minutes" min="0" max="525600" value="5" style="width:110px" aria-label="Temporary disable minutes">
+              <button type="button" id="btnTemporaryDisableBlockingNow">Disable Blocking Temporarily</button>
+              <button type="button" id="btnUpdateBlockListsNow">Update Block Lists Now</button>
+            </div>
+            <p class="muted" id="lblTemporaryDisableBlockingTill"></p>
+          </div>
+
+          <div id="settings-webservice" class="sub-pane" hidden>
+            <p class="section-note">The web service and API listener are configured in tdns.toml. Current effective values:</p>
+            <dl class="info-list" id="settings-webservice-info"></dl>
+          </div>
+
+          <div id="settings-protocols" class="sub-pane" hidden>
+            <p class="section-note">Encrypted DNS transports are configured in tdns.toml. Current effective values:</p>
+            <dl class="info-list" id="settings-protocols-info"></dl>
+          </div>
+
+          <div id="settings-tsig" class="sub-pane" hidden>
+            <p class="section-note">TSIG keys are configured in tdns.toml under [zones].tsig_keys. Current key names:</p>
+            <ul id="settings-tsig-keys" class="zone-list"></ul>
+          </div>
+
+          <div id="settings-logging" class="sub-pane" hidden>
+            <p class="section-note">Server logging is configured in tdns.toml under [logging]. Current effective values:</p>
+            <dl class="info-list" id="settings-logging-info"></dl>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-dhcp" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-dhcp" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>DHCP Scopes</h2>
+            <button id="dhcp-refresh" type="button">Refresh</button>
+          </div>
+          <p class="section-note">Scopes are configured in tdns.toml under [dhcp]. Current state: <span id="dhcp-status"></span></p>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="DHCP scopes">
+              <thead><tr><th>Scope</th><th>Interface</th><th>Range</th><th>Subnet</th><th>Lease</th><th>Router</th><th>DNS</th><th>Status</th></tr></thead>
+              <tbody id="tableDhcpScopes"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Leases</h2>
+          <div class="table-scroll">
+            <table class="data-table" aria-label="DHCP leases">
+              <thead><tr><th>IP Address</th><th>MAC</th><th>Hostname</th><th>Client Key</th><th>Expires</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+              <tbody id="tableDhcpLeases"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-admin" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-admin" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Administration</h2>
+            <button id="admin-refresh" type="button">Refresh</button>
+          </div>
+          <div class="nav-tabs sub-tabs" role="tablist" aria-label="Administration sections">
+            <button type="button" class="tab active" data-admintab="users">Users</button>
+            <button type="button" class="tab" data-admintab="groups">Groups</button>
+            <button type="button" class="tab" data-admintab="sessions">Sessions</button>
+            <button type="button" class="tab" data-admintab="security">Security</button>
+          </div>
+
+          <div id="admin-users" class="sub-pane">
+            <div class="panel">
+              <h2>Create User</h2>
+              <form id="create-user-form" class="settings-grid">
+                <div class="field"><label for="new-user-name">Username</label><input id="new-user-name" autocomplete="off" required></div>
+                <div class="field"><label for="new-user-password">Password</label><input id="new-user-password" type="password" autocomplete="new-password" minlength="8" required></div>
+                <div class="field"><label for="new-user-groups">Groups (comma separated)</label><input id="new-user-groups" value="Everyone"></div>
+                <label class="check"><input type="checkbox" id="new-user-disabled"> Disabled</label>
+                <div class="field field-full"><button class="primary" type="submit">Create user</button></div>
+              </form>
+            </div>
+            <div id="users-alert"></div>
+            <div class="table-scroll">
+              <table class="data-table" aria-label="Users">
+                <thead><tr><th>Username</th><th>Type</th><th>Groups</th><th>2FA</th><th>Status</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+                <tbody id="tableUsersBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="admin-groups" class="sub-pane" hidden>
+            <div class="panel">
+              <h2>Create Custom Group</h2>
+              <form id="create-group-form" class="settings-grid">
+                <div class="field"><label for="new-group-name">Name</label><input id="new-group-name" required></div>
+                <div class="field field-full"><label for="new-group-desc">Description</label><input id="new-group-desc"></div>
+                <div class="field field-full"><label for="new-group-members">Members (comma separated usernames)</label><input id="new-group-members"></div>
+                <div class="field field-full"><button class="primary" type="submit">Create group</button></div>
+              </form>
+            </div>
+            <div id="groups-alert"></div>
+            <div class="table-scroll">
+              <table class="data-table" aria-label="Groups">
+                <thead><tr><th>Group</th><th>Description</th><th>Members</th><th>Type</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+                <tbody id="tableGroupsBody"></tbody>
+              </table>
+            </div>
+            <div class="panel" id="group-permissions-panel" hidden>
+              <div class="panel-head">
+                <h2 id="group-perm-title">Permissions</h2>
+                <button class="ghost" id="group-perm-close" type="button">Close</button>
+              </div>
+              <div id="group-perm-rows"></div>
+              <p class="section-note" id="group-perm-note"></p>
+              <button class="primary" id="group-perm-save" type="button">Save permissions</button>
+            </div>
+          </div>
+
+          <div id="admin-sessions" class="sub-pane" hidden>
+            <p class="section-note">Active login sessions. The long-lived API token is managed under Security.</p>
+            <div id="sessions-alert"></div>
+            <div class="table-scroll">
+              <table class="data-table" aria-label="Sessions">
+                <thead><tr><th>User</th><th>Session</th><th>Expires In</th><th>Lifetime</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+                <tbody id="tableSessionsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="admin-security" class="sub-pane" hidden>
+            <div class="panel">
+              <h2>Change Password</h2>
+              <form id="change-password-form" class="settings-grid">
+                <div class="field"><label for="pwd-current">Current password</label><input type="password" id="pwd-current" autocomplete="current-password" required></div>
+                <div class="field"><label for="pwd-new">New password</label><input type="password" id="pwd-new" autocomplete="new-password" minlength="8" required></div>
+                <div class="field"><label for="pwd-confirm">Confirm new password</label><input type="password" id="pwd-confirm" autocomplete="new-password" required></div>
+                <div class="field"><label for="pwd-totp">Authenticator code (if 2FA is on)</label><input id="pwd-totp" inputmode="numeric" maxlength="8" autocomplete="one-time-code"></div>
+                <div class="field field-full"><button class="primary" type="submit">Change password</button></div>
+              </form>
+            </div>
+            <div class="panel" id="security-panel">
+              <div class="panel-head">
+                <h2>Two-Factor Authentication</h2>
+                <span class="muted" id="twofa-status">Checking 2FA status&hellip;</span>
+              </div>
+              <div class="row">
+                <button id="twofa-enable-start" type="button" hidden>Enable 2FA</button>
+                <button id="twofa-disable-start" class="danger" type="button" hidden>Disable 2FA</button>
+              </div>
+              <p class="status-line" id="twofa-message" role="status"></p>
+              <div id="twofa-setup" hidden>
+                <div class="twofa-grid">
+                  <div class="qr" id="twofa-qr" role="img" aria-label="QR code for the authenticator app"></div>
+                  <div class="twofa-fields">
+                    <div>
+                      <p class="field-label">Secret</p>
+                      <div class="copy-row">
+                        <code id="twofa-secret"></code>
+                        <button type="button" class="ghost" data-copy="twofa-secret" aria-label="Copy secret">Copy</button>
+                      </div>
+                    </div>
+                    <div>
+                      <p class="field-label">otpauth URI</p>
+                      <div class="copy-row">
+                        <code id="twofa-uri"></code>
+                        <button type="button" class="ghost" data-copy="twofa-uri" aria-label="Copy otpauth URI">Copy</button>
+                      </div>
+                    </div>
+                    <form class="inline" id="twofa-enable-form">
+                      <input id="twofa-enable-code" aria-label="Authenticator code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+                      <button class="primary" type="submit">Confirm</button>
+                      <button type="button" class="ghost" id="twofa-cancel">Cancel</button>
+                    </form>
                   </div>
                 </div>
-                <div>
-                  <p class="field-label">otpauth URI</p>
-                  <div class="copy-row">
-                    <code id="twofa-uri"></code>
-                    <button type="button" class="ghost" data-copy="twofa-uri" aria-label="Copy otpauth URI">Copy</button>
+              </div>
+              <div id="twofa-disable-box" hidden>
+                <form id="twofa-disable-form">
+                  <label for="twofa-disable-code">Enter a code from your authenticator app to disable 2FA</label>
+                  <div class="inline">
+                    <input id="twofa-disable-code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+                    <button class="danger" type="submit">Confirm disable</button>
+                    <button type="button" class="ghost" id="twofa-disable-cancel">Cancel</button>
                   </div>
-                </div>
-                <form class="inline" id="twofa-enable-form">
-                  <input id="twofa-enable-code" aria-label="Authenticator code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
-                  <button class="primary" type="submit">Confirm</button>
-                  <button type="button" class="ghost" id="twofa-cancel">Cancel</button>
                 </form>
               </div>
             </div>
-          </div>
-          <div id="twofa-disable-box" hidden>
-            <form id="twofa-disable-form">
-              <label for="twofa-disable-code">Enter a code from your authenticator app to disable 2FA</label>
-              <div class="inline">
-                <input id="twofa-disable-code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
-                <button class="danger" type="submit">Confirm disable</button>
-                <button type="button" class="ghost" id="twofa-disable-cancel">Cancel</button>
+            <div class="panel">
+              <h2>API Token</h2>
+              <p class="section-note">Use an API token for scripts and integrations. It does not expire until it is replaced or revoked.</p>
+              <div class="row">
+                <button id="create-token" type="button">Create API token</button>
+                <button id="revoke-token" class="danger" type="button">Revoke API token</button>
               </div>
-            </form>
+              <div id="token-box" hidden>
+                <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
+                <code id="token-value"></code>
+              </div>
+            </div>
           </div>
         </div>
       </section>
 
-      <section id="tab-server" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-server" hidden>
+      <section id="tab-logs" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-logs" hidden>
         <div class="panel">
-          <h2>Server</h2>
-          <div class="row">
-            <button id="flush-cache" type="button">Flush cache</button>
-            <button id="reload-blocklist" type="button">Reload blocklist</button>
-            <button id="create-token" type="button">Create API token</button>
-            <span class="muted" id="blocklist-info"></span>
-          </div>
-          <div id="token-box" hidden>
-            <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
-            <code id="token-value"></code>
-          </div>
+          <h2>Query Logs</h2>
+          <p class="section-note">The server keeps the last 1000 answered or dropped queries in memory. Logs are not persisted across restarts.</p>
+          <div id="log-query-logs-slot"></div>
+        </div>
+      </section>
+
+      <section id="tab-about" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
+        <div class="panel">
+          <h2>About</h2>
+          <dl class="info-list" id="about-info"></dl>
+          <p class="muted">TechnitiumDNSRust is a Rust rewrite of Technitium DNS Server, tracking upstream 15.6.2. Licensed under GPL-3.0-or-later.</p>
         </div>
       </section>
     </div>
@@ -1228,6 +1706,31 @@
   let topStatsRequestSeq = 0;
   let resizeFrame = null;
 
+  // Move the legacy Query Logs and DNS Client modals into their tabs.
+  (function adoptLegacyModals() {
+    const logsModal = $('modalQueryLogs');
+    const logsSlot = $('log-query-logs-slot');
+    if (logsModal && logsSlot) {
+      const body = logsModal.querySelector('.modal-body');
+      if (body) logsSlot.append(body);
+      logsModal.remove();
+    }
+    const dnsModal = $('modalDnsClient');
+    const dnsSlot = $('dnsclient-slot');
+    if (dnsModal && dnsSlot) {
+      const body = dnsModal.querySelector('.modal-body');
+      if (body) dnsSlot.append(body);
+      dnsModal.remove();
+    }
+  })();
+
+  // Light/dark console theme, remembered per browser.
+  function applyTheme(theme) {
+    document.documentElement.classList.toggle('light', theme === 'light');
+    try { localStorage.setItem('tdns.theme', theme); } catch (_) { /* ignore */ }
+  }
+  try { applyTheme(localStorage.getItem('tdns.theme') || 'dark'); } catch (_) { applyTheme('dark'); }
+
   // ---------------------------------------------------------------------
   // Basic helpers and HTTP
   // ---------------------------------------------------------------------
@@ -1286,6 +1789,33 @@
     if (text) {
       try { data = JSON.parse(text); } catch (_) { data = null; }
     }
+    if (data && data.status === 'invalid-token') {
+      signOut('Session expired, sign in again.');
+      throw new Error('Session expired, sign in again');
+    }
+    if (!response.ok || !data || data.status !== 'ok') {
+      const detail = (data && (data.errorMessage || data.error)) || ('Request failed (' + response.status + ')');
+      throw new Error(detail);
+    }
+    return data.response !== undefined ? data.response : data;
+  }
+
+  async function compatPost(path, params) {
+    const body = new URLSearchParams();
+    for (const [key, value] of Object.entries(params || {})) {
+      if (value !== undefined && value !== null) body.set(key, String(value));
+    }
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    let response;
+    try {
+      response = await fetch(path, { method: 'POST', headers, body: body.toString(), cache: 'no-store' });
+    } catch (error) {
+      throw new Error('Could not reach the server: ' + error.message);
+    }
+    const text = await response.text();
+    let data = null;
+    if (text) { try { data = JSON.parse(text); } catch (_) { data = null; } }
     if (data && data.status === 'invalid-token') {
       signOut('Session expired, sign in again.');
       throw new Error('Session expired, sign in again');
@@ -1461,8 +1991,25 @@
       refreshDashboard();
     } else if (name === 'zones') {
       loadZones();
-    } else if (name === 'server') {
+    } else if (name === 'cache') {
+      loadCache();
+    } else if (name === 'allowed') {
+      loadOverrides('allowed');
+    } else if (name === 'blocked') {
+      loadOverrides('blocked');
       loadBlocklistInfo();
+    } else if (name === 'apps') {
+      loadApps();
+    } else if (name === 'settings') {
+      loadSettings();
+    } else if (name === 'dhcp') {
+      loadDhcp();
+    } else if (name === 'admin') {
+      loadAdmin();
+    } else if (name === 'logs') {
+      loadQueryLogs(queryLogsPage || 1);
+    } else if (name === 'about') {
+      loadAbout();
     }
   }
 
@@ -2500,7 +3047,6 @@
 
   function openQueryLogs(options) {
     options = options || {};
-    if (modalStack.some((entry) => entry.id === 'modalTopStats')) closeModal('modalTopStats');
     resetQueryLogsForm();
     $('divQueryLogsAlert').replaceChildren();
     $('divQueryLogsTable').hidden = true;
@@ -2511,8 +3057,7 @@
       $('txtQueryLogClientIpAddress').value = String(options.clientIp);
     }
     queryLogsPage = 1;
-    openModal('modalQueryLogs', '#btnQueryLogsShow');
-    loadQueryLogs(1);
+    selectTab('logs');
   }
 
   function formatLocalTimestamp(value) {
@@ -2711,7 +3256,6 @@
   }
 
   function openDnsClient(domain, type) {
-    if (modalStack.some((entry) => entry.id === 'modalTopStats')) closeModal('modalTopStats');
     $('divDnsClientAlert').replaceChildren();
     $('divDnsClientResult').hidden = true;
     $('divDnsClientLoader').hidden = true;
@@ -2723,7 +3267,7 @@
       if (option.value.toUpperCase() === desired) { select.value = option.value; matched = true; break; }
     }
     if (!matched) select.value = 'A';
-    openModal('modalDnsClient', '#btnDnsClientResolve');
+    selectTab('dnsclient');
     resolveDnsClient();
   }
 
@@ -2835,9 +3379,35 @@
     }
   }
 
+  function renderEmptyRow(tbody, colSpan) {
+    tbody.replaceChildren();
+    const tr = document.createElement('tr');
+    const td = tdText('No Data');
+    td.colSpan = colSpan;
+    td.className = 'empty-row';
+    tr.append(td);
+    tbody.append(tr);
+  }
+
+  function menuButton(label, entries) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'row-menu-btn';
+    button.setAttribute('aria-label', 'Options for ' + label);
+    button.setAttribute('aria-haspopup', 'menu');
+    button.setAttribute('aria-expanded', 'false');
+    button.textContent = '\u22EE';
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openRowMenu(button, entries);
+    });
+    return button;
+  }
+
   async function loadZones() {
     try {
-      const zones = await api('/api/zones');
+      const data = await compatCall('/api/zones/list', {});
+      const zones = (data && data.zones) || [];
       const list = $('zone-list');
       list.replaceChildren();
       if (!zones.length) {
@@ -2856,7 +3426,9 @@
         button.addEventListener('click', () => { selectZone(zone.name); });
         const meta = document.createElement('span');
         meta.className = 'muted';
-        meta.textContent = zone.kind + ' \u00b7 serial ' + zone.serial + ' \u00b7 ' + zone.record_count + ' records';
+        let text = zone.type + ' \u00b7 serial ' + (zone.soaSerial || 0);
+        if (zone.disabled) text += ' \u00b7 disabled';
+        meta.textContent = text;
         item.append(button, meta);
         list.append(item);
       }
@@ -2866,13 +3438,16 @@
   }
 
   async function selectZone(name) {
+    selectedZone = name;
+    $('zone-panel').hidden = false;
+    $('zone-title').textContent = name;
+    $('zone-meta').textContent = '';
+    const list = $('record-list');
+    list.replaceChildren();
     try {
       const detail = await api('/api/zones/' + encodeURIComponent(name));
-      selectedZone = name;
-      $('zone-panel').hidden = false;
-      $('zone-title').textContent = detail.name;
-      const list = $('record-list');
-      list.replaceChildren();
+      if (selectedZone !== name || !token) return;
+      $('zone-meta').textContent = detail.kind + ' \u00b7 serial ' + detail.serial + ' \u00b7 ' + detail.record_count + ' records \u00b7 DNSSEC ' + detail.dnssec_status;
       if (!detail.records.length) {
         const item = document.createElement('li');
         item.className = 'muted';
@@ -2885,11 +3460,1079 @@
           list.append(item);
         }
       }
+    } catch (error) {
+      if (!token) return;
+      $('zone-meta').textContent = 'Zone is disabled or not loaded. Enable it to view records.';
+    }
+    await loadZones();
+    await loadZoneOptions(name);
+  }
+
+  async function loadZoneOptions(name) {
+    try {
+      const options = await compatCall('/api/zones/options/get', { zone: name });
+      if (selectedZone !== name || !token) return;
+      $('zone-opt-notify').checked = !!options.notify;
+      $('zone-opt-disabled').checked = !!options.disabled;
+      $('zone-opt-kind').textContent = 'Type: ' + (options.type || '') + ' \u00b7 DNSSEC: ' + (options.dnssecStatus || 'n/a');
+      $('zone-enable').hidden = !options.disabled;
+      $('zone-disable').hidden = !!options.disabled;
+      $('zone-dnssec-status').textContent = 'Status: ' + (options.dnssecStatus || 'n/a');
+    } catch (error) {
+      if (!token) return;
+      if (selectedZone === name) $('zone-opt-kind').textContent = error.message;
+    }
+    try {
+      const status = await api('/api/zones/' + encodeURIComponent(name) + '/dnssec/rollover');
+      if (selectedZone === name && token) {
+        const phase = status && (status.phase || status.state);
+        $('zone-rollover-status').textContent = phase ? 'Rollover state: ' + phase : 'No active ZSK rollover.';
+      }
+    } catch (_) {
+      if (selectedZone === name && token) $('zone-rollover-status').textContent = 'No active ZSK rollover.';
+    }
+  }
+
+  async function zoneDnssecAction(action) {
+    if (!selectedZone) return;
+    const zone = selectedZone;
+    const base = '/api/zones/' + encodeURIComponent(zone) + '/dnssec';
+    try {
+      if (action === 'sign') await api(base + '/sign', { method: 'POST', body: JSON.stringify({ nx_proof: 'nsec' }) });
+      else if (action === 'sign3') await api(base + '/sign', { method: 'POST', body: JSON.stringify({ nx_proof: 'nsec3' }) });
+      else if (action === 'nsec3') await api(base + '/nsec3', { method: 'POST', body: JSON.stringify({}) });
+      else if (action === 'nsec') await api(base + '/nsec', { method: 'POST', body: JSON.stringify({}) });
+      else if (action === 'unsigned') {
+        if (!confirm('Remove DNSSEC signing and delete the zone keys?')) return;
+        await api(base + '/unsigned', { method: 'POST' });
+      } else if (action === 'rollover-start') await api(base + '/rollover', { method: 'POST' });
+      else if (action === 'rollover-switch') await api(base + '/rollover/switch', { method: 'POST' });
+      else if (action === 'rollover-retire') await api(base + '/rollover/retire', { method: 'POST' });
+      else if (action === 'rollover-abort') await api(base + '/rollover', { method: 'DELETE' });
+      showAlert('success', 'Done!', 'DNSSEC action completed.', $('zone-dnssec-alert'));
+      await selectZone(zone);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('zone-dnssec-alert'));
+    }
+  }
+
+  async function zoneLifecycle(action) {
+    if (!selectedZone) return;
+    const zone = selectedZone;
+    try {
+      await api('/api/zones/' + encodeURIComponent(zone) + '/' + action, { method: 'POST' });
+      setMessage('Zone ' + action + ' done.', 'ok');
+      if (action === 'disable') {
+        $('record-list').replaceChildren();
+        $('zone-meta').textContent = 'Zone is disabled.';
+      }
+      await selectZone(zone);
+    } catch (error) {
+      if (token) setMessage(error.message, 'error');
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Zones: options, DNSSEC, clone/convert
+  // ---------------------------------------------------------------------
+
+  function parseServerList(raw) {
+    return raw.split(',').map((item) => item.trim()).filter(Boolean)
+      .map((item) => (item.includes(':') ? item : item + ':53'));
+  }
+
+  $('new-zone-type').addEventListener('change', () => {
+    $('new-zone-servers').hidden = $('new-zone-type').value === 'primary';
+  });
+  $('zone-enable').addEventListener('click', () => zoneLifecycle('enable'));
+  $('zone-disable').addEventListener('click', () => zoneLifecycle('disable'));
+  $('zone-resync').addEventListener('click', () => zoneLifecycle('resync'));
+  $('zone-dnssec-sign').addEventListener('click', () => zoneDnssecAction('sign'));
+  $('zone-dnssec-nsec3').addEventListener('click', () => zoneDnssecAction('sign3'));
+  $('zone-dnssec-nsec').addEventListener('click', () => zoneDnssecAction('nsec'));
+  $('zone-dnssec-unsigned').addEventListener('click', () => zoneDnssecAction('unsigned'));
+  $('zone-rollover-start').addEventListener('click', () => zoneDnssecAction('rollover-start'));
+  $('zone-rollover-switch').addEventListener('click', () => zoneDnssecAction('rollover-switch'));
+  $('zone-rollover-retire').addEventListener('click', () => zoneDnssecAction('rollover-retire'));
+  $('zone-rollover-abort').addEventListener('click', () => zoneDnssecAction('rollover-abort'));
+
+  $('zone-opt-save').addEventListener('click', async () => {
+    if (!selectedZone) return;
+    const zone = selectedZone;
+    try {
+      await compatPost('/api/zones/options/set', {
+        zone,
+        notify: String($('zone-opt-notify').checked),
+        disabled: String($('zone-opt-disabled').checked),
+      });
+      showAlert('success', 'Saved!', 'Zone options updated.', $('zone-options-alert'));
+      await selectZone(zone);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('zone-options-alert'));
+    }
+  });
+
+  $('zone-clone').addEventListener('click', async () => {
+    if (!selectedZone) return;
+    const target = $('zone-clone-target').value.trim();
+    if (!target) {
+      showAlert('warning', 'Missing!', 'Enter the target zone name.', $('zone-tools-alert'));
+      return;
+    }
+    try {
+      await api('/api/zones/' + encodeURIComponent(selectedZone) + '/clone', {
+        method: 'POST', body: JSON.stringify({ target }),
+      });
+      $('zone-clone-target').value = '';
+      showAlert('success', 'Cloned!', 'Zone cloned to ' + target + '.', $('zone-tools-alert'));
       await loadZones();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('zone-tools-alert'));
+    }
+  });
+
+  $('zone-convert').addEventListener('click', async () => {
+    if (!selectedZone) return;
+    const kind = $('zone-convert-kind').value;
+    const body = { kind };
+    if (kind !== 'primary') {
+      const servers = parseServerList($('zone-convert-servers').value);
+      if (!servers.length) {
+        showAlert('warning', 'Missing!', 'Enter server addresses for this zone type.', $('zone-tools-alert'));
+        return;
+      }
+      if (kind === 'forwarder') body.forwarder_targets = servers.map((socket) => ({ socket }));
+      else body.primaries = servers;
+      if (!confirm('Converting away from primary discards the zone records. Continue?')) return;
+      body.force = true;
+    }
+    try {
+      await api('/api/zones/' + encodeURIComponent(selectedZone) + '/convert', {
+        method: 'POST', body: JSON.stringify(body),
+      });
+      showAlert('success', 'Converted!', 'Zone converted to ' + kind + '.', $('zone-tools-alert'));
+      await selectZone(selectedZone);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('zone-tools-alert'));
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Cache tab
+  // ---------------------------------------------------------------------
+
+  async function loadCache() {
+    if (!token) return;
+    const domain = $('txtCacheDomain').value.trim();
+    try {
+      const data = await compatCall('/api/cache/list', { domain });
+      const zonesEl = $('divCacheZones');
+      zonesEl.replaceChildren();
+      for (const zone of (data && data.zones) || []) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-small';
+        button.textContent = zone;
+        button.addEventListener('click', () => { $('txtCacheDomain').value = zone; loadCache(); });
+        zonesEl.append(button);
+      }
+      const tbody = $('tableCacheBody');
+      const entries = (data && data.records) || [];
+      if (!entries.length) {
+        renderEmptyRow(tbody, 7);
+        return;
+      }
+      tbody.replaceChildren();
+      for (const entry of entries) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(entry.name || '.'));
+        tr.append(tdText(String(entry.type || '')));
+        tr.append(tdText(String(entry['class'] || 'IN')));
+        const ttl = Number(entry.ttl) || 0;
+        tr.append(tdText(ttl < 0 ? 'stale' : ttl + 's'));
+        tr.append(tdText(String(entry.security || '')));
+        const recordsCell = tdText((entry.records || []).join(' ; '));
+        recordsCell.className = 'wrap';
+        tr.append(recordsCell);
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        tdMenu.append(menuButton(entry.name || '.', [
+          { label: 'Delete Cached Records', action: async () => {
+            try {
+              await compatCall('/api/cache/delete', { domain: entry.name || '' });
+              await loadCache();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message); }
+          } },
+          { label: 'Query DNS Server', action: () => openDnsClient(entry.name || '', entry.type || 'A') },
+        ]));
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  $('cache-filter-form').addEventListener('submit', (event) => { event.preventDefault(); loadCache(); });
+
+  // ---------------------------------------------------------------------
+  // Allowed / Blocked override tabs
+  // ---------------------------------------------------------------------
+
+  async function loadOverrides(kind) {
+    if (!token) return;
+    const path = kind === 'allowed' ? '/api/allowed/list' : '/api/blocked/list';
+    const tbody = $(kind === 'allowed' ? 'tableAllowedBody' : 'tableBlockedBody');
+    try {
+      const data = await compatCall(path, {});
+      const domains = (data && data.domains) || [];
+      if (!domains.length) {
+        renderEmptyRow(tbody, 2);
+        return;
+      }
+      tbody.replaceChildren();
+      for (const domain of domains) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(domain));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        const entries = [];
+        if (kind === 'blocked') {
+          entries.push({ label: 'Allow Domain', action: () => overrideAction('/api/allowed/add', domain, kind) });
+        }
+        entries.push({ label: 'Delete', action: () => overrideAction(kind === 'allowed' ? '/api/allowed/delete' : '/api/blocked/delete', domain, kind) });
+        tdMenu.append(menuButton(domain, entries));
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    } catch (error) {
+      if (token) renderEmptyRow(tbody, 2);
+      if (token) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  async function overrideAction(path, domain, kind) {
+    try {
+      await compatCall(path, { domain });
+      await loadOverrides(kind);
+      refreshDashboard(true);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  function downloadText(filename, text, mime) {
+    const blob = new Blob([text], { type: mime || 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function exportOverrides(kind) {
+    const url = kind === 'allowed' ? '/api/allowed/export' : '/api/blocked/export';
+    try {
+      const headers = {};
+      if (token) headers.Authorization = 'Bearer ' + token;
+      const response = await fetch(url, { headers, cache: 'no-store' });
+      const text = await response.text();
+      const type = response.headers.get('content-type') || '';
+      if (type.includes('application/json')) {
+        let data = null;
+        try { data = JSON.parse(text); } catch (_) { data = null; }
+        if (data && data.status === 'invalid-token') { signOut('Session expired, sign in again.'); return; }
+        throw new Error((data && (data.errorMessage || data.error)) || 'Export failed.');
+      }
+      if (!response.ok) throw new Error('Request failed (' + response.status + ')');
+      downloadText(kind === 'allowed' ? 'AllowedZones.txt' : 'BlockedZones.txt', text, 'text/plain');
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  async function importOverridesFromFile(kind) {
+    const input = $(kind === 'allowed' ? 'allowed-import-file' : 'blocked-import-file');
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const param = kind === 'allowed' ? 'allowedZones' : 'blockedZones';
+      await compatPost(kind === 'allowed' ? '/api/allowed/import' : '/api/blocked/import', { [param]: text });
+      showAlert('success', 'Imported!', 'Domains from ' + file.name + ' were imported.');
+      await loadOverrides(kind);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message);
+    } finally {
+      input.value = '';
+    }
+  }
+
+  for (const kind of ['allowed', 'blocked']) {
+    const inputId = kind === 'allowed' ? 'txtAllowedDomain' : 'txtBlockedDomain';
+    $(kind + '-add-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const domain = $(inputId).value.trim();
+      if (!domain) return;
+      try {
+        await compatCall('/api/' + kind + '/add', { domain });
+        $(inputId).value = '';
+        await loadOverrides(kind);
+        refreshDashboard(true);
+      } catch (error) {
+        if (token) showAlert('error', 'Error!', error.message);
+      }
+    });
+    $(kind + '-export').addEventListener('click', () => exportOverrides(kind));
+    $(kind + '-import-btn').addEventListener('click', () => $(kind + '-import-file').click());
+    $(kind + '-import-file').addEventListener('change', () => importOverridesFromFile(kind));
+    $(kind + '-flush').addEventListener('click', async () => {
+      if (!confirm('Clear every manual ' + kind + ' domain?')) return;
+      try {
+        await compatPost('/api/' + kind + '/flush', {});
+        await loadOverrides(kind);
+        refreshDashboard(true);
+      } catch (error) {
+        if (token) showAlert('error', 'Error!', error.message);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Apps tab
+  // ---------------------------------------------------------------------
+
+  let currentAppConfig = null;
+
+  function readFileBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const bytes = new Uint8Array(reader.result);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        resolve(btoa(binary));
+      };
+      reader.onerror = () => reject(reader.error || new Error('Cannot read file'));
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
+  async function loadApps() {
+    if (!token) return;
+    const alertBox = $('apps-alert');
+    alertBox.replaceChildren();
+    try {
+      const data = await api('/api/apps');
+      const apps = (data && data.apps) || [];
+      if (data && Array.isArray(data.warnings)) {
+        for (const warning of data.warnings) showAlert('warning', 'Warning!', String(warning), alertBox);
+      }
+      const tbody = $('tableAppsBody');
+      if (!apps.length) {
+        renderEmptyRow(tbody, 6);
+        return;
+      }
+      tbody.replaceChildren();
+      for (const app of apps) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(String(app.displayName || app.name || '')));
+        tr.append(tdText(String(app.version || '')));
+        tr.append(tdText(String(app.preference === undefined ? '' : app.preference)));
+        const dnsApps = app.dnsApps || (app.classPaths ? [{ classPath: app.classPaths.join(', ') }] : []);
+        tr.append(tdText(dnsApps.map((item) => item.classPath || item.name || '').filter(Boolean).join(', ')));
+        tr.append(tdText(String(app.description || '')));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        const entries = [];
+        if (!app.builtin) {
+          entries.push({ label: 'Configure', action: () => openAppConfig(app) });
+          entries.push({ label: 'Uninstall', action: async () => {
+            if (!confirm('Uninstall app ' + app.name + '?')) return;
+            try {
+              await api('/api/apps/' + encodeURIComponent(app.name), { method: 'DELETE' });
+              await loadApps();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          } });
+        }
+        if (entries.length) tdMenu.append(menuButton(String(app.name || ''), entries));
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  }
+
+  async function openAppConfig(app) {
+    const id = app.name;
+    currentAppConfig = id;
+    $('app-config-title').textContent = 'App Config — ' + (app.displayName || id);
+    $('app-config-alert').replaceChildren();
+    $('app-config-panel').hidden = false;
+    try {
+      const data = await api('/api/apps/' + encodeURIComponent(id) + '/config');
+      if (currentAppConfig !== id || !token) return;
+      $('app-config-text').value = data && data.config !== undefined ? String(data.config) : '';
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('app-config-alert'));
+    }
+  }
+
+  $('app-config-close').addEventListener('click', () => { currentAppConfig = null; $('app-config-panel').hidden = true; });
+  $('app-config-save').addEventListener('click', async () => {
+    if (!currentAppConfig) return;
+    const id = currentAppConfig;
+    try {
+      await api('/api/apps/' + encodeURIComponent(id) + '/config', {
+        method: 'PUT', body: JSON.stringify({ config: $('app-config-text').value }),
+      });
+      showAlert('success', 'Saved!', 'App configuration saved and reloaded.', $('app-config-alert'));
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('app-config-alert'));
+    }
+  });
+  $('apps-reload').addEventListener('click', async () => {
+    try {
+      const result = await api('/api/apps/reload', { method: 'POST' });
+      showAlert('success', 'Reloaded!', 'Loaded ' + (result && result.loaded !== undefined ? result.loaded : 0) + ' app(s).', $('apps-alert'));
+      await loadApps();
+    } catch (error) { if (token) showAlert('error', 'Error!', error.message, $('apps-alert')); }
+  });
+  $('apps-install-btn').addEventListener('click', () => $('apps-install-file').click());
+  $('apps-install-file').addEventListener('change', async () => {
+    const input = $('apps-install-file');
+    const file = input.files && input.files[0];
+    if (!file) return;
+    try {
+      const zipBase64 = await readFileBase64(file);
+      await api('/api/apps/install', { method: 'POST', body: JSON.stringify({ zipBase64, overwrite: false }) });
+      showAlert('success', 'Installed!', 'App package ' + file.name + ' was installed.', $('apps-alert'));
+      await loadApps();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('apps-alert'));
+    } finally {
+      input.value = '';
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Settings tab
+  // ---------------------------------------------------------------------
+
+  const SETTING_FIELDS = [
+    ['set-dnsServerDomain', 'dnsServerDomain', 'text'],
+    ['set-defaultRecordTtl', 'defaultRecordTtl', 'number'],
+    ['set-udpPayloadSize', 'udpPayloadSize', 'number'],
+    ['set-dnssecValidation', 'dnssecValidation', 'checkbox'],
+    ['set-qnameMinimization', 'qnameMinimization', 'checkbox'],
+    ['set-randomizeName', 'randomizeName', 'checkbox'],
+    ['set-eDnsClientSubnet', 'eDnsClientSubnet', 'checkbox'],
+    ['set-eDnsClientSubnetIPv4PrefixLength', 'eDnsClientSubnetIPv4PrefixLength', 'number'],
+    ['set-eDnsClientSubnetIPv6PrefixLength', 'eDnsClientSubnetIPv6PrefixLength', 'number'],
+    ['set-recursion', 'recursion', 'select'],
+    ['set-recursionNetworkACL', 'recursionNetworkACL', 'lines'],
+    ['set-forwarders', 'forwarders', 'lines'],
+    ['set-resolverRetries', 'resolverRetries', 'number'],
+    ['set-resolverTimeout', 'resolverTimeout', 'number'],
+    ['set-serveStale', 'serveStale', 'checkbox'],
+    ['set-saveCache', 'saveCache', 'checkbox'],
+    ['set-cacheMaximumEntries', 'cacheMaximumEntries', 'number'],
+    ['set-cacheMinimumRecordTtl', 'cacheMinimumRecordTtl', 'number'],
+    ['set-cacheMaximumRecordTtl', 'cacheMaximumRecordTtl', 'number'],
+    ['set-cacheNegativeRecordTtl', 'cacheNegativeRecordTtl', 'number'],
+    ['set-serveStaleTtl', 'serveStaleTtl', 'number'],
+    ['set-serveStaleAnswerTtl', 'serveStaleAnswerTtl', 'number'],
+    ['set-serveStaleResetTtl', 'serveStaleResetTtl', 'number'],
+    ['set-serveStaleMaxWaitTime', 'serveStaleMaxWaitTime', 'number'],
+    ['set-enableCachePrefetch', 'enableCachePrefetch', 'checkbox'],
+    ['set-cachePrefetchTrigger', 'cachePrefetchTrigger', 'number'],
+    ['set-cachePrefetchEligibility', 'cachePrefetchEligibility', 'number'],
+    ['set-enableBlocking', 'enableBlocking', 'checkbox'],
+    ['set-blockingType', 'blockingType', 'select'],
+    ['set-blockingAnswerTtl', 'blockingAnswerTtl', 'number'],
+    ['set-allowTxtBlockingReport', 'allowTxtBlockingReport', 'checkbox'],
+    ['set-customBlockingAddresses', 'customBlockingAddresses', 'lines'],
+    ['set-blockListUrls', 'blockListUrls', 'lines'],
+    ['set-blockListFilePaths', 'blockListFilePaths', 'lines'],
+    ['set-allowListDomains', 'allowListDomains', 'lines'],
+  ];
+
+  function fillInfoList(id, rows) {
+    const dl = $(id);
+    if (!dl) return;
+    dl.replaceChildren();
+    for (const [label, value] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      dd.textContent = value === undefined || value === null ? '' : String(value);
+      dl.append(dt, dd);
+    }
+  }
+
+  async function loadSettingsInfo() {
+    try {
+      const config = await api('/api/settings');
+      if (!token || !config) return;
+      const apiCfg = config.api || {};
+      fillInfoList('settings-webservice-info', [
+        ['API Listener', apiCfg.listen],
+        ['Session TTL (s)', apiCfg.session_ttl_secs],
+        ['Trusted Proxies', (apiCfg.trusted_proxies || []).join(', ') || '(none)'],
+        ['Auth File', apiCfg.auth_file],
+        ['LDAP', apiCfg.ldap && apiCfg.ldap.enabled ? 'enabled' : 'disabled'],
+        ['SSO', apiCfg.sso && apiCfg.sso.enabled ? 'enabled' : 'disabled'],
+      ]);
+      const t = config.transports || {};
+      fillInfoList('settings-protocols-info', [
+        ['DoT', t.dot_enabled ? 'enabled on ' + (t.dot_listen || []).join(', ') : 'disabled'],
+        ['DoQ', t.doq_enabled ? 'enabled on ' + (t.doq_listen || []).join(', ') : 'disabled'],
+        ['DoH3', t.doh3_enabled ? 'enabled on ' + (t.doh3_listen || []).join(', ') : 'disabled'],
+        ['TLS Certificate', t.tls_certificate || '(not set)'],
+      ]);
+      const recursion = config.recursion || {};
+      const proxy = recursion.proxy || {};
+      fillInfoList('settings-proxy-info', [
+        ['Proxy Enabled', proxy.enabled ? 'yes' : 'no'],
+        ['Proxy URL', proxy.url || '(not set)'],
+        ['Proxy Username', proxy.username || '(not set)'],
+        ['Structured Upstream Endpoints', ((recursion.upstream_endpoints || []).length) + ' configured'],
+      ]);
+      const log = config.logging || {};
+      fillInfoList('settings-logging-info', [
+        ['Level', log.level],
+        ['Format', typeof log.format === 'string' ? log.format : JSON.stringify(log.format || '')],
+        ['Console', log.console ? 'yes' : 'no'],
+        ['Log File', log.file || '(none)'],
+        ['Query Log', log.query_log ? 'enabled' : 'disabled'],
+      ]);
+    } catch (_) { /* read-only summaries are best effort */ }
+    try {
+      const names = await compatCall('/api/settings/getTsigKeyNames');
+      const list = $('settings-tsig-keys');
+      list.replaceChildren();
+      const keyNames = (names && names.tsigKeyNames) || [];
+      if (!keyNames.length) {
+        const item = document.createElement('li');
+        item.className = 'muted';
+        item.textContent = 'No TSIG keys configured.';
+        list.append(item);
+      } else {
+        for (const name of keyNames) {
+          const item = document.createElement('li');
+          item.textContent = name;
+          list.append(item);
+        }
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  async function loadSettings() {
+    if (!token) return;
+    try {
+      const settings = await compatCall('/api/settings/get');
+      if (!token || !settings) return;
+      for (const [id, key, type] of SETTING_FIELDS) {
+        const el = $(id);
+        if (!el) continue;
+        const value = settings[key];
+        if (type === 'checkbox') el.checked = !!value;
+        else if (type === 'lines') el.value = Array.isArray(value) ? value.join('\n') : (value == null ? '' : String(value));
+        else if (type === 'select') { if (value != null) el.value = String(value); }
+        else el.value = value == null ? '' : String(value);
+      }
+      $('lblTemporaryDisableBlockingTill').textContent = settings.temporaryDisableBlockingTill
+        ? 'Blocking is temporarily disabled until ' + settings.temporaryDisableBlockingTill
+        : '';
+      await loadSettingsInfo();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('settings-alert'));
+    }
+  }
+
+  $('settings-reload').addEventListener('click', () => { $('settings-alert').replaceChildren(); loadSettings(); });
+  $('btnSaveSettings').addEventListener('click', async () => {
+    const params = {};
+    for (const [id, key, type] of SETTING_FIELDS) {
+      const el = $(id);
+      if (!el) continue;
+      if (type === 'checkbox') params[key] = String(el.checked);
+      else if (type === 'number') params[key] = el.value.trim();
+      else if (type === 'lines') params[key] = el.value;
+      else params[key] = el.value.trim();
+    }
+    $('settings-alert').replaceChildren();
+    try {
+      const result = await compatPost('/api/settings/set', params);
+      if (!token) return;
+      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      if (restart.length) {
+        showAlert('warning', 'Saved with restart required', 'Live settings saved. Restart the server to apply: ' + restart.join(', ') + '.', $('settings-alert'));
+      } else {
+        showAlert('success', 'Saved!', 'Settings saved and applied.', $('settings-alert'));
+      }
+      await loadSettings();
+      await loadServerDomain();
+      refreshDashboard(true);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('settings-alert'));
+    }
+  });
+  $('btnUpdateBlockListsNow').addEventListener('click', async () => {
+    try {
+      await compatPost('/api/settings/forceUpdateBlockLists', {});
+      if (!token) return;
+      showAlert('success', 'Updated!', 'Block lists were updated.', $('settings-alert'));
+      await loadBlocklistInfo();
+      await loadSettings();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('settings-alert'));
+    }
+  });
+  $('btnTemporaryDisableBlockingNow').addEventListener('click', async () => {
+    const minutes = $('temp-disable-minutes').value.trim() || '5';
+    if (!confirm('Temporarily disable blocking for ' + minutes + ' minute(s)?')) return;
+    try {
+      await compatPost('/api/settings/temporaryDisableBlocking', { minutes });
+      if (!token) return;
+      showAlert('success', 'Blocking Disabled!', 'Blocking is temporarily disabled.', $('settings-alert'));
+      await loadSettings();
+      refreshDashboard(true);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('settings-alert'));
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // DHCP tab
+  // ---------------------------------------------------------------------
+
+  async function loadDhcp() {
+    if (!token) return;
+    try {
+      const data = await api('/api/dhcp/scopes');
+      if (!token) return;
+      $('dhcp-status').textContent = data && data.enabled ? 'enabled' : 'disabled';
+      const scopes = (data && data.scopes) || [];
+      const tbody = $('tableDhcpScopes');
+      if (!scopes.length) {
+        renderEmptyRow(tbody, 8);
+      } else {
+        tbody.replaceChildren();
+        for (const scope of scopes) {
+          const tr = document.createElement('tr');
+          tr.append(tdText(scope.name || ''));
+          tr.append(tdText(scope.bind || ''));
+          tr.append(tdText((scope.starting_address || '') + ' - ' + (scope.ending_address || '')));
+          tr.append(tdText(scope.subnet_mask || ''));
+          tr.append(tdText(String(scope.lease_time_secs === undefined ? '' : scope.lease_time_secs)));
+          tr.append(tdText(scope.router || ''));
+          tr.append(tdText((scope.dns_servers || []).join(', ')));
+          tr.append(tdText(scope.enabled ? 'enabled' : 'disabled'));
+          tbody.append(tr);
+        }
+      }
+      const leaseData = await api('/api/dhcp/leases');
+      if (!token) return;
+      const leases = (leaseData && leaseData.leases) || [];
+      const leaseBody = $('tableDhcpLeases');
+      if (!leases.length) {
+        renderEmptyRow(leaseBody, 6);
+        return;
+      }
+      leaseBody.replaceChildren();
+      for (const lease of leases) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(lease.ip || ''));
+        tr.append(tdText(lease.mac || ''));
+        tr.append(tdText(lease.hostname || ''));
+        tr.append(tdText(String(lease.client_key || '')));
+        tr.append(tdText(lease.expires_unix ? new Date(lease.expires_unix * 1000).toLocaleString() : 'never'));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        tdMenu.append(menuButton(String(lease.ip || ''), [{
+          label: 'Release Lease',
+          action: async () => {
+            if (!confirm('Release the lease for ' + lease.ip + '?')) return;
+            try {
+              await api('/api/dhcp/leases/release', { method: 'POST', body: JSON.stringify({ client_key: lease.client_key }) });
+              await loadDhcp();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message); }
+          },
+        }]));
+        tr.append(tdMenu);
+        leaseBody.append(tr);
+      }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  $('dhcp-refresh').addEventListener('click', () => loadDhcp());
+
+  // ---------------------------------------------------------------------
+  // Administration tab
+  // ---------------------------------------------------------------------
+
+  const PERMISSION_SECTIONS = [
+    ['dashboard', 'Dashboard'],
+    ['zones', 'Zones'],
+    ['cache', 'Cache'],
+    ['allowed', 'Allowed'],
+    ['blocked', 'Blocked'],
+    ['apps', 'Apps'],
+    ['dnsclient', 'DNS Client'],
+    ['settings', 'Settings'],
+    ['dhcpserver', 'DHCP Server'],
+    ['administration', 'Administration'],
+    ['logs', 'Logs'],
+  ];
+  let editingGroup = null;
+
+  function splitList(raw) {
+    return raw.split(',').map((item) => item.trim()).filter(Boolean);
+  }
+
+  async function loadUsers() {
+    const alertBox = $('users-alert');
+    alertBox.replaceChildren();
+    try {
+      const data = await api('/api/users');
+      if (!token) return;
+      const users = (data && data.users) || [];
+      const tbody = $('tableUsersBody');
+      if (!users.length) {
+        renderEmptyRow(tbody, 6);
+        return;
+      }
+      tbody.replaceChildren();
+      for (const user of users) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(user.username));
+        tr.append(tdText(user.user_type || ''));
+        tr.append(tdText((user.groups || []).join(', ')));
+        tr.append(tdText(user.totp_enabled ? 'enabled' : 'off'));
+        tr.append(tdText(user.disabled ? 'disabled' : 'active'));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        tdMenu.append(menuButton(user.username, [
+          { label: user.disabled ? 'Enable User' : 'Disable User', action: async () => {
+            try {
+              await api('/api/users/' + encodeURIComponent(user.username), { method: 'PATCH', body: JSON.stringify({ disabled: !user.disabled }) });
+              await loadUsers();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          } },
+          { label: 'Set Password', action: async () => {
+            const password = prompt('New password for ' + user.username + ' (minimum 8 characters):');
+            if (!password) return;
+            try {
+              await api('/api/users/' + encodeURIComponent(user.username) + '/password', { method: 'POST', body: JSON.stringify({ password }) });
+              showAlert('success', 'Saved!', 'Password changed for ' + user.username + '.', alertBox);
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          } },
+          { label: 'Reset 2FA', action: async () => {
+            if (!confirm('Disable two-factor authentication for ' + user.username + '?')) return;
+            try {
+              await api('/api/users/' + encodeURIComponent(user.username) + '/2fa/disable', { method: 'POST' });
+              await loadUsers();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          } },
+          { label: 'Delete User', action: async () => {
+            if (!confirm('Delete user ' + user.username + '?')) return;
+            try {
+              await api('/api/users/' + encodeURIComponent(user.username), { method: 'DELETE' });
+              await loadUsers();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          } },
+        ]));
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  }
+
+  $('create-user-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const alertBox = $('users-alert');
+    try {
+      await api('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: $('new-user-name').value.trim(),
+          password: $('new-user-password').value,
+          groups: splitList($('new-user-groups').value),
+          disabled: $('new-user-disabled').checked,
+        }),
+      });
+      $('new-user-name').value = '';
+      $('new-user-password').value = '';
+      showAlert('success', 'Created!', 'User created.', alertBox);
+      await loadUsers();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  });
+
+  async function loadGroups() {
+    const alertBox = $('groups-alert');
+    alertBox.replaceChildren();
+    try {
+      const data = await api('/api/groups');
+      if (!token) return;
+      const groups = (data && data.groups) || [];
+      const tbody = $('tableGroupsBody');
+      if (!groups.length) {
+        renderEmptyRow(tbody, 5);
+        return;
+      }
+      tbody.replaceChildren();
+      for (const group of groups) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(group.name));
+        tr.append(tdText(group.description || ''));
+        tr.append(tdText((group.members || []).join(', ')));
+        tr.append(tdText(group.builtin ? 'Built-in' : 'Custom'));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        const entries = [];
+        if (group.name !== 'Everyone' && group.name !== 'Administrators') {
+          entries.push({ label: 'Permissions', action: () => openGroupPermissions(group) });
+          entries.push({ label: 'Delete Group', action: async () => {
+            if (!confirm('Delete group ' + group.name + '?')) return;
+            try {
+              await api('/api/groups/' + encodeURIComponent(group.name), { method: 'DELETE' });
+              await loadGroups();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          } });
+        }
+        tdMenu.append(menuButton(group.name, entries));
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  }
+
+  function openGroupPermissions(group) {
+    if (group.builtin) {
+      showAlert('info', 'Note', 'Built-in group permissions are defined by the server and cannot be edited.', $('groups-alert'));
+      $('group-permissions-panel').hidden = true;
+      editingGroup = null;
+      return;
+    }
+    editingGroup = group;
+    $('group-perm-title').textContent = 'Permissions \u2014 ' + group.name;
+    const rows = $('group-perm-rows');
+    rows.replaceChildren();
+    const perms = group.permissions || {};
+    for (const [key, label] of PERMISSION_SECTIONS) {
+      const bits = Number(perms[key] || 0);
+      const row = document.createElement('div');
+      row.className = 'perm-row';
+      const name = document.createElement('span');
+      name.className = 'label';
+      name.textContent = label;
+      row.append(name);
+      for (const [flagLabel, bit] of [['View', 1], ['Modify', 2], ['Delete', 4]]) {
+        const wrap = document.createElement('label');
+        wrap.className = 'check';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.section = key;
+        cb.dataset.bit = String(bit);
+        cb.checked = (bits & bit) === bit;
+        wrap.append(cb, document.createTextNode(flagLabel));
+        row.append(wrap);
+      }
+      rows.append(row);
+    }
+    $('group-perm-note').textContent = 'Changes apply to members of this custom group.';
+    $('group-perm-save').hidden = false;
+    $('group-permissions-panel').hidden = false;
+  }
+
+  $('group-perm-close').addEventListener('click', () => { editingGroup = null; $('group-permissions-panel').hidden = true; });
+  $('group-perm-save').addEventListener('click', async () => {
+    if (!editingGroup) return;
+    const alertBox = $('groups-alert');
+    const permissions = {};
+    for (const [key] of PERMISSION_SECTIONS) permissions[key] = 0;
+    for (const cb of $('group-perm-rows').querySelectorAll('input[type="checkbox"]')) {
+      if (cb.checked) permissions[cb.dataset.section] = (permissions[cb.dataset.section] || 0) | Number(cb.dataset.bit);
+    }
+    try {
+      await api('/api/groups/' + encodeURIComponent(editingGroup.name), { method: 'PATCH', body: JSON.stringify({ permissions }) });
+      showAlert('success', 'Saved!', 'Permissions saved.', alertBox);
+      await loadGroups();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  });
+
+  $('create-group-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const alertBox = $('groups-alert');
+    try {
+      const permissions = {};
+      for (const [key] of PERMISSION_SECTIONS) permissions[key] = 0;
+      await api('/api/groups', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: $('new-group-name').value.trim(),
+          description: $('new-group-desc').value.trim(),
+          permissions,
+          zone_permissions: {},
+        }),
+      });
+      const members = splitList($('new-group-members').value);
+      if (members.length) {
+        await api('/api/groups/' + encodeURIComponent($('new-group-name').value.trim()), { method: 'PATCH', body: JSON.stringify({ members }) });
+      }
+      $('new-group-name').value = '';
+      $('new-group-desc').value = '';
+      $('new-group-members').value = '';
+      showAlert('success', 'Created!', 'Group created.', alertBox);
+      await loadGroups();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  });
+
+  async function loadSessions() {
+    const alertBox = $('sessions-alert');
+    alertBox.replaceChildren();
+    try {
+      const data = await api('/api/sessions');
+      if (!token) return;
+      const sessions = (data && data.sessions) || [];
+      const tbody = $('tableSessionsBody');
+      if (!sessions.length) {
+        renderEmptyRow(tbody, 5);
+        return;
+      }
+      tbody.replaceChildren();
+      for (const session of sessions) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(session.username || ''));
+        tr.append(tdText(String(session.id || '').slice(0, 12) + '\u2026'));
+        tr.append(tdText(String(session.expires_in_secs) + 's'));
+        tr.append(tdText(String(session.ttl_secs) + 's'));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        tdMenu.append(menuButton('session', [{
+          label: 'Revoke Session',
+          action: async () => {
+            try {
+              await api('/api/sessions/' + encodeURIComponent(session.id), { method: 'DELETE' });
+              await loadSessions();
+            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+          },
+        }]));
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, alertBox);
+    }
+  }
+
+  $('change-password-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const newPassword = $('pwd-new').value;
+    if (newPassword !== $('pwd-confirm').value) {
+      setMessage('New passwords do not match.', 'error');
+      return;
+    }
+    const body = { current_password: $('pwd-current').value, new_password: newPassword };
+    if ($('pwd-totp').value.trim()) body.totp = $('pwd-totp').value.trim();
+    try {
+      await api('/api/auth/password', { method: 'POST', body: JSON.stringify(body), keepSessionOn401: true });
+      $('pwd-current').value = '';
+      $('pwd-new').value = '';
+      $('pwd-confirm').value = '';
+      $('pwd-totp').value = '';
+      setMessage('Password changed.', 'ok');
     } catch (error) {
       setMessage(error.message, 'error');
     }
+  });
+
+  $('revoke-token').addEventListener('click', async () => {
+    if (!confirm('Revoke the API token? Scripts that use it will stop working.')) return;
+    try {
+      await api('/api/auth/token', { method: 'DELETE' });
+      $('token-box').hidden = true;
+      $('token-value').textContent = '';
+      setMessage('API token revoked.', 'ok');
+    } catch (error) {
+      setMessage(error.message, 'error');
+    }
+  });
+
+  async function loadAdmin() {
+    if (!token) return;
+    await Promise.all([loadUsers(), loadGroups(), loadSessions(), loadSecurityStatus()]);
   }
+
+  $('admin-refresh').addEventListener('click', () => loadAdmin());
+
+  // ---------------------------------------------------------------------
+  // About tab and sub-tab wiring
+  // ---------------------------------------------------------------------
+
+  async function loadAbout() {
+    if (!token) return;
+    try {
+      const status = await api('/api/status');
+      if (!token) return;
+      fillInfoList('about-info', [
+        ['Product', 'TechnitiumDNSRust'],
+        ['Version', status.version],
+        ['Upstream compatibility', 'Technitium DNS Server 15.6.2'],
+        ['Server Domain', status.domain || '(not set)'],
+        ['Uptime', String(status.uptime_secs) + 's'],
+        ['Zones', status.zones],
+        ['Cache Entries', status.cache && status.cache.entries],
+        ['DNS Listen', Array.isArray(status.listen) ? status.listen.join(', ') : status.listen],
+        ['API Listen', status.api_listen],
+        ['Recursion Mode', typeof status.recursion_mode === 'string' ? status.recursion_mode : JSON.stringify(status.recursion_mode || '')],
+      ]);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  document.querySelectorAll('[data-subtab]').forEach((button) => {
+    button.addEventListener('click', () => {
+      document.querySelectorAll('[data-subtab]').forEach((b) => b.classList.toggle('active', b === button));
+      document.querySelectorAll('.sub-pane').forEach((pane) => {
+        if (pane.id.startsWith('settings-')) pane.hidden = pane.id !== 'settings-' + button.dataset.subtab;
+      });
+    });
+  });
+  document.querySelectorAll('[data-admintab]').forEach((button) => {
+    button.addEventListener('click', () => {
+      document.querySelectorAll('[data-admintab]').forEach((b) => b.classList.toggle('active', b === button));
+      for (const pane of ['users', 'groups', 'sessions', 'security']) {
+        const el = $('admin-' + pane);
+        if (el) el.hidden = pane !== button.dataset.admintab;
+      }
+    });
+  });
+  $('theme-toggle').addEventListener('click', () => {
+    applyTheme(document.documentElement.classList.contains('light') ? 'dark' : 'light');
+    if (dashboardLoaded && currentTab === 'dashboard') drawAllCharts();
+  });
 
   // ---------------------------------------------------------------------
   // Login
@@ -3277,12 +4920,23 @@
 
   $('create-zone-form').addEventListener('submit', async (event) => {
     event.preventDefault();
+    const kind = $('new-zone-type').value;
+    const body = { name: $('new-zone').value.trim(), kind };
+    if (kind !== 'primary') {
+      const servers = parseServerList($('new-zone-servers').value);
+      if (!servers.length) {
+        setMessage('Enter server addresses for this zone type.', 'error');
+        return;
+      }
+      if (kind === 'forwarder') body.forwarder_targets = servers.map((socket) => ({ socket }));
+      else body.primaries = servers;
+    }
     try {
-      await api('/api/zones', {
-        method: 'POST',
-        body: JSON.stringify({ name: $('new-zone').value }),
-      });
+      await api('/api/zones', { method: 'POST', body: JSON.stringify(body) });
       $('new-zone').value = '';
+      $('new-zone-servers').value = '';
+      $('new-zone-type').value = 'primary';
+      $('new-zone-servers').hidden = true;
       setMessage('Zone created.', 'ok');
       await loadZones();
     } catch (error) {

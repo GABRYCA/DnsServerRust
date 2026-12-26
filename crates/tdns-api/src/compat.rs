@@ -28,7 +28,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -40,8 +40,8 @@ use tdns_core::{
         record::{APP_RECORD_TYPE, AppRecordData, is_app_type},
     },
     auth::{Permissions, Principal, Section, UserType, UserView},
-    config::BlockingMode,
-    control::ServerControl,
+    config::{BlockingMode, RecursionMode},
+    control::{RuntimeSettingsUpdate, ServerControl},
     stats::{
         DashboardData, DashboardRange, STATS_TOP_LIMIT, TopClient, TopStatsKind,
         normalize_client_ip,
@@ -128,9 +128,47 @@ pub(crate) fn routes() -> Router<ApiState> {
             "/api/apps/uninstall",
             get(apps_uninstall).post(apps_uninstall),
         )
+        .route(
+            "/api/zones/options/get",
+            get(zone_options_get).post(zone_options_get),
+        )
+        .route(
+            "/api/zones/options/set",
+            get(zone_options_set).post(zone_options_set),
+        )
+        .route(
+            "/api/settings/forceUpdateBlockLists",
+            get(settings_force_update_blocklists).post(settings_force_update_blocklists),
+        )
+        .route(
+            "/api/settings/getTsigKeyNames",
+            get(settings_get_tsig_key_names).post(settings_get_tsig_key_names),
+        )
+        .route("/api/allowed/list", get(allowed_list).post(allowed_list))
+        .route("/api/allowed/flush", get(allowed_flush).post(allowed_flush))
+        .route(
+            "/api/allowed/import",
+            get(allowed_import).post(allowed_import),
+        )
+        .route(
+            "/api/allowed/export",
+            get(allowed_export).post(allowed_export),
+        )
+        .route("/api/blocked/list", get(blocked_list).post(blocked_list))
+        .route("/api/blocked/flush", get(blocked_flush).post(blocked_flush))
+        .route(
+            "/api/blocked/import",
+            get(blocked_import).post(blocked_import),
+        )
+        .route(
+            "/api/blocked/export",
+            get(blocked_export).post(blocked_export),
+        )
         // `/api/cache/flush` keeps working for the native API (Bearer, JSON
         // response) while accepting the upstream GET/POST + token parameter.
         .route("/api/cache/flush", get(cache_flush).post(cache_flush))
+        .route("/api/cache/list", get(cache_list).post(cache_list))
+        .route("/api/cache/delete", get(cache_delete).post(cache_delete))
 }
 
 /// Whether the compatibility layer owns this request for the cluster
@@ -151,11 +189,25 @@ pub(crate) fn handles_read_only(request: &axum::extract::Request) -> bool {
             | "/api/settings/get"
             | "/api/settings/set"
             | "/api/settings/temporaryDisableBlocking"
+            | "/api/settings/forceUpdateBlockLists"
+            | "/api/settings/getTsigKeyNames"
             | "/api/logs/query"
             | "/api/allowed/add"
             | "/api/allowed/delete"
+            | "/api/allowed/list"
+            | "/api/allowed/flush"
+            | "/api/allowed/import"
+            | "/api/allowed/export"
             | "/api/blocked/add"
             | "/api/blocked/delete"
+            | "/api/blocked/list"
+            | "/api/blocked/flush"
+            | "/api/blocked/import"
+            | "/api/blocked/export"
+            | "/api/cache/list"
+            | "/api/cache/delete"
+            | "/api/zones/options/get"
+            | "/api/zones/options/set"
             | "/api/zones/list"
             | "/api/zones/create"
             | "/api/zones/delete"
@@ -1490,11 +1542,12 @@ fn settings_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
         "blockListFilePaths": config.blocklist.files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
         "allowListUrls": [],
         "allowListFilePaths": config.blocklist.allowlist,
+        "allowListDomains": config.blocklist.allowlist,
         "recursion": match config.recursion.mode {
-            tdns_core::config::RecursionMode::Allow => "Allow",
-            tdns_core::config::RecursionMode::Deny => "Deny",
-            tdns_core::config::RecursionMode::AllowOnlyForPrivateNetworks => "AllowOnlyForPrivateNetworks",
-            tdns_core::config::RecursionMode::UseSpecifiedNetworkAcl => "UseSpecifiedNetworkAcl",
+            RecursionMode::Allow => "Allow",
+            RecursionMode::Deny => "Deny",
+            RecursionMode::AllowOnlyForPrivateNetworks => "AllowOnlyForPrivateNetworks",
+            RecursionMode::UseSpecifiedNetworkAcl => "UseSpecifiedNetworkAcl",
         },
         "recursionNetworkACL": config.recursion.network_acl,
         "forwarders": config.recursion.forwarders.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -1503,10 +1556,19 @@ fn settings_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
         "eDnsClientSubnet": config.recursion.ecs_enabled,
         "eDnsClientSubnetIPv4PrefixLength": config.recursion.ecs_ipv4_prefix,
         "eDnsClientSubnetIPv6PrefixLength": config.recursion.ecs_ipv6_prefix,
+        "eDnsClientSubnetIpv4Override": config.recursion.ecs_ipv4_override.map(|ip| ip.to_string()),
+        "eDnsClientSubnetIpv6Override": config.recursion.ecs_ipv6_override.map(|ip| ip.to_string()),
         "resolverRetries": config.recursion.retries,
         "resolverTimeout": config.recursion.timeout_ms,
         "saveCache": config.cache.persist,
         "serveStale": config.cache.serve_stale,
+        "serveStaleTtl": config.cache.serve_stale_ttl_secs,
+        "serveStaleAnswerTtl": config.cache.serve_stale_answer_ttl_secs,
+        "serveStaleResetTtl": config.cache.serve_stale_reset_ttl_secs,
+        "serveStaleMaxWaitTime": config.cache.serve_stale_max_wait_ms,
+        "enableCachePrefetch": config.cache.prefetch_enabled,
+        "cachePrefetchTrigger": config.cache.prefetch_trigger_secs,
+        "cachePrefetchEligibility": config.cache.prefetch_eligibility_secs,
         "cacheMaximumEntries": config.cache.max_entries,
         "cacheMinimumRecordTtl": config.cache.min_ttl,
         "cacheMaximumRecordTtl": config.cache.max_ttl,
@@ -1529,30 +1591,227 @@ async fn settings_get(State(state): State<ApiState>, request: Request) -> Respon
     }
 }
 
+fn parse_setting_bool(raw: &str, key: &str) -> Result<bool, CompatError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" => Ok(true),
+        "false" | "0" | "off" => Ok(false),
+        _ => Err(CompatError::error(format!(
+            "Invalid boolean value for '{key}': {raw}"
+        ))),
+    }
+}
+
+fn parse_setting_number<T: FromStr>(raw: &str, key: &str) -> Result<T, CompatError> {
+    raw.trim()
+        .parse::<T>()
+        .map_err(|_| CompatError::error(format!("Invalid value for '{key}': {raw}")))
+}
+
+fn split_setting_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn split_setting_words(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
     let principal = authenticate(state, incoming)?;
     require_global(&principal, Section::Settings, Permissions::MODIFY)?;
     ensure_writable(state)?;
-    for key in incoming.params.keys() {
-        if !matches!(key.as_str(), "token" | "enableBlocking") {
-            return Err(CompatError::error(format!(
-                "Unsupported setting parameter '{key}'."
-            )));
-        }
-    }
-    if let Some(raw) = incoming.get("enableBlocking") {
-        let enabled = match raw.trim().to_ascii_lowercase().as_str() {
-            "true" => true,
-            "false" => false,
-            _ => {
+    let control = state.control();
+    let current = control.effective_config();
+    let mut recursion = current.recursion.clone();
+    let mut cache = current.cache.clone();
+    let mut blocklist = current.blocklist.clone();
+    let mut enable_blocking_given = false;
+    let mut restart_required: Vec<String> = Vec::new();
+
+    for (key, raw) in &incoming.params {
+        match key.as_str() {
+            "token" => {}
+            "enableBlocking" => {
+                blocklist.enabled = parse_setting_bool(raw, key)?;
+                enable_blocking_given = true;
+            }
+            "blockingType" => {
+                blocklist.mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "nxdomain" => BlockingMode::NxDomain,
+                    "refused" => BlockingMode::Refused,
+                    "customaddress" | "address" => BlockingMode::Address,
+                    _ => {
+                        return Err(CompatError::error(format!(
+                            "Invalid blocking type '{raw}'."
+                        )));
+                    }
+                };
+            }
+            "customBlockingAddresses" => {
+                for item in split_setting_words(raw) {
+                    let address: IpAddr = item.parse().map_err(|_| {
+                        CompatError::error(format!("Invalid blocking address '{item}'."))
+                    })?;
+                    match address {
+                        IpAddr::V4(ipv4) => blocklist.block_a = ipv4,
+                        IpAddr::V6(ipv6) => blocklist.block_aaaa = ipv6,
+                    }
+                }
+            }
+            "blockingAnswerTtl" => blocklist.block_ttl = parse_setting_number(raw, key)?,
+            "allowTxtBlockingReport" => blocklist.txt_report = parse_setting_bool(raw, key)?,
+            "blockListUrls" => blocklist.urls = split_setting_lines(raw),
+            "blockListFilePaths" => {
+                blocklist.files = split_setting_lines(raw)
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .collect();
+            }
+            "allowListDomains" | "allowListFilePaths" => {
+                blocklist.allowlist = split_setting_words(raw)
+            }
+            "recursion" => {
+                recursion.mode = raw
+                    .trim()
+                    .parse::<RecursionMode>()
+                    .map_err(CompatError::error)?;
+            }
+            "recursionNetworkACL" => recursion.network_acl = split_setting_words(raw),
+            "forwarders" => {
+                let mut addresses = Vec::new();
+                for item in split_setting_words(raw) {
+                    let address = if let Ok(socket) = item.parse::<SocketAddr>() {
+                        socket
+                    } else if let Ok(ip) = item.parse::<IpAddr>() {
+                        SocketAddr::new(ip, 53)
+                    } else {
+                        return Err(CompatError::error(format!(
+                            "Invalid forwarder address '{item}': expected an IP address or ip:port."
+                        )));
+                    };
+                    if address.port() == 0 {
+                        return Err(CompatError::error(format!(
+                            "Invalid forwarder address '{item}': port must not be zero."
+                        )));
+                    }
+                    if !addresses.contains(&address) {
+                        addresses.push(address);
+                    }
+                }
+                recursion.forwarders = addresses;
+            }
+            "randomizeName" => recursion.randomize_name = parse_setting_bool(raw, key)?,
+            "eDnsClientSubnet" => recursion.ecs_enabled = parse_setting_bool(raw, key)?,
+            "eDnsClientSubnetIPv4PrefixLength" => {
+                recursion.ecs_ipv4_prefix = parse_setting_number(raw, key)?;
+            }
+            "eDnsClientSubnetIPv6PrefixLength" => {
+                recursion.ecs_ipv6_prefix = parse_setting_number(raw, key)?;
+            }
+            "resolverRetries" => recursion.retries = parse_setting_number(raw, key)?,
+            "resolverTimeout" => recursion.timeout_ms = parse_setting_number(raw, key)?,
+            "serveStale" => cache.serve_stale = parse_setting_bool(raw, key)?,
+            "serveStaleTtl" => cache.serve_stale_ttl_secs = parse_setting_number(raw, key)?,
+            "serveStaleAnswerTtl" => {
+                cache.serve_stale_answer_ttl_secs = parse_setting_number(raw, key)?;
+            }
+            "serveStaleResetTtl" => {
+                cache.serve_stale_reset_ttl_secs = parse_setting_number(raw, key)?;
+            }
+            "serveStaleMaxWaitTime" => {
+                cache.serve_stale_max_wait_ms = parse_setting_number(raw, key)?;
+            }
+            "enableCachePrefetch" => cache.prefetch_enabled = parse_setting_bool(raw, key)?,
+            "cachePrefetchTrigger" => {
+                cache.prefetch_trigger_secs = parse_setting_number(raw, key)?;
+            }
+            "cachePrefetchEligibility" => {
+                cache.prefetch_eligibility_secs = parse_setting_number(raw, key)?;
+            }
+            "cacheMinimumRecordTtl" => cache.min_ttl = parse_setting_number(raw, key)?,
+            "cacheMaximumRecordTtl" => cache.max_ttl = parse_setting_number(raw, key)?,
+            "cacheNegativeRecordTtl" => {
+                cache.negative_ttl = parse_setting_number(raw, key)?;
+            }
+            // Startup-only settings: accepted, but a changed value is reported
+            // in `restartRequired` instead of being silently discarded.
+            "dnsServerDomain" => {
+                if raw.trim() != current.server.domain {
+                    restart_required.push("dnsServerDomain".into());
+                }
+            }
+            "defaultRecordTtl" => {
+                let value: u32 = parse_setting_number(raw, key)?;
+                if value != current.zones.default_ttl {
+                    restart_required.push("defaultRecordTtl".into());
+                }
+            }
+            "defaultNsRecordTtl" | "defaultSoaRecordTtl" => {
+                let value: u32 = parse_setting_number(raw, key)?;
+                if value != current.zones.default_ttl {
+                    restart_required.push(key.clone());
+                }
+            }
+            "udpPayloadSize" => {
+                let value: u16 = parse_setting_number(raw, key)?;
+                if value != current.server.max_udp_payload {
+                    restart_required.push("udpPayloadSize".into());
+                }
+            }
+            "dnssecValidation" => {
+                let value = parse_setting_bool(raw, key)?;
+                if value != current.recursion.dnssec_validation {
+                    restart_required.push("dnssecValidation".into());
+                }
+            }
+            "qnameMinimization" => {
+                let value = parse_setting_bool(raw, key)?;
+                if value != current.recursion.qname_minimisation {
+                    restart_required.push("qnameMinimization".into());
+                }
+            }
+            "saveCache" => {
+                let value = parse_setting_bool(raw, key)?;
+                if value != current.cache.persist {
+                    restart_required.push("saveCache".into());
+                }
+            }
+            "cacheMaximumEntries" => {
+                let value: u64 = parse_setting_number(raw, key)?;
+                if value != current.cache.max_entries {
+                    restart_required.push("cacheMaximumEntries".into());
+                }
+            }
+            other => {
                 return Err(CompatError::error(format!(
-                    "Invalid boolean value for 'enableBlocking': {raw}"
+                    "Unsupported setting parameter '{other}'."
                 )));
             }
-        };
-        state.control().set_blocklist_enabled(enabled)?;
+        }
     }
-    Ok(json!({}))
+
+    control.apply_runtime_settings(&RuntimeSettingsUpdate {
+        recursion: Some(recursion),
+        cache: Some(cache),
+        blocklist: Some(blocklist),
+        ..RuntimeSettingsUpdate::default()
+    })?;
+    if enable_blocking_given {
+        control.blocklist().clear_temporary_disable();
+    }
+
+    let mut response = json!({});
+    if !restart_required.is_empty() {
+        response["restartRequired"] = json!(restart_required);
+    }
+    Ok(response)
 }
 
 async fn settings_set(State(state): State<ApiState>, request: Request) -> Response {
@@ -3105,6 +3364,488 @@ pub(crate) async fn cache_flush(State(state): State<ApiState>, request: Request)
         })),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Cache browser
+// ---------------------------------------------------------------------------
+
+fn normalize_domain_filter(value: Option<&str>) -> String {
+    value
+        .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Immediate child zone names below `domain` (all names when `domain` is
+/// empty), sorted, like upstream's `ListSubDomains`.
+fn child_zone_names<'a>(names: impl Iterator<Item = &'a str>, domain: &str) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for name in names {
+        let name = name.trim().trim_end_matches('.');
+        if name.is_empty() {
+            continue;
+        }
+        if domain.is_empty() {
+            if let Some(label) = name.rsplit('.').next() {
+                set.insert(label.to_owned());
+            }
+        } else if let Some(prefix) = name
+            .strip_suffix(domain)
+            .and_then(|rest| rest.strip_suffix('.'))
+            && !prefix.is_empty()
+            && let Some(label) = prefix.rsplit('.').next()
+        {
+            set.insert(format!("{label}.{domain}"));
+        }
+    }
+    set.into_iter().collect()
+}
+
+async fn compat_json(
+    state: ApiState,
+    request: Request,
+    handler: fn(&ApiState, &Incoming) -> Result<Value, CompatError>,
+) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match handler(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+async fn cache_list_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Cache, Permissions::VIEW)?;
+    let domain = normalize_domain_filter(incoming.get("domain"));
+    let filter = (!domain.is_empty()).then_some(domain.as_str());
+    let entries = state.control().cache().entries(filter).await;
+    let zones = child_zone_names(entries.iter().map(|entry| entry.name.as_str()), &domain);
+    let records: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "type": entry.qtype,
+                "class": entry.qclass,
+                "ttl": entry.ttl_secs,
+                "stale": entry.stale,
+                "dnssecOk": entry.dnssec_ok,
+                "security": entry.security,
+                "records": entry.records,
+            })
+        })
+        .collect();
+    Ok(json!({ "domain": domain, "zones": zones, "records": records }))
+}
+
+async fn cache_list(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match cache_list_inner(&state, &incoming).await {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+async fn cache_delete_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Cache, Permissions::DELETE)?;
+    ensure_writable(state)?;
+    let domain = normalize_domain_filter(incoming.get("domain"));
+    let deleted = state.control().cache().delete_subtree(&domain).await;
+    Ok(json!({ "deleted": deleted }))
+}
+
+async fn cache_delete(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match cache_delete_inner(&state, &incoming).await {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Allowed / Blocked manual overrides
+// ---------------------------------------------------------------------------
+
+fn override_list_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+    section: Section,
+    blocked: bool,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, section, Permissions::VIEW)?;
+    let domain = normalize_domain_filter(incoming.get("domain"));
+    let blocklist = state.control().blocklist();
+    let all = if blocked {
+        blocklist.blocked_overrides()
+    } else {
+        blocklist.allowed_overrides()
+    };
+    let mut domains: Vec<String> = all
+        .into_iter()
+        .map(|item| normalize_domain_filter(Some(&item)))
+        .filter(|item| {
+            !item.is_empty()
+                && (domain.is_empty() || item == &domain || item.ends_with(&format!(".{domain}")))
+        })
+        .collect();
+    let zones = child_zone_names(domains.iter().map(String::as_str), &domain);
+    domains.sort();
+    domains.dedup();
+    Ok(json!({
+        "domain": domain,
+        "zones": zones,
+        "records": [],
+        "domains": domains,
+    }))
+}
+
+fn override_flush_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+    section: Section,
+    blocked: bool,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, section, Permissions::MODIFY)?;
+    ensure_writable(state)?;
+    let control = state.control();
+    let blocklist = control.blocklist();
+    let all = if blocked {
+        blocklist.blocked_overrides()
+    } else {
+        blocklist.allowed_overrides()
+    };
+    for domain in all {
+        if blocked {
+            blocklist.unblock_domain(&domain)?;
+        } else {
+            blocklist.unallow_domain(&domain)?;
+        }
+    }
+    Ok(json!({}))
+}
+
+fn override_import_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+    section: Section,
+    blocked: bool,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, section, Permissions::MODIFY)?;
+    ensure_writable(state)?;
+    let param = if blocked {
+        "blockedZones"
+    } else {
+        "allowedZones"
+    };
+    let raw = required(incoming, param)?;
+    let control = state.control();
+    let blocklist = control.blocklist();
+    let mut imported = 0usize;
+    for domain in split_setting_words(raw) {
+        if blocked {
+            blocklist.block_domain(&domain)?;
+        } else {
+            blocklist.allow_domain(&domain)?;
+        }
+        imported += 1;
+    }
+    Ok(json!({ "imported": imported }))
+}
+
+async fn override_export_response(
+    state: &ApiState,
+    incoming: &Incoming,
+    section: Section,
+    blocked: bool,
+    filename: &str,
+) -> Response {
+    let result = (|| -> Result<String, CompatError> {
+        let principal = authenticate(state, incoming)?;
+        require_global(&principal, section, Permissions::VIEW)?;
+        let blocklist = state.control().blocklist();
+        let mut domains: Vec<String> = if blocked {
+            blocklist.blocked_overrides()
+        } else {
+            blocklist.allowed_overrides()
+        }
+        .into_iter()
+        .map(|item| normalize_domain_filter(Some(&item)))
+        .filter(|item| !item.is_empty())
+        .collect();
+        domains.sort();
+        domains.dedup();
+        if domains.is_empty() {
+            Ok(String::new())
+        } else {
+            Ok(domains.join("\n") + "\n")
+        }
+    })();
+    match result {
+        Ok(text) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            );
+            (headers, text).into_response()
+        }
+        Err(error) => compat_error_response(state, error),
+    }
+}
+
+async fn allowed_list(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, |state, incoming| {
+        override_list_inner(state, incoming, Section::Allowed, false)
+    })
+    .await
+}
+
+async fn allowed_flush(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, |state, incoming| {
+        override_flush_inner(state, incoming, Section::Allowed, false)
+    })
+    .await
+}
+
+async fn allowed_import(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, |state, incoming| {
+        override_import_inner(state, incoming, Section::Allowed, false)
+    })
+    .await
+}
+
+async fn allowed_export(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    override_export_response(
+        &state,
+        &incoming,
+        Section::Allowed,
+        false,
+        "AllowedZones.txt",
+    )
+    .await
+}
+
+async fn blocked_list(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, |state, incoming| {
+        override_list_inner(state, incoming, Section::Blocked, true)
+    })
+    .await
+}
+
+async fn blocked_flush(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, |state, incoming| {
+        override_flush_inner(state, incoming, Section::Blocked, true)
+    })
+    .await
+}
+
+async fn blocked_import(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, |state, incoming| {
+        override_import_inner(state, incoming, Section::Blocked, true)
+    })
+    .await
+}
+
+async fn blocked_export(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    override_export_response(
+        &state,
+        &incoming,
+        Section::Blocked,
+        true,
+        "BlockedZones.txt",
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Settings helpers and zone options
+// ---------------------------------------------------------------------------
+
+async fn settings_force_update_blocklists(
+    State(state): State<ApiState>,
+    request: Request,
+) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    let result = (|| async {
+        let principal = authenticate(&state, &incoming)?;
+        require_global(&principal, Section::Settings, Permissions::MODIFY)?;
+        ensure_writable(&state)?;
+        state.control().reload_blocklist().await?;
+        Ok::<Value, CompatError>(json!({}))
+    })()
+    .await;
+    match result {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn settings_get_tsig_key_names_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Settings, Permissions::VIEW)?;
+    let names: Vec<String> = state
+        .control()
+        .runtime()
+        .tsig_key_configs()
+        .iter()
+        .map(|key| key.name.clone())
+        .collect();
+    Ok(json!({ "tsigKeyNames": names }))
+}
+
+async fn settings_get_tsig_key_names(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, settings_get_tsig_key_names_inner).await
+}
+
+fn zone_options_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    require_zone(&principal, &name_text(&name), Permissions::VIEW)?;
+    let control = state.control();
+    let loaded = control
+        .zones()
+        .zones_snapshot()
+        .into_iter()
+        .find(|zone| zone.info().name.canonical() == name);
+    let meta = match &loaded {
+        Some(zone) => zone.meta().clone(),
+        None => control.zones().zone_meta(&name).ok_or_else(|| {
+            CompatError::error(format!("No such zone was found: {}", name_text(&name)))
+        })?,
+    };
+    let kind = meta.kind.clone();
+    let mut value = json!({
+        "name": name_text(&name),
+        "type": zone_type_name(&kind),
+        "disabled": meta.disabled,
+        "notify": meta.notify,
+        "isCatalog": meta.is_catalog,
+        "catalogZone": meta.catalog_zone,
+        "xfrTsigKeys": meta.xfr_tsig_keys,
+        "updateAcl": meta.update_acl,
+        "updateTsigKeys": meta.update_tsig_keys,
+        "queryAccess": "Allow",
+        "queryAccessNetworkACL": [],
+        "notifyFailed": false,
+        "notifyFailedFor": [],
+        "tsigKeyNames": control
+            .runtime()
+            .tsig_key_configs()
+            .iter()
+            .map(|key| key.name.clone())
+            .collect::<Vec<_>>(),
+    });
+    if matches!(kind, ZoneKind::Primary | ZoneKind::Secondary { .. }) {
+        let dnssec = loaded
+            .as_ref()
+            .map(|zone| zone.info().dnssec_status)
+            .unwrap_or_default();
+        let mapped = match dnssec.as_str() {
+            "unsigned" => "Unsigned",
+            value if value.starts_with("signed-nsec3") => "SignedWithNSEC3",
+            value if value.starts_with("signed-nsec") => "SignedWithNSEC",
+            _ => "Unsigned",
+        };
+        value["dnssecStatus"] = json!(mapped);
+    }
+    match &kind {
+        ZoneKind::Secondary {
+            primaries,
+            tsig_key,
+        } => {
+            value["primaryNameServerAddresses"] = json!(
+                primaries
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+            value["primaryZoneTransferTsigKeyName"] = json!(tsig_key.clone().unwrap_or_default());
+        }
+        ZoneKind::Stub { primaries } => {
+            value["primaryNameServerAddresses"] = json!(
+                primaries
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+        }
+        ZoneKind::Forwarder { targets } => {
+            value["forwarderTargets"] = serde_json::to_value(targets).unwrap_or(Value::Null);
+        }
+        ZoneKind::Primary => {}
+    }
+    Ok(value)
+}
+
+async fn zone_options_get(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, zone_options_get_inner).await
+}
+
+fn zone_options_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    require_zone(&principal, &name_text(&name), Permissions::MODIFY)?;
+    ensure_writable(state)?;
+    for key in incoming.params.keys() {
+        if !matches!(
+            key.as_str(),
+            "token" | "zone" | "domain" | "disabled" | "notify"
+        ) {
+            return Err(CompatError::error(format!(
+                "Unsupported zone option '{key}'."
+            )));
+        }
+    }
+    let control = state.control();
+    if incoming.has("notify") {
+        let notify = opt_bool(incoming, "notify", true)?;
+        control
+            .zones()
+            .update_meta(&name, |meta| meta.notify = notify)?;
+    }
+    if incoming.has("disabled") {
+        let disabled = opt_bool(incoming, "disabled", false)?;
+        control.zones().set_disabled(&name, disabled)?;
+    }
+    Ok(json!({}))
+}
+
+async fn zone_options_set(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, zone_options_set_inner).await
 }
 
 #[cfg(test)]

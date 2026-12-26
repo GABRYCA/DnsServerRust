@@ -8,6 +8,38 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Web console dashboard parity with Technitium 15.6.2: the console now has
+  the upstream 12-tab layout (Dashboard, Zones, Cache, Allowed, Blocked, Apps,
+  DNS Client, Settings, DHCP, Administration, Logs, About) plus a light/dark
+  theme toggle saved in `localStorage`. New console pages: Cache (filter,
+  zone shortcuts, entry table, subtree delete, query shortcut), Allowed and
+  Blocked (list, add, delete, allow-from-blocked, import, export, flush),
+  Apps (list, raw config get/save, install zip, uninstall, reload), DNS
+  Client (was a modal), Logs/Query Logs (was a modal), Settings with 9
+  subtabs (General, Web Service, Optional Protocols, TSIG, Recursion, Cache,
+  Blocking, Proxy & Forwarders, Logging) that save live settings and report
+  restart-only fields, DHCP (scopes, leases, release), Administration
+  (Users with create/enable/disable/password/2FA reset/delete, Groups with
+  create/delete and a 11-section × View/Modify/Delete permissions editor,
+  Sessions list/revoke, Security password change/2FA/API token create/revoke)
+  and About; Zones gained zone-type creation (primary, secondary, stub,
+  forwarder), enable/disable/resync, clone/convert, per-zone `notify`/`disabled`
+  options, DNSSEC sign/convert/unsign and ZSK rollover actions, and disabled
+  zones now appear in the zone list.
+- Compatibility and native API additions behind the console: compat
+  `/api/cache/list`, `/api/cache/delete` (subtree delete), `/api/allowed/list|flush|import|export`,
+  `/api/blocked/list|flush|import|export`, `/api/settings/forceUpdateBlockLists`,
+  `/api/settings/getTsigKeyNames`, `/api/zones/options/get|set`, expanded
+  `/api/settings/get` fields (allow-list domains, ECS options, resolver
+  retries/timeout, cache limits, serve-stale and prefetch values,
+  `temporaryDisableBlockingTill`), and `/api/settings/set` now applies all
+  live settings (recursion/forwarders, ACLs, EDNS/ECS, resolver tuning,
+  randomize name, blocking options, allow-list domains, cache TTL bounds,
+  serve-stale, prefetch, `enableBlocking`) and reports startup-only fields
+  in `restartRequired` instead of rejecting them. Native
+  `PATCH /api/users/{username}` (`disabled`, `groups`), `GET /api/sessions`
+  and `DELETE /api/sessions/{id}` were added; core gained cache entry
+  listing/subtree delete, `ZoneStore::zone_meta` and auth session listing.
 - Drop Requests builtin (enabled with `[apps] enabled = ["drop-requests"]`):
   request controller silently dropping queries from `blockedNetworks` or
   matching `blockedQuestions` (optional `name`, `blockZone` for suffix

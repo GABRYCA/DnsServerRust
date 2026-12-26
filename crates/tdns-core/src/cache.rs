@@ -167,6 +167,28 @@ pub struct StaleHit {
     pub original_ttl_secs: u64,
 }
 
+/// Summary of one cached response for the cache browser API.
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheEntryInfo {
+    pub name: String,
+    pub qtype: String,
+    pub qclass: String,
+    /// Seconds until the entry expires; negative once stale.
+    pub ttl_secs: i64,
+    pub stale: bool,
+    pub dnssec_ok: bool,
+    /// `secure`, `insecure` or `bogus`.
+    pub security: String,
+    /// The cached answer and authority records in presentation format.
+    pub records: Vec<String>,
+}
+
+/// Whether `name` equals `domain` or is a subdomain below it. Both must be
+/// lowercase without a trailing dot.
+fn name_matches_domain(name: &str, domain: &str) -> bool {
+    name == domain || name.ends_with(&format!(".{domain}"))
+}
+
 /// Cache counters exposed to the dashboard and Prometheus.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -444,6 +466,83 @@ impl DnsCache {
     pub async fn flush(&self) {
         self.inner.invalidate_all();
         self.inner.run_pending_tasks().await;
+    }
+
+    /// List the cached responses, optionally limited to `domain` and its
+    /// subdomains (empty/absent = every entry). Entries inside the serve-stale
+    /// window are listed with `stale = true`.
+    pub async fn entries(&self, domain: Option<&str>) -> Vec<CacheEntryInfo> {
+        self.inner.run_pending_tasks().await;
+        let filter = domain
+            .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (key, entry) in self.inner.iter() {
+            let name = key
+                .name
+                .to_string()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if let Some(filter) = &filter
+                && !name_matches_domain(&name, filter)
+            {
+                continue;
+            }
+            if entry.stale_until <= now {
+                continue;
+            }
+            out.push(CacheEntryInfo {
+                name,
+                qtype: key.qtype.to_string(),
+                qclass: key.qclass.to_string(),
+                ttl_secs: remaining_secs(entry.expires, now),
+                stale: entry.expires <= now,
+                dnssec_ok: key.dnssec_ok,
+                security: security_label(entry.security).to_owned(),
+                records: entry
+                    .message
+                    .answers
+                    .iter()
+                    .chain(entry.message.authorities.iter())
+                    .map(ToString::to_string)
+                    .collect(),
+            });
+        }
+        out.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.qtype.cmp(&right.qtype))
+        });
+        out
+    }
+
+    /// Delete cached responses for `domain` and every subdomain below it
+    /// (an empty domain flushes the whole cache). Returns the deleted count.
+    pub async fn delete_subtree(&self, domain: &str) -> usize {
+        self.inner.run_pending_tasks().await;
+        let filter = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if filter.is_empty() {
+            let before = self.inner.entry_count();
+            self.flush().await;
+            return usize::try_from(before).unwrap_or(0);
+        }
+        let mut keys: Vec<CacheKey> = Vec::new();
+        for (key, _) in self.inner.iter() {
+            let name = key
+                .name
+                .to_string()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if name_matches_domain(&name, &filter) {
+                keys.push(key.as_ref().clone());
+            }
+        }
+        for key in &keys {
+            self.inner.invalidate(key).await;
+        }
+        self.inner.run_pending_tasks().await;
+        keys.len()
     }
 
     /// Write the counters and unexpired entries to `path` as a JSON snapshot.

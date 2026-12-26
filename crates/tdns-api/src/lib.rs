@@ -11,6 +11,9 @@
 //! [`tdns_core::control::ServerControl`], which is cheap to clone behind an
 //! [`Arc`].
 
+// The compatibility settings document is one large `json!` literal.
+#![recursion_limit = "256"]
+
 mod admin;
 mod apps;
 mod cluster;
@@ -33,7 +36,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     serve::ListenerExt,
 };
 use tdns_core::control::ServerControl;
@@ -166,7 +169,12 @@ pub fn router(state: ApiState) -> Router {
             "/api/users",
             get(admin::list_users).post(admin::create_user),
         )
-        .route("/api/users/{username}", delete(admin::delete_user))
+        .route(
+            "/api/users/{username}",
+            patch(admin::update_user).delete(admin::delete_user),
+        )
+        .route("/api/sessions", get(admin::list_sessions))
+        .route("/api/sessions/{id}", delete(admin::delete_session))
         .route(
             "/api/users/{username}/password",
             post(admin::set_user_password),

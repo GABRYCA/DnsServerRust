@@ -606,6 +606,16 @@ pub struct Session {
     pub expires: Instant,
 }
 
+/// A live session as shown in the administration view.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSummary {
+    /// Opaque identifier (hash prefix) used to revoke the session.
+    pub id: String,
+    pub username: String,
+    pub expires_in_secs: u64,
+    pub ttl_secs: u64,
+}
+
 #[derive(Debug, Clone)]
 struct Failure {
     count: u32,
@@ -1048,6 +1058,47 @@ impl AuthService {
         if let Ok(mut sessions) = self.sessions.write() {
             sessions.remove(&hash_token(token));
         }
+    }
+
+    /// Live sessions for the administration view, newest expiry last.
+    pub fn list_sessions(&self) -> Vec<SessionSummary> {
+        let now = Instant::now();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return Vec::new();
+        };
+        sessions.retain(|_, session| session.expires > now);
+        let mut out: Vec<SessionSummary> = sessions
+            .iter()
+            .map(|(key, session)| SessionSummary {
+                id: key.chars().take(16).collect(),
+                username: session.username.clone(),
+                expires_in_secs: session.expires.saturating_duration_since(now).as_secs(),
+                ttl_secs: session
+                    .expires
+                    .saturating_duration_since(session.created)
+                    .as_secs(),
+            })
+            .collect();
+        out.sort_by(|left, right| {
+            left.username
+                .cmp(&right.username)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        out
+    }
+
+    /// Revoke sessions whose id starts with `id` (as returned by
+    /// [`list_sessions`]). Returns the number of sessions removed.
+    pub fn revoke_sessions(&self, id: &str) -> usize {
+        if id.is_empty() {
+            return 0;
+        }
+        let Ok(mut sessions) = self.sessions.write() else {
+            return 0;
+        };
+        let before = sessions.len();
+        sessions.retain(|key, _| !key.starts_with(id));
+        before - sessions.len()
     }
 
     /// Resolve a bearer token into the identity behind the request.

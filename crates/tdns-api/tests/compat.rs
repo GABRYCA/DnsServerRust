@@ -13,13 +13,17 @@ use serde_json::{Value, json};
 use tdns_api::{ApiState, router};
 use tdns_core::{
     auth::AuthService,
+    cache::CacheKey,
     config::{ClusterConfig, ClusterRole, Config, RecursionMode},
     control::ServerControl,
+    dnssec_validate::SecurityStatus,
     stats::QuerySource,
 };
 use tdns_proto::{
-    dns::{Name, RecordType, ResponseCode},
+    dns::{DNSClass, Message, Name, OpCode, Query, RecordType, ResponseCode},
     message::Transport,
+    name::NameExt,
+    record,
 };
 use tower::ServiceExt;
 
@@ -140,6 +144,18 @@ fn bearer_request(method: Method, uri: &str, token: &str) -> Request<Body> {
             .uri(uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
+            .expect("request"),
+    )
+}
+
+fn json_request(method: Method, uri: &str, token: &str, body: &Value) -> Request<Body> {
+    with_peer(
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
             .expect("request"),
     )
 }
@@ -1458,4 +1474,347 @@ async fn query_logs_compat_lists_filters_and_paginates_recent_queries() {
     assert_eq!(bad["status"], "error");
     let (_, denied) = server.get_json("/api/logs/query").await;
     assert_eq!(denied["status"], "invalid-token");
+}
+
+#[tokio::test]
+async fn cache_list_and_delete_compat() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let cache = server.control.cache();
+    for label in ["cache.example.", "sub.cache.example.", "other.example."] {
+        let name = Name::from_ascii(label).unwrap();
+        let mut message = Message::response(0, OpCode::Query);
+        message.add_query(Query::query(name.clone(), RecordType::A));
+        message.add_answer(record::a(name.clone(), 300, "192.0.2.7".parse().unwrap()));
+        cache
+            .insert(
+                CacheKey {
+                    name: name.canonical(),
+                    qtype: RecordType::A,
+                    qclass: DNSClass::IN,
+                    dnssec_ok: false,
+                    checking_disabled: false,
+                    ecs: None,
+                },
+                &message,
+                SecurityStatus::Insecure,
+            )
+            .await;
+    }
+
+    let (status, value) = server
+        .get_json(&format!(
+            "/api/cache/list?domain=cache.example&token={token}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok", "{value}");
+    let response = &value["response"];
+    assert_eq!(response["domain"], "cache.example");
+    assert_eq!(response["zones"], json!(["sub.cache.example"]));
+    let records = response["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    let record = records
+        .iter()
+        .find(|entry| entry["name"] == "sub.cache.example")
+        .expect("cached record");
+    assert_eq!(record["type"], "A");
+    assert_eq!(record["class"], "IN");
+    assert_eq!(record["security"], "insecure");
+    assert!(record["ttl"].is_number());
+    assert!(!record["records"].as_array().unwrap().is_empty());
+
+    let (_, deleted) = server
+        .get_json(&format!(
+            "/api/cache/delete?domain=cache.example&token={token}"
+        ))
+        .await;
+    assert_eq!(deleted["status"], "ok", "{deleted}");
+    assert_eq!(deleted["response"]["deleted"], 2);
+    let (_, remaining) = server
+        .get_json(&format!("/api/cache/list?token={token}"))
+        .await;
+    let names: Vec<&str> = remaining["response"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["other.example"]);
+
+    // Deleting everything with an empty domain flushes the cache.
+    let (_, flushed) = server
+        .get_json(&format!("/api/cache/delete?token={token}"))
+        .await;
+    assert_eq!(flushed["response"]["deleted"], 1);
+}
+
+#[tokio::test]
+async fn override_lists_import_export_and_flush() {
+    let server = TestServer::new();
+    let token = server.login().await;
+
+    for uri in [
+        "/api/blocked/add?domain=ads.example",
+        "/api/allowed/add?domain=ok.example",
+    ] {
+        let (_, value) = server.get_json(&format!("{uri}&token={token}")).await;
+        assert_eq!(value["status"], "ok", "{value}");
+    }
+
+    let (_, blocked) = server
+        .get_json(&format!("/api/blocked/list?token={token}"))
+        .await;
+    assert_eq!(blocked["status"], "ok", "{blocked}");
+    assert_eq!(blocked["response"]["domains"], json!(["ads.example"]));
+    assert_eq!(blocked["response"]["records"], json!([]));
+    let (_, allowed) = server
+        .get_json(&format!("/api/allowed/list?token={token}"))
+        .await;
+    assert_eq!(allowed["response"]["domains"], json!(["ok.example"]));
+
+    let (_, imported) = server
+        .post_form_json(
+            "/api/blocked/import",
+            &[
+                ("token", &token),
+                ("blockedZones", "one.example\ntwo.example"),
+            ],
+        )
+        .await;
+    assert_eq!(imported["status"], "ok", "{imported}");
+    let (_, blocked) = server
+        .get_json(&format!("/api/blocked/list?token={token}"))
+        .await;
+    let domains = blocked["response"]["domains"].as_array().unwrap();
+    assert!(domains.contains(&json!("ads.example")));
+    assert!(domains.contains(&json!("one.example")));
+    assert!(domains.contains(&json!("two.example")));
+
+    let (status, headers, body) = server
+        .send(get_request(&format!("/api/blocked/export?token={token}")))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("ads.example"));
+    assert!(text.contains("one.example"));
+
+    for (kind, param) in [("blocked", "blockedZones"), ("allowed", "allowedZones")] {
+        let (_, flushed) = server
+            .post_form_json(&format!("/api/{kind}/flush"), &[("token", &token)])
+            .await;
+        assert_eq!(flushed["status"], "ok", "{flushed}");
+        let (_, list) = server
+            .get_json(&format!("/api/{kind}/list?token={token}"))
+            .await;
+        assert_eq!(list["response"]["domains"], json!([]), "{param}");
+    }
+}
+
+#[tokio::test]
+async fn settings_set_reports_live_and_restart_fields() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let (_, before) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(before["response"]["dnsServerDomain"], "dns-server");
+    let old_ttl = before["response"]["defaultRecordTtl"].clone();
+
+    let (_, saved) = server
+        .post_form_json(
+            "/api/settings/set",
+            &[
+                ("token", &token),
+                ("dnsServerDomain", "ns.rust.example"),
+                ("defaultRecordTtl", "600"),
+                ("randomizeName", "true"),
+                ("resolverRetries", "4"),
+                ("recursion", "Allow"),
+                ("forwarders", "9.9.9.9\n1.1.1.1:5353"),
+            ],
+        )
+        .await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+    let restart = saved["response"]["restartRequired"].as_array().unwrap();
+    assert!(restart.contains(&json!("dnsServerDomain")));
+    assert!(restart.contains(&json!("defaultRecordTtl")));
+    assert!(!restart.contains(&json!("randomizeName")));
+    assert!(!restart.contains(&json!("recursion")));
+
+    let (_, after) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(after["response"]["randomizeName"], true);
+    assert_eq!(after["response"]["resolverRetries"], 4);
+    assert_eq!(after["response"]["recursion"], "Allow");
+    assert_eq!(
+        after["response"]["forwarders"],
+        json!(["9.9.9.9:53", "1.1.1.1:5353"])
+    );
+    // Startup-only settings are not applied to the running server.
+    assert_eq!(after["response"]["dnsServerDomain"], "dns-server");
+    assert_eq!(after["response"]["defaultRecordTtl"], old_ttl);
+
+    let (_, bad) = server
+        .post_form_json(
+            "/api/settings/set",
+            &[("token", &token), ("resolverRetries", "abc")],
+        )
+        .await;
+    assert_eq!(bad["status"], "error");
+
+    let (_, updated) = server
+        .get_json(&format!(
+            "/api/settings/forceUpdateBlockLists?token={token}"
+        ))
+        .await;
+    assert_eq!(updated["status"], "ok", "{updated}");
+    let (_, names) = server
+        .get_json(&format!("/api/settings/getTsigKeyNames?token={token}"))
+        .await;
+    assert_eq!(names["status"], "ok", "{names}");
+    assert!(names["response"]["tsigKeyNames"].is_array());
+}
+
+#[tokio::test]
+async fn zone_options_get_set_and_admin_sessions() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    create_zone(&server, &token, "options.example").await;
+
+    let (_, options) = server
+        .get_json(&format!(
+            "/api/zones/options/get?zone=options.example&token={token}"
+        ))
+        .await;
+    assert_eq!(options["status"], "ok", "{options}");
+    assert_eq!(options["response"]["type"], "Primary");
+    assert_eq!(options["response"]["disabled"], false);
+    assert_eq!(options["response"]["notify"], true);
+    assert_eq!(options["response"]["dnssecStatus"], "Unsigned");
+    assert!(options["response"]["tsigKeyNames"].is_array());
+
+    let (_, saved) = server
+        .post_form_json(
+            "/api/zones/options/set",
+            &[
+                ("token", &token),
+                ("zone", "options.example"),
+                ("notify", "false"),
+                ("disabled", "true"),
+            ],
+        )
+        .await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+    let (_, options) = server
+        .get_json(&format!(
+            "/api/zones/options/get?zone=options.example&token={token}"
+        ))
+        .await;
+    assert_eq!(options["response"]["notify"], false);
+    assert_eq!(options["response"]["disabled"], true);
+    let (_, bad) = server
+        .post_form_json(
+            "/api/zones/options/set",
+            &[
+                ("token", &token),
+                ("zone", "options.example"),
+                ("bogus", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(bad["status"], "error");
+
+    // Native admin API: sessions list/revoke and user patch.
+    let (status, _, body) = server
+        .send(bearer_request(Method::GET, "/api/sessions", &token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions = body_json(&body);
+    let list = sessions["sessions"].as_array().unwrap();
+    assert!(!list.is_empty());
+    let session_id = list[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(list[0]["username"], "admin");
+
+    let (status, _, body) = server
+        .send(json_request(
+            Method::POST,
+            "/api/users",
+            &token,
+            &json!({"username": "alice", "password": "alice password", "groups": ["Everyone"]}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = server
+        .send(json_request(
+            Method::PATCH,
+            "/api/users/alice",
+            &token,
+            &json!({"disabled": true}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, body) = server
+        .send(bearer_request(Method::GET, "/api/users", &token))
+        .await;
+    let users = body_json(&body);
+    let alice = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|user| user["username"] == "alice")
+        .expect("alice");
+    assert_eq!(alice["disabled"], true);
+
+    // Custom group permissions patch.
+    let (status, _, _) = server
+        .send(json_request(
+            Method::POST,
+            "/api/groups",
+            &token,
+            &json!({"name": "ops", "description": "Ops", "permissions": {"zones": 7}}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = server
+        .send(json_request(
+            Method::PATCH,
+            "/api/groups/ops",
+            &token,
+            &json!({"permissions": {"cache": 3}, "members": ["alice"]}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, body) = server
+        .send(bearer_request(Method::GET, "/api/groups", &token))
+        .await;
+    let groups = body_json(&body);
+    let ops = groups["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["name"] == "ops")
+        .expect("ops");
+    assert_eq!(ops["permissions"]["cache"], 3);
+    assert_eq!(ops["members"], json!(["alice"]));
+
+    let (status, _, _) = server
+        .send(bearer_request(
+            Method::DELETE,
+            &format!("/api/sessions/{session_id}"),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = server
+        .send(bearer_request(Method::GET, "/api/sessions", &token))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

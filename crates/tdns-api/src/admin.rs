@@ -274,6 +274,65 @@ pub async fn set_user_password(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateUser {
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+}
+
+/// `PATCH /api/users/{username}` - enable/disable an account or replace its
+/// group memberships without touching its password.
+pub async fn update_user(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(username): Path<String>,
+    ApiJson(body): ApiJson<UpdateUser>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
+    let auth = state.control().auth();
+    let target = username.trim().to_ascii_lowercase();
+    if let Some(disabled) = body.disabled {
+        if disabled && target == principal.username() {
+            return Err(ApiError::bad_request("cannot disable your own account"));
+        }
+        auth.set_user_disabled(&target, disabled)?;
+    }
+    if let Some(groups) = body.groups.as_deref() {
+        auth.set_user_groups(&target, groups)?;
+    }
+    let user = auth
+        .user_view(&target)
+        .ok_or_else(|| ApiError::not_found(format!("user {target:?} not found")))?;
+    Ok(Json(json!(user)))
+}
+
+/// `GET /api/sessions` - live login sessions.
+pub async fn list_sessions(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::VIEW)?;
+    Ok(Json(
+        json!({ "sessions": state.control().auth().list_sessions() }),
+    ))
+}
+
+/// `DELETE /api/sessions/{id}` - revoke a login session.
+pub async fn delete_session(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Administration, Permissions::DELETE)?;
+    let removed = state.control().auth().revoke_sessions(&id);
+    if removed == 0 {
+        return Err(ApiError::not_found(format!("session {id:?} not found")));
+    }
+    Ok(Json(json!({ "status": "ok", "revoked": removed })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct GroupChange {
     groups: Vec<String>,
 }

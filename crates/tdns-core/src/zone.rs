@@ -2500,6 +2500,18 @@ impl ZoneStore {
         Ok(true)
     }
 
+    /// Metadata for a zone, including disabled zones that are not loaded.
+    pub fn zone_meta(&self, name: &Name) -> Option<ZoneMeta> {
+        let name = name.canonical();
+        if let Ok(zones) = self.zones.read()
+            && let Some(zone) = zones.get(&name)
+        {
+            return Some(zone.meta().clone());
+        }
+        let file = self.zone_path(&name);
+        read_zone_meta(&file).ok().flatten()
+    }
+
     /// Enable or disable a zone.
     ///
     /// The flag lives in the zone's metadata sidecar, so it survives restarts
