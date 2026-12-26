@@ -27,7 +27,7 @@ sudo sh install.sh
 Install a specific release instead of the latest:
 
 ```sh
-sudo VERSION=v0.5.0 sh install.sh
+sudo VERSION=v0.6.0 sh install.sh
 ```
 
 What it does:

@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.5.0** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.6.0** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.5.0` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.6.0` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -230,7 +230,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{ "status": "ok", "version": "0.5.0", "uptime_secs": 1234 }
+{ "status": "ok", "version": "0.6.0", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -458,7 +458,7 @@ returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `
 
 ```json
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,

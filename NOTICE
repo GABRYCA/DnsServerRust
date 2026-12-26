@@ -1,0 +1,19 @@
+TechnitiumDNSRust
+Copyright (C) 2026 TechnitiumDNSRust contributors
+
+TechnitiumDNSRust is an independent, from-scratch Rust implementation of a
+DNS server that aims to be behaviour-compatible with Technitium DNS Server.
+
+Technitium DNS Server
+Copyright (C) 2026 Shreyas Zare (shreyas@technitium.com)
+https://github.com/TechnitiumSoftware/DnsServer
+Licensed under the GNU General Public License, version 3 or later.
+
+This project is licensed under the GNU General Public License, version 3 or
+later (see LICENSE). The original C# source code is used as a behavioural
+reference and is not part of the current source tree.
+
+The names "Technitium" and "Technitium DNS Server" refer to the upstream
+project. They are used here only to describe compatibility. This project is
+not affiliated with, sponsored by, or endorsed by Technitium or its authors.
+No upstream logos or other trademark assets are included.

@@ -6,6 +6,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
 ### Added
 
 - Compatibility API additions for Technitium 15.6.2 parity:
@@ -350,7 +352,10 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Documentation accuracy: the architecture and compatibility notes now describe the
   persisted IXFR journal, the implemented NOTIFY/IXFR support, the custom-group CRUD
   (auth file v4) and the encrypted upstream transports instead of the older roadmap
-  and gap text.
+  and gap text. The security policy now reflects the implemented DNSSEC validation,
+  encrypted transports, TSIG, QPM rate limiting and known limitations.
+- Release licensing cleanup: added a NOTICE file with upstream attribution and a
+  trademark disclaimer, and aligned version references to 0.6.0.
 
 ## [0.5.0] - 2026-12-23
 
@@ -648,7 +653,8 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.0
 [0.5.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.5.0
 [0.4.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.4.0
 [0.3.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.3.0

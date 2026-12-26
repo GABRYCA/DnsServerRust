@@ -3,7 +3,7 @@
 #
 # Usage:
 #   sudo sh install.sh                  # latest release
-#   sudo VERSION=v0.5.0 sh install.sh    # specific release
+#   sudo VERSION=v0.6.0 sh install.sh    # specific release
 #
 # The script downloads the release archive for this machine's architecture,
 # verifies its SHA-256 checksum when the release publishes one, installs the

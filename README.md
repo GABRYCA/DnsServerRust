@@ -3,7 +3,7 @@
 [![CI](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml/badge.svg)](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
-[![Version 0.5.0](https://img.shields.io/badge/version-0.5.0-informational.svg)](Cargo.toml)
+[![Version 0.6.0](https://img.shields.io/badge/version-0.6.0-informational.svg)](Cargo.toml)
 
 A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer),
 built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
@@ -12,7 +12,7 @@ response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP
 transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system and
 a small web console.
 
-> **Status: 0.5.0.** Covered by 590+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
+> **Status: 0.6.0.** Covered by 590+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
 > DoT/DoQ/DoH3, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
 > serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC with TOTP, LDAP and
 > OpenID Connect SSO, EDNS ECS, QNAME minimisation, 0x20, catalog-zone clustering with user,
@@ -63,7 +63,7 @@ The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
 ### Ubuntu / Debian (including ARM64)
 
 ```sh
-VERSION=v0.5.0 sh scripts/install.sh
+VERSION=v0.6.0 sh scripts/install.sh
 systemctl enable --now tdns
 ```
 
@@ -262,6 +262,7 @@ firewall/reverse proxy with a strong password), and grant AXFR only to trusted s
 
 GPL-3.0-or-later (see [LICENSE](LICENSE)), matching the upstream project.
 
-This project is a reimplementation of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer)
+This project is an independent Rust reimplementation of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer)
 by Technitium, distributed under GPL-3.0. The original C# source is used as a behavioural reference.
-TechnitiumDNSRust is not affiliated with or endorsed by Technitium.
+TechnitiumDNSRust is not affiliated with or endorsed by Technitium. The "Technitium" name is used
+only to describe compatibility. See [NOTICE](NOTICE) for attribution and trademark details.

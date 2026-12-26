@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
-| < 0.1 | No |
+| 0.6.x | Yes |
+| < 0.6 | No |
 
 The project is pre-1.0: only the latest release receives fixes, and security fixes may require
 breaking changes to configuration or APIs.
@@ -32,29 +32,37 @@ TechnitiumDNSRust handles untrusted input from several directions:
 
 | Input | Trust |
 | --- | --- |
-| DNS queries (UDP/TCP) | Untrusted. Parsed via hickory-proto; concurrency and TCP connection counts are bounded. |
-| Upstream responses | Semi-trusted. The forwarder validates response ID and question match before accepting a datagram. |
+| DNS queries (UDP/TCP/DoT/DoQ/DoH/DoH3) | Untrusted. Parsed via hickory-proto; concurrency, query rate and TCP connection counts are bounded. |
+| Upstream responses | Semi-trusted. The forwarder and recursor validate response ID and question match (with 0x20 when enabled), and apply bailiwick filtering. |
 | Zone files and block lists | Admin-supplied but untrusted content: parsed with caps on size and rule counts. |
 | Block list URLs | Remote content fetched over HTTP(S); size-limited. |
 | HTTP API clients | Expected to be authenticated; only reachable on the configured listen address (loopback by default). |
 | Admin credentials | Protected at rest: Argon2id password hash, SHA-256 hashes of session/API tokens. |
+| Dynamic DNS apps | Native code with full process privileges. Install only apps you trust. |
 
 Out of scope: a compromised host or user account, a malicious administrator, supply-chain attacks on
 crates.io, and traffic analysis.
 
-### Not yet provided
+### Known limitations
 
-- DNSSEC validation: responses are not cryptographically validated. Do not rely on the AD bit as
-  proof of authenticity.
-- Encrypted client transports (DoT/DoQ/DoH3): DoH is served over plain HTTP unless a TLS
-  terminating reverse proxy is used; DNS over UDP/TCP travels in clear text.
-- TSIG: zone transfers are ACL-gated but not cryptographically authenticated.
-- Per-client DNS rate limiting (RRL/QPM) is not implemented yet; recursion
-  ACLs, concurrency caps and the overall query timeout are the current
-  mitigations. Use a firewall for a public-facing authoritative service.
-- The HTTP listener caps connections, concurrent requests and connection
-  lifetime, but header-read timeouts are best enforced by a reverse proxy when
-  the API is exposed beyond loopback.
+- **Plaintext client transports:** DNS over UDP/TCP travels in clear text. DoH is served over plain
+  HTTP unless DoH3 is used or a TLS-terminating reverse proxy sits in front. Use DoT, DoQ or DoH3
+  where transport encryption matters.
+- **No RRL:** per-client QPM rate limiting exists, but response-rate limiting for a spoofed-source
+  authoritative service is not implemented. Use a firewall or upstream DDoS protection for a
+  public-facing authoritative service.
+- **HTTP listener:** connections, concurrent requests, request size and absolute connection lifetime
+  are capped, but header-read timeouts are best enforced by a reverse proxy when the API is exposed
+  beyond loopback.
+- **Compat token parameter:** the Technitium-compatible API accepts the token in a query/form
+  parameter as upstream does. Prefer the `Authorization: Bearer` header because URLs can be logged.
+- **Cluster transfer:** the configuration snapshot contains TSIG secrets, DNSSEC key material and
+  user password/TOTP hashes. The cluster token authenticates peers but does not encrypt the
+  transfer, so run clustering over TLS or a private network.
+- **Clustering:** promotion and step-down are explicit; there is no automatic failover.
+- **DNS apps:** Technitium `.NET` apps cannot be loaded. Native Rust apps run in-process without a
+  sandbox.
+- **Windows service:** the tray companion is not ported.
 
 ## Hardening defaults
 
@@ -66,13 +74,14 @@ The defaults are chosen to be safe, but review them before exposure:
 - **API** is configured to listen on `127.0.0.1:5380`. Keep it on loopback or behind a trusted
   reverse proxy; `api.trusted_proxies` controls who may set `X-Forwarded-For`.
 - **Credentials**: set `TDNS_ADMIN_PASSWORD` deliberately or handle the generated password printed on
-  first start; protect `data/auth.json`.
+  first start; protect `data/auth.json` (created with owner-only permissions where supported).
 - **Query logging** is off by default; enabling it writes every queried name to the logs.
 - Run the service as an unprivileged user (ports below 1024 may need capabilities on Linux).
 - Keep the block list sources you trust: they influence which names resolve.
+- The default Docker configuration publishes the API on `0.0.0.0:5380`; firewall it.
 
 ## Dependency and disclosure policy
 
-Security-relevant dependencies (hickory-proto for parsing, tokio, axum, argon2, rustls for HTTPS
-fetching) are updated promptly when advisories are published. Fixes are noted in CHANGELOG.md under
-"Security".
+Security-relevant dependencies (hickory-proto for parsing, tokio, axum, argon2, rustls for TLS,
+aws-lc-rs) are updated promptly when advisories are published. Fixes are noted in CHANGELOG.md under
+"Security". `cargo deny check` runs in CI and checks advisories, licenses, bans and sources.
