@@ -26,8 +26,8 @@ document describes how the code is organized and how a query flows through the s
 | `zone` | `ZoneStore` and `Zone`: BIND parser, RFC 1034/4592 lookup, AXFR, mutation with serial bump. |
 | `cache` | Moka-backed response cache with per-entry TTL ageing and negative caching. |
 | `blocklist` | hosts/plain/wildcard/Adblock parsing, suffix matching, allow list, atomic reload. |
-| `forwarder` | Upstream resolution over UDP/TCP with TCP fallback and EDNS fallback. |
-| `client` | Low-level validated DNS exchange over UDP/TCP, shared by the forwarder and the recursor. |
+| `forwarder` | Upstream resolution over UDP/TCP/DoT/DoH/DoQ with TCP and EDNS fallback, pinning and an optional outbound proxy. |
+| `client` | Low-level validated DNS exchange over UDP/TCP/TLS/HTTPS/QUIC, shared by the forwarder and the recursor. |
 | `recursor` | Iterative resolution from the root hints: referral chasing, glue handling, CNAME following, bailiwick filtering, depth/loop limits. |
 | `stats` | Lock-free counters, QPS ring buffer, Prometheus exposition. |
 | `control` | `ServerControl`: shared state (config, runtime settings overlay, zones, cache, block list, forwarder, auth, stats, ACLs, shutdown token). |
@@ -97,7 +97,10 @@ AXFR is handled on the TCP path before the normal pipeline (`server::axfr_transf
 3. Look up the zone; unknown zones are refused.
 4. Stream the records in chunks of 64 records per DNS message, SOA first and last.
 
-IXFR falls back to a full AXFR response today; incremental transfer and NOTIFY are on the roadmap.
+IXFR is answered from the zone's persisted delta journal when the client's serial is
+known, falling back to a full AXFR response otherwise (and always for signed zones).
+Secondary and stub zones refresh via SOA probes and NOTIFY (RFC 1996) is both sent on
+primary changes and accepted to trigger a refresh; TSIG keys protect transfers and NOTIFY.
 
 ## Concurrency model
 

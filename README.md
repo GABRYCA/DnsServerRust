@@ -12,7 +12,7 @@ response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP
 transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system and
 a small web console.
 
-> **Status: 0.5.0.** Covered by 460+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
+> **Status: 0.5.0.** Covered by 590+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
 > DoT/DoQ/DoH3, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
 > serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC with TOTP, LDAP and
 > OpenID Connect SSO, EDNS ECS, QNAME minimisation, 0x20, catalog-zone clustering with user,
@@ -77,7 +77,7 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | Authoritative primary zones (BIND files, wildcards, CNAME chase, delegation + glue, NXDOMAIN/NODATA with SOA, ANY, DNSSEC passthrough/filtering) | Implemented |
 | UDP + TCP DNS, EDNS(0) (incl. ECS and EXPIRE), truncation, IPv4/IPv6 listeners, AXFR with ACL | Implemented |
 | Iterative recursion from root hints (embedded hints, bailiwick filtering, loop/depth limits, DNSSEC validation, QNAME minimisation, 0x20) | Implemented |
-| Forwarding over UDP/TCP with TCP + EDNS fallback and upstream failover | Implemented |
+| Forwarding over UDP/TCP/DoT/DoH/DoQ with TCP + EDNS fallback, upstream failover and optional outbound proxy | Implemented |
 | Response cache: positive/negative, TTL ageing, DO/CD-aware keys, TTL clamping | Implemented |
 | Block lists: hosts/plain/wildcard/Adblock subset, allowlist, remote sources, hot reload | Implemented |
 | Recursion policy ACL and zone-transfer ACL | Implemented |

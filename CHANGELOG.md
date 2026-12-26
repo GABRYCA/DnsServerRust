@@ -256,6 +256,10 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   internal path dependencies through the wildcard check, and RUSTSEC-2023-0071
   (`rsa` 0.9 via `openidconnect`, used only for public-key signature verification)
   is ignored with a documented rationale.
+- Documentation accuracy: the architecture and compatibility notes now describe the
+  persisted IXFR journal, the implemented NOTIFY/IXFR support, the custom-group CRUD
+  (auth file v4) and the encrypted upstream transports instead of the older roadmap
+  and gap text.
 
 ## [0.5.0] - 2026-12-23
 
