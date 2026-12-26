@@ -924,12 +924,14 @@ pub async fn handle_packet(
         }
         QpmDecision::Drop | QpmDecision::RefuseTcp => {
             control.stats().record_qpm_limited();
+            control.stats().record_dropped(peer, transport);
             // v1 sends no response for refused TCP queries; the client times
             // out or falls back.
             return None;
         }
         QpmDecision::TooManyRequests => {
             control.stats().record_qpm_limited();
+            control.stats().record_dropped(peer, transport);
             return Some(PacketOutcome::RateLimited);
         }
     };
@@ -1016,6 +1018,7 @@ fn axfr_transfer(
     // rate-limited here, with the TCP class, before any TSIG/ACL work.
     if control.qpm().check(peer.ip(), QueryClass::Tcp) != QpmDecision::Allow {
         control.stats().record_qpm_limited();
+        control.stats().record_dropped(peer.ip(), Transport::Tcp);
         warn!(%peer, "zone transfer rate-limited");
         // No DNS answer: an empty message list makes the stream handler
         // flush and close the connection.

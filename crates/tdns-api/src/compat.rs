@@ -40,7 +40,12 @@ use tdns_core::{
         record::{APP_RECORD_TYPE, AppRecordData, is_app_type},
     },
     auth::{Permissions, Principal, Section, UserType, UserView},
+    config::BlockingMode,
     control::ServerControl,
+    stats::{
+        DashboardData, DashboardRange, STATS_TOP_LIMIT, TopClient, TopStatsKind,
+        normalize_client_ip,
+    },
     zone::{FwdProtocol, FwdTarget, Zone, ZoneCreateOptions, ZoneInfo, ZoneKind},
 };
 use tdns_proto::{
@@ -71,6 +76,31 @@ pub(crate) fn routes() -> Router<ApiState> {
         .route(
             "/api/dashboard/metrics/text",
             get(dashboard_metrics_text).post(dashboard_metrics_text),
+        )
+        .route(
+            "/api/dashboard/stats/get",
+            get(dashboard_stats_get).post(dashboard_stats_get),
+        )
+        .route(
+            "/api/dashboard/stats/getTop",
+            get(dashboard_stats_top).post(dashboard_stats_top),
+        )
+        .route("/api/settings/get", get(settings_get).post(settings_get))
+        .route("/api/settings/set", get(settings_set).post(settings_set))
+        .route(
+            "/api/settings/temporaryDisableBlocking",
+            get(settings_temporary_disable_blocking).post(settings_temporary_disable_blocking),
+        )
+        .route("/api/logs/query", get(logs_query).post(logs_query))
+        .route("/api/allowed/add", get(allowed_add).post(allowed_add))
+        .route(
+            "/api/allowed/delete",
+            get(allowed_delete).post(allowed_delete),
+        )
+        .route("/api/blocked/add", get(blocked_add).post(blocked_add))
+        .route(
+            "/api/blocked/delete",
+            get(blocked_delete).post(blocked_delete),
         )
         .route("/api/zones/list", get(zones_list).post(zones_list))
         .route("/api/zones/create", get(zones_create).post(zones_create))
@@ -116,6 +146,16 @@ pub(crate) fn handles_read_only(request: &axum::extract::Request) -> bool {
             | "/api/user/session/get"
             | "/api/dashboard/metrics/json"
             | "/api/dashboard/metrics/text"
+            | "/api/dashboard/stats/get"
+            | "/api/dashboard/stats/getTop"
+            | "/api/settings/get"
+            | "/api/settings/set"
+            | "/api/settings/temporaryDisableBlocking"
+            | "/api/logs/query"
+            | "/api/allowed/add"
+            | "/api/allowed/delete"
+            | "/api/blocked/add"
+            | "/api/blocked/delete"
             | "/api/zones/list"
             | "/api/zones/create"
             | "/api/zones/delete"
@@ -477,6 +517,102 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = (year - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parse an ISO-8601-like date or date-time as UTC. Accepts the formats the
+/// upstream dashboard sends (`2026-12-26T10:00:00.000Z`, offsets included)
+/// and bare `YYYY-MM-DD[ HH:MM[:SS]]` values.
+fn parse_datetime_utc(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let (date_part, rest) = match value.find(['T', 't', ' ']) {
+        Some(index) => (&value[..index], &value[index + 1..]),
+        None => (value, ""),
+    };
+    let mut date = date_part.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: u32 = date.next()?.parse().ok()?;
+    let day: u32 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let (check_year, check_month, check_day) = civil_from_days(days);
+    if (check_year, check_month, check_day) != (year, month, day) {
+        return None;
+    }
+
+    let mut time = rest.trim();
+    let mut offset_secs: i64 = 0;
+    if let Some(stripped) = time.strip_suffix(['Z', 'z']) {
+        time = stripped;
+    } else if let Some(index) = time.rfind(['+', '-']) {
+        let (clock, offset) = time.split_at(index);
+        let sign = if offset.starts_with('-') { -1i64 } else { 1 };
+        let offset = &offset[1..];
+        let (hours, minutes) = offset.split_once(':').unwrap_or((offset, "0"));
+        let hours: i64 = hours.parse().ok()?;
+        let minutes: i64 = minutes.parse().ok()?;
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        offset_secs = sign * (hours * 3600 + minutes * 60);
+        time = clock;
+    }
+
+    let mut hours: i64 = 0;
+    let mut minutes: i64 = 0;
+    let mut seconds: i64 = 0;
+    if !time.is_empty() {
+        let mut parts = time.split(':');
+        hours = parts.next()?.parse().ok()?;
+        minutes = parts.next().unwrap_or("0").parse().ok()?;
+        let sec = parts.next().unwrap_or("0");
+        let sec = sec.split(['.', ',']).next().unwrap_or(sec);
+        seconds = sec.parse().ok()?;
+        if parts.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
+            return None;
+        }
+    }
+    let unix = days
+        .checked_mul(86_400)?
+        .checked_add(hours * 3600 + minutes * 60 + seconds)?
+        .checked_sub(offset_secs)?;
+    u64::try_from(unix).ok()
+}
+
+/// Format a timestamp with the dashboard's `labelFormat` in UTC (used when
+/// the caller did not request `utc=true`; the console always requests UTC
+/// labels and formats them locally in the browser).
+fn format_chart_label(unix_secs: u64, label_format: &str) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let seconds = unix_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    match label_format {
+        "HH:mm" => format!("{hours:02}:{minutes:02}"),
+        "MM/DD HH:00" => format!("{month:02}/{day:02} {hours:02}:00"),
+        "DD/MM HH:00" => format!("{day:02}/{month:02} {hours:02}:00"),
+        "MM/DD" => format!("{month:02}/{day:02}"),
+        "DD/MM" => format!("{day:02}/{month:02}"),
+        "MM/YYYY" => format!("{month:02}/{year:04}"),
+        "MM/DD HH:mm" => format!("{month:02}/{day:02} {hours:02}:{minutes:02}"),
+        "DD/MM HH:mm" => format!("{day:02}/{month:02} {hours:02}:{minutes:02}"),
+        other => format!("{other}:{unix_secs}"),
+    }
+}
+
 fn file_modified_iso(path: &std::path::Path) -> Option<String> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let seconds = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -763,8 +899,8 @@ fn collect_metrics(state: &ApiState) -> Metrics {
         total_recursive: source("forwarder") + source("recursor"),
         total_cached: source("cache"),
         total_blocked: source("blocked"),
-        total_dropped: snapshot.qpm_limited,
-        total_clients: 0,
+        total_dropped: snapshot.dropped_queries,
+        total_clients: snapshot.total_clients,
     }
 }
 
@@ -855,6 +991,927 @@ async fn dashboard_metrics_text(State(state): State<ApiState>, request: Request)
             text,
         )
             .into_response(),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard stats and blocking controls
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatsKind {
+    LastHour,
+    LastDay,
+    LastWeek,
+    LastMonth,
+    LastYear,
+    Custom,
+}
+
+struct ParsedStatsRange {
+    range: DashboardRange,
+    kind: StatsKind,
+}
+
+fn parse_stats_range(incoming: &Incoming) -> Result<ParsedStatsRange, CompatError> {
+    let raw = incoming.get("type").unwrap_or("lastHour");
+    let kind = match raw.trim().to_ascii_lowercase().as_str() {
+        "lasthour" => StatsKind::LastHour,
+        "lastday" => StatsKind::LastDay,
+        "lastweek" => StatsKind::LastWeek,
+        "lastmonth" => StatsKind::LastMonth,
+        "lastyear" => StatsKind::LastYear,
+        "custom" => StatsKind::Custom,
+        _ => {
+            return Err(CompatError::error(format!(
+                "Unknown stats type requested: {raw}"
+            )));
+        }
+    };
+    if kind != StatsKind::Custom {
+        let range = match kind {
+            StatsKind::LastHour => DashboardRange::LastHour,
+            StatsKind::LastDay => DashboardRange::LastDay,
+            StatsKind::LastWeek => DashboardRange::LastWeek,
+            StatsKind::LastMonth => DashboardRange::LastMonth,
+            StatsKind::LastYear => DashboardRange::LastYear,
+            StatsKind::Custom => unreachable!(),
+        };
+        return Ok(ParsedStatsRange { range, kind });
+    }
+    let start_raw = incoming
+        .get("start")
+        .ok_or_else(|| CompatError::error("Invalid start date format."))?;
+    let end_raw = incoming
+        .get("end")
+        .ok_or_else(|| CompatError::error("Invalid end date format."))?;
+    let start = parse_datetime_utc(start_raw)
+        .ok_or_else(|| CompatError::error("Invalid start date format."))?;
+    let end = parse_datetime_utc(end_raw)
+        .ok_or_else(|| CompatError::error("Invalid end date format."))?;
+    if start > end {
+        return Err(CompatError::error(
+            "Start date must be less than or equal to end date.",
+        ));
+    }
+    Ok(ParsedStatsRange {
+        range: DashboardRange::Custom {
+            start_unix: start,
+            end_unix: end,
+        },
+        kind,
+    })
+}
+
+fn label_format_for(kind: StatsKind, range: DashboardRange, en_us: bool) -> &'static str {
+    match kind {
+        StatsKind::LastHour => "HH:mm",
+        StatsKind::LastDay => {
+            if en_us {
+                "MM/DD HH:00"
+            } else {
+                "DD/MM HH:00"
+            }
+        }
+        StatsKind::LastWeek | StatsKind::LastMonth => {
+            if en_us {
+                "MM/DD"
+            } else {
+                "DD/MM"
+            }
+        }
+        StatsKind::LastYear => "MM/YYYY",
+        StatsKind::Custom => {
+            let DashboardRange::Custom {
+                start_unix,
+                end_unix,
+            } = range
+            else {
+                return "MM/DD";
+            };
+            let span = end_unix.saturating_sub(start_unix);
+            if span / 86_400 + 1 > 7 {
+                if en_us { "MM/DD" } else { "DD/MM" }
+            } else if span / 3600 + 1 > 3 {
+                if en_us { "MM/DD HH:00" } else { "DD/MM HH:00" }
+            } else {
+                "MM/DD HH:mm"
+            }
+        }
+    }
+}
+
+fn chart_dataset(label: &str, background: &str, border: &str, data: Vec<u64>) -> Value {
+    json!({
+        "label": label,
+        "backgroundColor": background,
+        "borderColor": border,
+        "borderWidth": 2,
+        "fill": true,
+        "data": data,
+    })
+}
+
+fn main_chart_json(data: &DashboardData, label_format: &str, utc: bool) -> Value {
+    let labels: Vec<String> = data
+        .points
+        .iter()
+        .map(|point| {
+            if utc {
+                iso_utc(point.label_unix)
+            } else {
+                format_chart_label(point.label_unix, label_format)
+            }
+        })
+        .collect();
+    let series = |extract: fn(&tdns_core::stats::SeriesCounts) -> u64| -> Vec<u64> {
+        data.points
+            .iter()
+            .map(|point| extract(&point.counts))
+            .collect()
+    };
+    let datasets = vec![
+        chart_dataset(
+            "Total",
+            "rgba(102, 153, 255, 0.1)",
+            "rgb(102, 153, 255)",
+            series(|c| c.total_queries),
+        ),
+        chart_dataset(
+            "No Error",
+            "rgba(92, 184, 92, 0.1)",
+            "rgb(92, 184, 92)",
+            series(|c| c.total_no_error),
+        ),
+        chart_dataset(
+            "Server Failure",
+            "rgba(217, 83, 79, 0.1)",
+            "rgb(217, 83, 79)",
+            series(|c| c.total_server_failure),
+        ),
+        chart_dataset(
+            "NX Domain",
+            "rgba(120, 120, 120, 0.1)",
+            "rgb(120, 120, 120)",
+            series(|c| c.total_nx_domain),
+        ),
+        chart_dataset(
+            "Refused",
+            "rgba(91, 192, 222, 0.1)",
+            "rgb(91, 192, 222)",
+            series(|c| c.total_refused),
+        ),
+        chart_dataset(
+            "Authoritative",
+            "rgba(150, 150, 0, 0.1)",
+            "rgb(150, 150, 0)",
+            series(|c| c.total_authoritative),
+        ),
+        chart_dataset(
+            "Recursive",
+            "rgba(23, 162, 184, 0.1)",
+            "rgb(23, 162, 184)",
+            series(|c| c.total_recursive),
+        ),
+        chart_dataset(
+            "Cached",
+            "rgba(111, 84, 153, 0.1)",
+            "rgb(111, 84, 153)",
+            series(|c| c.total_cached),
+        ),
+        chart_dataset(
+            "Blocked",
+            "rgba(255, 165, 0, 0.1)",
+            "rgb(255, 165, 0)",
+            series(|c| c.total_blocked),
+        ),
+        chart_dataset(
+            "Dropped",
+            "rgba(30, 30, 30, 0.1)",
+            "rgb(30, 30, 30)",
+            series(|c| c.total_dropped),
+        ),
+        chart_dataset(
+            "Clients",
+            "rgba(51, 122, 183, 0.1)",
+            "rgb(51, 122, 183)",
+            series(|c| c.total_clients),
+        ),
+    ];
+    json!({
+        "labelFormat": label_format,
+        "labels": labels,
+        "datasets": datasets,
+    })
+}
+
+fn doughnut_chart(labels: Vec<String>, data: Vec<u64>, colors: &[&str]) -> Value {
+    json!({
+        "labels": labels,
+        "datasets": [{
+            "data": data,
+            "backgroundColor": colors,
+        }],
+    })
+}
+
+fn query_response_chart_json(data: &DashboardData) -> Value {
+    let stats = &data.stats;
+    doughnut_chart(
+        vec![
+            "Authoritative".to_owned(),
+            "Recursive".to_owned(),
+            "Cached".to_owned(),
+            "Blocked".to_owned(),
+            "Dropped".to_owned(),
+        ],
+        vec![
+            stats.total_authoritative,
+            stats.total_recursive,
+            stats.total_cached,
+            stats.total_blocked,
+            stats.total_dropped,
+        ],
+        &[
+            "rgba(150, 150, 0, 0.5)",
+            "rgba(23, 162, 184, 0.5)",
+            "rgba(111, 84, 153, 0.5)",
+            "rgba(255, 165, 0, 0.5)",
+            "rgba(7, 7, 7, 0.5)",
+        ],
+    )
+}
+
+fn query_type_chart_json(data: &DashboardData, trim: bool) -> Value {
+    let mut entries: Vec<(String, u64)> = data
+        .stats
+        .query_types
+        .iter()
+        .map(|(name, count)| (name.clone(), *count))
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if trim && entries.len() > 10 {
+        let others: u64 = entries[9..].iter().map(|(_, count)| *count).sum();
+        entries.truncate(9);
+        entries.push(("Others".to_owned(), others));
+    }
+    let labels = entries.iter().map(|(name, _)| name.clone()).collect();
+    let values = entries.iter().map(|(_, count)| *count).collect();
+    doughnut_chart(
+        labels,
+        values,
+        &[
+            "rgba(102, 153, 255, 0.5)",
+            "rgba(92, 184, 92, 0.5)",
+            "rgba(7, 7, 7, 0.5)",
+            "rgba(91, 192, 222, 0.5)",
+            "rgba(150, 150, 0, 0.5)",
+            "rgba(23, 162, 184, 0.5)",
+            "rgba(111, 84, 153, 0.5)",
+            "rgba(255, 165, 0, 0.5)",
+            "rgba(51, 122, 183, 0.5)",
+            "rgba(150, 150, 150, 0.5)",
+        ],
+    )
+}
+
+fn protocol_type_chart_json(data: &DashboardData) -> Value {
+    let mut entries: Vec<(String, u64)> = data
+        .stats
+        .protocol_types
+        .iter()
+        .map(|(name, count)| (name.clone(), *count))
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let labels = entries.iter().map(|(name, _)| name.clone()).collect();
+    let values = entries.iter().map(|(_, count)| *count).collect();
+    doughnut_chart(
+        labels,
+        values,
+        &[
+            "rgba(111, 84, 153, 0.5)",
+            "rgba(150, 150, 0, 0.5)",
+            "rgba(23, 162, 184, 0.5)",
+            "rgba(255, 165, 0, 0.5)",
+            "rgba(91, 192, 222, 0.5)",
+        ],
+    )
+}
+
+fn top_clients_json(clients: &[TopClient]) -> Vec<Value> {
+    clients
+        .iter()
+        .map(|client| {
+            let mut object = Map::new();
+            object.insert("name".into(), json!(client.name));
+            if client
+                .name
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+            {
+                object.insert("domain".into(), json!("localhost"));
+            }
+            object.insert("hits".into(), json!(client.hits));
+            object.insert("rateLimited".into(), json!(client.rate_limited));
+            Value::Object(object)
+        })
+        .collect()
+}
+
+fn top_domains_json(entries: &[tdns_core::stats::TopStat]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|entry| json!({ "name": entry.name, "hits": entry.hits }))
+        .collect()
+}
+
+fn accept_language_en_us(incoming: &Incoming) -> bool {
+    match incoming
+        .headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(value) => value.trim().to_ascii_lowercase().starts_with("en-us"),
+        None => true,
+    }
+}
+
+fn dashboard_stats_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Dashboard, Permissions::VIEW)?;
+    let parsed = parse_stats_range(incoming)?;
+    let utc = opt_bool(incoming, "utc", false)?;
+    let trim = !opt_bool(incoming, "dontTrimQueryTypeData", false)?;
+    let en_us = accept_language_en_us(incoming);
+    let label_format = label_format_for(parsed.kind, parsed.range, en_us);
+
+    let control = state.control();
+    let data = control.stats().dashboard(parsed.range);
+    let cache_stats = control.cache().stats();
+    let blocklist_stats = control.blocklist().stats();
+    let stats = &data.stats;
+    let stats_json = json!({
+        "totalQueries": stats.total_queries,
+        "totalNoError": stats.total_no_error,
+        "totalServerFailure": stats.total_server_failure,
+        "totalNxDomain": stats.total_nx_domain,
+        "totalRefused": stats.total_refused,
+        "totalAuthoritative": stats.total_authoritative,
+        "totalRecursive": stats.total_recursive,
+        "totalCached": stats.total_cached,
+        "totalBlocked": stats.total_blocked,
+        "totalDropped": stats.total_dropped,
+        "totalClients": stats.total_clients,
+        "zones": control.zones().list().len(),
+        "cachedEntries": cache_stats.entries,
+        "allowedZones": control.blocklist().allowed_overrides().len(),
+        "blockedZones": control.blocklist().blocked_overrides().len(),
+        "allowListZones": blocklist_stats.allowed_rules,
+        "blockListZones": blocklist_stats.blocked_rules,
+    });
+
+    Ok(json!({
+        "stats": stats_json,
+        "mainChartData": main_chart_json(&data, label_format, utc),
+        "queryResponseChartData": query_response_chart_json(&data),
+        "queryTypeChartData": query_type_chart_json(&data, trim),
+        "protocolTypeChartData": protocol_type_chart_json(&data),
+        "topClients": top_clients_json(&data.top_clients),
+        "topDomains": top_domains_json(&data.top_domains),
+        "topBlockedDomains": top_domains_json(&data.top_blocked_domains),
+    }))
+}
+
+async fn dashboard_stats_get(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match dashboard_stats_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn dashboard_stats_top_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Dashboard, Permissions::VIEW)?;
+    let parsed = parse_stats_range(incoming)?;
+    let stats_type = incoming
+        .get("statsType")
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let limit = match incoming.get("limit") {
+        Some(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| CompatError::error(format!("Invalid value for 'limit': {raw}")))?
+            .clamp(1, STATS_TOP_LIMIT as i64) as usize,
+        None => STATS_TOP_LIMIT,
+    };
+    let control = state.control();
+    match stats_type.as_str() {
+        "topclients" => {
+            let no_reverse_lookup = opt_bool(incoming, "noReverseLookup", false)?;
+            let only_rate_limited = opt_bool(incoming, "onlyRateLimitedClients", false)?;
+            let mut clients = control.stats().top_clients(parsed.range, limit);
+            if only_rate_limited {
+                clients.retain(|client| client.rate_limited);
+            }
+            if no_reverse_lookup {
+                // Reverse lookups are not performed by the stats layer; the
+                // flag is accepted for API compatibility.
+            }
+            Ok(json!({ "topClients": top_clients_json(&clients) }))
+        }
+        "topdomains" => {
+            let entries = control
+                .stats()
+                .top_stats(parsed.range, TopStatsKind::TopDomains, limit);
+            Ok(json!({ "topDomains": top_domains_json(&entries) }))
+        }
+        "topblockeddomains" => {
+            let entries =
+                control
+                    .stats()
+                    .top_stats(parsed.range, TopStatsKind::TopBlockedDomains, limit);
+            Ok(json!({ "topBlockedDomains": top_domains_json(&entries) }))
+        }
+        _ => Err(CompatError::error("Invalid value for 'statsType'.")),
+    }
+}
+
+async fn dashboard_stats_top(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match dashboard_stats_top_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn settings_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Settings, Permissions::VIEW)?;
+    let control = state.control();
+    let config = control.effective_config();
+    let blocklist = control.blocklist();
+    let temporary_until = blocklist.temporary_disabled_until();
+    let mut value = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptimestamp": iso_utc(control.unix_started_at()),
+        "clusterInitialized": config.cluster.enabled,
+        "dnsServerDomain": config.server.domain,
+        "dnsServerLocalEndPoints": config.server.listen.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "defaultRecordTtl": config.zones.default_ttl,
+        "defaultNsRecordTtl": config.zones.default_ttl,
+        "defaultSoaRecordTtl": config.zones.default_ttl,
+        "udpPayloadSize": config.server.max_udp_payload,
+        "dnssecValidation": config.recursion.dnssec_validation,
+        "enableBlocking": blocklist.blocking_active(),
+        "allowTxtBlockingReport": config.blocklist.txt_report,
+        "blockingBypassList": [],
+        "blockingType": match config.blocklist.mode {
+            BlockingMode::NxDomain => "NxDomain",
+            BlockingMode::Refused => "Refused",
+            BlockingMode::Address => "CustomAddress",
+        },
+        "blockingAnswerTtl": config.blocklist.block_ttl,
+        "customBlockingAddresses": [
+            config.blocklist.block_a.to_string(),
+            config.blocklist.block_aaaa.to_string(),
+        ],
+        "blockListUrls": config.blocklist.urls,
+        "blockListFilePaths": config.blocklist.files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+        "allowListUrls": [],
+        "allowListFilePaths": config.blocklist.allowlist,
+        "recursion": match config.recursion.mode {
+            tdns_core::config::RecursionMode::Allow => "Allow",
+            tdns_core::config::RecursionMode::Deny => "Deny",
+            tdns_core::config::RecursionMode::AllowOnlyForPrivateNetworks => "AllowOnlyForPrivateNetworks",
+            tdns_core::config::RecursionMode::UseSpecifiedNetworkAcl => "UseSpecifiedNetworkAcl",
+        },
+        "recursionNetworkACL": config.recursion.network_acl,
+        "forwarders": config.recursion.forwarders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "randomizeName": config.recursion.randomize_name,
+        "qnameMinimization": config.recursion.qname_minimisation,
+        "eDnsClientSubnet": config.recursion.ecs_enabled,
+        "eDnsClientSubnetIPv4PrefixLength": config.recursion.ecs_ipv4_prefix,
+        "eDnsClientSubnetIPv6PrefixLength": config.recursion.ecs_ipv6_prefix,
+        "resolverRetries": config.recursion.retries,
+        "resolverTimeout": config.recursion.timeout_ms,
+        "saveCache": config.cache.persist,
+        "serveStale": config.cache.serve_stale,
+        "cacheMaximumEntries": config.cache.max_entries,
+        "cacheMinimumRecordTtl": config.cache.min_ttl,
+        "cacheMaximumRecordTtl": config.cache.max_ttl,
+        "cacheNegativeRecordTtl": config.cache.negative_ttl,
+    });
+    if let Some(until) = temporary_until {
+        value["temporaryDisableBlockingTill"] = json!(iso_utc(until));
+    }
+    Ok(value)
+}
+
+async fn settings_get(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match settings_get_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Settings, Permissions::MODIFY)?;
+    ensure_writable(state)?;
+    for key in incoming.params.keys() {
+        if !matches!(key.as_str(), "token" | "enableBlocking") {
+            return Err(CompatError::error(format!(
+                "Unsupported setting parameter '{key}'."
+            )));
+        }
+    }
+    if let Some(raw) = incoming.get("enableBlocking") {
+        let enabled = match raw.trim().to_ascii_lowercase().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => {
+                return Err(CompatError::error(format!(
+                    "Invalid boolean value for 'enableBlocking': {raw}"
+                )));
+            }
+        };
+        state.control().set_blocklist_enabled(enabled)?;
+    }
+    Ok(json!({}))
+}
+
+async fn settings_set(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match settings_set_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn settings_temporary_disable_blocking_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Settings, Permissions::MODIFY)?;
+    ensure_writable(state)?;
+    let raw = required(incoming, "minutes")?;
+    let minutes: i64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| CompatError::error(format!("Invalid value for 'minutes': {raw}")))?;
+    if !(0..=525_600).contains(&minutes) {
+        return Err(CompatError::error("minutes must be between 0 and 525600."));
+    }
+    let until = state.control().temporary_disable_blocking(minutes as u64);
+    Ok(json!({ "temporaryDisableBlockingTill": iso_utc(until) }))
+}
+
+async fn settings_temporary_disable_blocking(
+    State(state): State<ApiState>,
+    request: Request,
+) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match settings_temporary_disable_blocking_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn override_domain_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+    section: Section,
+    flag: Permissions,
+    action: fn(&ServerControl, &str) -> tdns_core::Result<bool>,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, section, flag)?;
+    ensure_writable(state)?;
+    let domain = required(incoming, "domain")?;
+    action(state.control(), domain)?;
+    Ok(json!({}))
+}
+
+async fn allowed_add(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match override_domain_inner(
+        &state,
+        &incoming,
+        Section::Allowed,
+        Permissions::MODIFY,
+        |control, domain| control.blocklist().allow_domain(domain),
+    ) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+async fn allowed_delete(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match override_domain_inner(
+        &state,
+        &incoming,
+        Section::Allowed,
+        Permissions::DELETE,
+        |control, domain| control.blocklist().unallow_domain(domain),
+    ) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+async fn blocked_add(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match override_domain_inner(
+        &state,
+        &incoming,
+        Section::Blocked,
+        Permissions::MODIFY,
+        |control, domain| control.blocklist().block_domain(domain),
+    ) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn logs_query_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    require_global(&principal, Section::Logs, Permissions::VIEW)?;
+
+    let mut page_number: i64 = match incoming.get("pageNumber") {
+        Some(raw) => raw
+            .trim()
+            .parse()
+            .map_err(|_| CompatError::error(format!("Invalid value for 'pageNumber': {raw}")))?,
+        None => 1,
+    };
+    if page_number == 0 {
+        page_number = 1;
+    }
+    let entries_per_page: usize = match incoming.get("entriesPerPage") {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|value| (1..=1000).contains(value))
+            .ok_or_else(|| {
+                CompatError::error(format!(
+                    "Invalid value for 'entriesPerPage': {raw} (must be between 1 and 1000)"
+                ))
+            })?,
+        None => 25,
+    };
+    let descending = opt_bool(incoming, "descendingOrder", true)?;
+
+    let start = match incoming
+        .get("start")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => Some(
+            parse_datetime_utc(raw)
+                .ok_or_else(|| CompatError::error("Invalid start date format."))?,
+        ),
+        None => None,
+    };
+    let end = match incoming.get("end").map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => Some(
+            parse_datetime_utc(raw)
+                .ok_or_else(|| CompatError::error("Invalid end date format."))?,
+        ),
+        None => None,
+    };
+
+    let client_filter = match incoming
+        .get("clientIpAddress")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => {
+            let address: IpAddr = raw.parse().map_err(|_| {
+                CompatError::error(format!("Invalid value for 'clientIpAddress': {raw}"))
+            })?;
+            Some(normalize_client_ip(address).to_string())
+        }
+        None => None,
+    };
+
+    let protocol_filter = incoming
+        .get("protocol")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|raw| {
+            let known = ["udp", "tcp", "https", "tls", "quic"];
+            if !known.contains(&raw.to_ascii_lowercase().as_str()) {
+                return Err(CompatError::error(format!(
+                    "Invalid value for 'protocol': {raw}"
+                )));
+            }
+            Ok(raw.to_ascii_lowercase())
+        })
+        .transpose()?;
+    let response_type_filter = incoming
+        .get("responseType")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let rcode_filter = incoming
+        .get("rcode")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_uppercase);
+    let qtype_filter = incoming
+        .get("qtype")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_uppercase);
+    let qclass_filter = incoming
+        .get("qclass")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_uppercase);
+    let qname_filter = incoming
+        .get("qname")
+        .map(str::trim)
+        .map(|value| value.trim_end_matches('.').to_ascii_lowercase());
+
+    let mut entries = state.control().stats().recent_queries();
+    if !descending {
+        entries.reverse();
+    }
+    entries.retain(|entry| {
+        if let Some(start) = start
+            && entry.timestamp_unix < start
+        {
+            return false;
+        }
+        if let Some(end) = end
+            && entry.timestamp_unix > end
+        {
+            return false;
+        }
+        if let Some(client) = &client_filter
+            && &entry.client != client
+        {
+            return false;
+        }
+        if let Some(protocol) = &protocol_filter
+            && entry.protocol.to_ascii_lowercase() != *protocol
+        {
+            return false;
+        }
+        if let Some(response_type) = &response_type_filter
+            && entry.response_type.to_ascii_lowercase() != *response_type
+        {
+            return false;
+        }
+        if let Some(rcode) = &rcode_filter
+            && entry.rcode.to_ascii_uppercase() != *rcode
+        {
+            return false;
+        }
+        if let Some(qname) = &qname_filter {
+            if qname.contains('*') {
+                if !wildcard_match(qname, &entry.domain) {
+                    return false;
+                }
+            } else if &entry.domain != qname {
+                return false;
+            }
+        }
+        if let Some(qtype) = &qtype_filter
+            && entry.query_type.to_ascii_uppercase() != *qtype
+        {
+            return false;
+        }
+        if let Some(qclass) = &qclass_filter
+            && qclass != "IN"
+        {
+            return false;
+        }
+        true
+    });
+
+    let total_entries = entries.len();
+    let total_pages = total_entries.div_ceil(entries_per_page);
+    let effective_page = if total_pages < 1 {
+        1
+    } else if page_number > total_pages as i64 || page_number < 0 {
+        total_pages as i64
+    } else {
+        page_number
+    };
+    let offset = (effective_page as usize - 1).saturating_mul(entries_per_page);
+    let page_entries: Vec<Value> = entries
+        .iter()
+        .skip(offset)
+        .take(entries_per_page)
+        .enumerate()
+        .map(|(index, entry)| {
+            let mut object = Map::new();
+            object.insert("rowNumber".into(), json!(offset + index + 1));
+            object.insert("timestamp".into(), json!(iso_utc(entry.timestamp_unix)));
+            object.insert("clientIpAddress".into(), json!(entry.client));
+            object.insert("protocol".into(), json!(entry.protocol));
+            object.insert("responseType".into(), json!(entry.response_type));
+            object.insert("rcode".into(), json!(entry.rcode));
+            object.insert("qname".into(), json!(entry.domain));
+            object.insert("qtype".into(), json!(entry.query_type));
+            object.insert("qclass".into(), json!("IN"));
+            object.insert("answer".into(), json!(""));
+            Value::Object(object)
+        })
+        .collect();
+
+    Ok(json!({
+        "pageNumber": effective_page,
+        "totalPages": total_pages,
+        "totalEntries": total_entries,
+        "entries": page_entries,
+    }))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if index == 0 {
+            let Some(stripped) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = stripped;
+        } else if index == parts.len() - 1 && !pattern.ends_with('*') {
+            return rest.ends_with(part);
+        } else if let Some(found) = rest.find(part) {
+            rest = &rest[found + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+async fn logs_query(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match logs_query_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+async fn blocked_delete(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match override_domain_inner(
+        &state,
+        &incoming,
+        Section::Blocked,
+        Permissions::DELETE,
+        |control, domain| control.blocklist().unblock_domain(domain),
+    ) {
+        Ok(value) => wrapped_ok(&state, value),
         Err(error) => compat_error_response(&state, error),
     }
 }

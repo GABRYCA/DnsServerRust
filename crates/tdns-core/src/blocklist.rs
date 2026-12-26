@@ -6,7 +6,10 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -52,6 +55,15 @@ impl BlocklistData {
     }
 }
 
+/// Manual dashboard allow/block overrides (the upstream Allowed/Blocked zone
+/// managers). They are independent of the loaded list rules and are kept
+/// across block-list reloads; they are runtime-only.
+#[derive(Debug, Default)]
+struct BlockOverrides {
+    blocked: HashSet<String>,
+    allowed: HashSet<String>,
+}
+
 #[derive(Debug)]
 pub struct BlockList {
     /// Hot-swappable settings; the loaded rules in `data` are replaced only
@@ -59,6 +71,9 @@ pub struct BlockList {
     config: ArcSwap<BlocklistConfig>,
     data: ArcSwap<BlocklistData>,
     stats: RwLock<BlocklistStats>,
+    /// Unix time until which blocking is temporarily disabled (0 = never).
+    temporary_disable_until: AtomicU64,
+    overrides: RwLock<BlockOverrides>,
     client: reqwest::Client,
 }
 
@@ -73,6 +88,8 @@ impl BlockList {
             config: ArcSwap::from_pointee(config),
             data: ArcSwap::from_pointee(BlocklistData::default()),
             stats: RwLock::new(BlocklistStats::default()),
+            temporary_disable_until: AtomicU64::new(0),
+            overrides: RwLock::new(BlockOverrides::default()),
             client,
         })
     }
@@ -96,24 +113,134 @@ impl BlockList {
         self.config.load().enabled
     }
 
-    /// Check `name` against the current rules. Allow rules take precedence.
+    /// Temporarily disable blocking for `minutes` minutes (0 disables it until
+    /// the current second elapses). Returns the Unix deadline.
+    pub fn temporary_disable(&self, minutes: u64) -> u64 {
+        let until = unix_now().saturating_add(minutes.saturating_mul(60));
+        self.temporary_disable_until.store(until, Ordering::Relaxed);
+        until
+    }
+
+    /// The active temporary-disable deadline, if one is in force.
+    pub fn temporary_disabled_until(&self) -> Option<u64> {
+        let until = self.temporary_disable_until.load(Ordering::Relaxed);
+        (until > unix_now()).then_some(until)
+    }
+
+    /// Clear any active temporary-disable deadline.
+    pub fn clear_temporary_disable(&self) {
+        self.temporary_disable_until.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether blocking is active right now (enabled and not temporarily
+    /// disabled).
+    pub fn blocking_active(&self) -> bool {
+        self.enabled() && self.temporary_disabled_until().is_none()
+    }
+
+    /// Add a manual block override. Returns `false` when it was already
+    /// present.
+    pub fn block_domain(&self, domain: &str) -> Result<bool> {
+        let domain = normalize_domain(domain)
+            .ok_or_else(|| Error::Config(format!("invalid domain name: {domain:?}")))?;
+        let mut overrides = self
+            .overrides
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        overrides.allowed.remove(&domain);
+        Ok(overrides.blocked.insert(domain))
+    }
+
+    /// Remove a manual block override.
+    pub fn unblock_domain(&self, domain: &str) -> Result<bool> {
+        let domain = normalize_domain(domain)
+            .ok_or_else(|| Error::Config(format!("invalid domain name: {domain:?}")))?;
+        let mut overrides = self
+            .overrides
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(overrides.blocked.remove(&domain))
+    }
+
+    /// Add a manual allow override. Returns `false` when it was already
+    /// present.
+    pub fn allow_domain(&self, domain: &str) -> Result<bool> {
+        let domain = normalize_domain(domain)
+            .ok_or_else(|| Error::Config(format!("invalid domain name: {domain:?}")))?;
+        let mut overrides = self
+            .overrides
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        overrides.blocked.remove(&domain);
+        Ok(overrides.allowed.insert(domain))
+    }
+
+    /// Remove a manual allow override.
+    pub fn unallow_domain(&self, domain: &str) -> Result<bool> {
+        let domain = normalize_domain(domain)
+            .ok_or_else(|| Error::Config(format!("invalid domain name: {domain:?}")))?;
+        let mut overrides = self
+            .overrides
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(overrides.allowed.remove(&domain))
+    }
+
+    pub fn blocked_overrides(&self) -> Vec<String> {
+        let overrides = self
+            .overrides
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut list: Vec<String> = overrides.blocked.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    pub fn allowed_overrides(&self) -> Vec<String> {
+        let overrides = self
+            .overrides
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut list: Vec<String> = overrides.allowed.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    /// Check `name` against the current rules. Manual overrides take
+    /// precedence, then allow rules, then block rules.
     pub fn check(&self, name: &Name) -> Option<BlockMatch> {
-        if !self.config.load().enabled {
+        if !self.blocking_active() {
             return None;
         }
+        let canonical = name.canonical();
+        {
+            let overrides = self
+                .overrides
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(domain) = match_suffix(&canonical, &overrides.blocked, false) {
+                return Some(BlockMatch {
+                    rule: domain,
+                    source: "blocked-zone".into(),
+                });
+            }
+            if match_suffix(&canonical, &overrides.allowed, false).is_some() {
+                return None;
+            }
+        }
         let data = self.data.load();
-        if match_suffix(name, &data.allow_suffix, false).is_some()
-            || match_suffix(name, &data.allow_wildcard, true).is_some()
+        if match_suffix(&canonical, &data.allow_suffix, false).is_some()
+            || match_suffix(&canonical, &data.allow_wildcard, true).is_some()
         {
             return None;
         }
-        if let Some(rule) = match_map(name, &data.block_wildcard, true) {
+        if let Some(rule) = match_map(&canonical, &data.block_wildcard, true) {
             return Some(BlockMatch {
                 rule: format!("*.{rule}"),
                 source: data.block_wildcard.get(&rule).cloned().unwrap_or_default(),
             });
         }
-        match_map(name, &data.block_suffix, false).map(|rule| {
+        match_map(&canonical, &data.block_suffix, false).map(|rule| {
             let source = data.block_suffix.get(&rule).cloned().unwrap_or_default();
             BlockMatch { rule, source }
         })
@@ -549,5 +676,59 @@ mod tests {
             ..BlocklistConfig::default()
         });
         assert!(list.check(&name("example.com.")).is_some());
+    }
+
+    #[test]
+    fn manual_overrides_take_precedence_and_can_be_removed() {
+        let list = blocklist(BlocklistConfig {
+            enabled: true,
+            ..BlocklistConfig::default()
+        });
+        list.data.store(Arc::new({
+            let mut data = BlocklistData::default();
+            data.block_suffix
+                .insert("example.com".into(), "test".into());
+            data
+        }));
+        assert!(list.block_domain("manual.example").unwrap());
+        assert!(list.check(&name("manual.example.")).is_some());
+        assert!(list.check(&name("sub.manual.example.")).is_some());
+        assert_eq!(list.blocked_overrides(), vec!["manual.example".to_owned()]);
+
+        assert!(list.allow_domain("manual.example").unwrap());
+        // Block overrides and allow overrides are disjoint.
+        assert!(list.blocked_overrides().is_empty());
+        assert!(list.check(&name("manual.example.")).is_none());
+        assert!(list.check(&name("example.com.")).is_some());
+
+        assert!(list.unallow_domain("manual.example").unwrap());
+        assert!(!list.unallow_domain("manual.example").unwrap());
+        assert!(list.check(&name("manual.example.")).is_none());
+        assert!(list.block_domain("manual.example").unwrap());
+        assert!(list.unblock_domain("manual.example").unwrap());
+        assert!(!list.unblock_domain("manual.example").unwrap());
+        // A manual allow override beats a loaded list rule.
+        assert!(list.allow_domain("ok.example.com").unwrap());
+        assert!(list.check(&name("ok.example.com.")).is_none());
+        assert!(list.unallow_domain("ok.example.com").unwrap());
+        assert!(list.check(&name("ok.example.com.")).is_some());
+        assert!(list.block_domain("bad name").is_err());
+    }
+
+    #[test]
+    fn temporary_disable_suppresses_blocking_until_deadline() {
+        let list = blocklist(BlocklistConfig {
+            enabled: true,
+            ..BlocklistConfig::default()
+        });
+        assert!(list.block_domain("blocked.example").unwrap());
+        assert!(list.check(&name("blocked.example.")).is_some());
+        let until = list.temporary_disable(5);
+        assert_eq!(list.temporary_disabled_until(), Some(until));
+        assert!(!list.blocking_active());
+        assert!(list.check(&name("blocked.example.")).is_none());
+        // Simulate deadline expiry.
+        list.temporary_disable_until.store(0, Ordering::Relaxed);
+        assert!(list.check(&name("blocked.example.")).is_some());
     }
 }

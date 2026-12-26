@@ -17,7 +17,10 @@ use tdns_core::{
     control::ServerControl,
     stats::QuerySource,
 };
-use tdns_proto::dns::{RecordType, ResponseCode};
+use tdns_proto::{
+    dns::{Name, RecordType, ResponseCode},
+    message::Transport,
+};
 use tower::ServiceExt;
 
 const PASSWORD: &str = "correct horse battery";
@@ -742,6 +745,37 @@ async fn read_only_secondary_blocks_compat_mutations_with_compat_envelope() {
         .await;
     assert_eq!(list["response"]["zones"], json!([]));
 
+    // Dashboard blocking controls and manual overrides are mutations too.
+    for path in [
+        "/api/settings/set?enableBlocking=true",
+        "/api/settings/temporaryDisableBlocking?minutes=5",
+        "/api/blocked/add?domain=example.com",
+        "/api/blocked/delete?domain=example.com",
+        "/api/allowed/add?domain=example.com",
+        "/api/allowed/delete?domain=example.com",
+    ] {
+        let (_, value) = server.get_json(&format!("{path}&token={token}")).await;
+        assert_eq!(value["status"], "error", "{path}: {value}");
+        assert!(
+            value["errorMessage"]
+                .as_str()
+                .expect("message")
+                .contains("read-only cluster secondary"),
+            "{path}: {value}"
+        );
+    }
+    // Read-only dashboard endpoints keep working.
+    let (_, stats) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastHour&token={token}"
+        ))
+        .await;
+    assert_eq!(stats["status"], "ok");
+    let (_, logs) = server
+        .get_json(&format!("/api/logs/query?token={token}"))
+        .await;
+    assert_eq!(logs["status"], "ok");
+
     // Native flush keeps its HTTP 409 and node-local logout still works.
     let (status, _, _) = server
         .send(bearer_request(Method::POST, "/api/cache/flush", &token))
@@ -962,4 +996,466 @@ async fn apps_compat_list_config_and_uninstall() {
         .get_json(&format!("/api/apps/uninstall?name=Test-App&token={token}"))
         .await;
     assert_eq!(missing["status"], "error");
+}
+
+#[tokio::test]
+async fn dashboard_stats_get_and_get_top_match_upstream_shape() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let stats = server.control.stats();
+    stats.record_response(
+        QuerySource::Cache,
+        ResponseCode::NoError,
+        RecordType::A,
+        "192.0.2.10".parse().unwrap(),
+        &Name::from_ascii("Example.COM.").unwrap(),
+        Transport::Udp,
+    );
+    stats.record_response(
+        QuerySource::Blocked,
+        ResponseCode::NXDomain,
+        RecordType::AAAA,
+        "192.0.2.10".parse().unwrap(),
+        &Name::from_ascii("ads.example.com.").unwrap(),
+        Transport::Tcp,
+    );
+    stats.record_response(
+        QuerySource::Forwarder,
+        ResponseCode::NoError,
+        RecordType::A,
+        "198.51.100.5".parse().unwrap(),
+        &Name::from_ascii("other.example.").unwrap(),
+        Transport::Doh,
+    );
+
+    let (status, value) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastHour&utc=true&token={token}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["status"], "ok", "{value}");
+    let response = &value["response"];
+    let stats_json = &response["stats"];
+    assert_eq!(stats_json["totalQueries"], 3);
+    assert_eq!(stats_json["totalNoError"], 2);
+    assert_eq!(stats_json["totalNxDomain"], 1);
+    assert_eq!(stats_json["totalCached"], 1);
+    assert_eq!(stats_json["totalBlocked"], 1);
+    assert_eq!(stats_json["totalRecursive"], 1);
+    assert_eq!(stats_json["totalClients"], 2);
+    assert_eq!(stats_json["zones"], 0);
+    assert_eq!(stats_json["blockedZones"], 0);
+    assert_eq!(stats_json["allowListZones"], 0);
+    assert_eq!(stats_json["blockListZones"], 0);
+
+    let main = &response["mainChartData"];
+    assert_eq!(main["labelFormat"], "HH:mm");
+    assert_eq!(main["labels"].as_array().unwrap().len(), 60);
+    let datasets = main["datasets"].as_array().unwrap();
+    assert_eq!(datasets.len(), 11);
+    assert_eq!(datasets[0]["label"], "Total");
+    let total_points: u64 = datasets[0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .sum();
+    assert_eq!(total_points, 3);
+    assert_eq!(datasets[10]["label"], "Clients");
+
+    let response_chart = &response["queryResponseChartData"];
+    assert_eq!(
+        response_chart["labels"],
+        json!(["Authoritative", "Recursive", "Cached", "Blocked", "Dropped"])
+    );
+    assert_eq!(
+        response_chart["datasets"][0]["data"],
+        json!([0, 1, 1, 1, 0])
+    );
+    assert_eq!(
+        response_chart["datasets"][0]["backgroundColor"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let query_types = &response["queryTypeChartData"];
+    assert_eq!(query_types["labels"], json!(["A", "AAAA"]));
+    assert_eq!(query_types["datasets"][0]["data"], json!([2, 1]));
+    let protocols = &response["protocolTypeChartData"];
+    let protocol_labels = protocols["labels"].as_array().unwrap();
+    assert!(protocol_labels.contains(&json!("Udp")));
+    assert!(protocol_labels.contains(&json!("Tcp")));
+    assert!(protocol_labels.contains(&json!("Https")));
+
+    let top_clients = response["topClients"].as_array().unwrap();
+    assert_eq!(top_clients[0]["name"], "192.0.2.10");
+    assert_eq!(top_clients[0]["hits"], 2);
+    assert_eq!(top_clients[0]["rateLimited"], false);
+    let top_domains = response["topDomains"].as_array().unwrap();
+    assert!(
+        top_domains
+            .iter()
+            .any(|item| item["name"] == "example.com" && item["hits"] == 1)
+    );
+    assert!(
+        top_domains
+            .iter()
+            .all(|item| item["name"] != "ads.example.com")
+    );
+    assert_eq!(response["topBlockedDomains"][0]["name"], "ads.example.com");
+
+    // Other fixed ranges and a custom range produce the upstream label formats.
+    let (_, day) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastDay&utc=true&token={token}"
+        ))
+        .await;
+    assert_eq!(
+        day["response"]["mainChartData"]["labels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        24
+    );
+    assert_eq!(day["response"]["stats"]["totalQueries"], 3);
+    let (_, week) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastWeek&utc=true&token={token}"
+        ))
+        .await;
+    assert_eq!(week["response"]["mainChartData"]["labelFormat"], "MM/DD");
+    let (_, year) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastYear&utc=true&token={token}"
+        ))
+        .await;
+    assert_eq!(year["response"]["mainChartData"]["labelFormat"], "MM/YYYY");
+    assert_eq!(
+        year["response"]["mainChartData"]["labels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+
+    let end = "2026-12-26T12:00:00.000Z";
+    let start = "2026-12-26T10:00:00.000Z";
+    let (_, custom) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=custom&start={start}&end={end}&utc=true&token={token}"
+        ))
+        .await;
+    assert_eq!(custom["status"], "ok", "{custom}");
+    assert_eq!(
+        custom["response"]["mainChartData"]["labelFormat"],
+        "MM/DD HH:mm"
+    );
+    assert_eq!(
+        custom["response"]["mainChartData"]["labels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        121
+    );
+
+    let (_, bad) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=custom&start={end}&end={start}&token={token}"
+        ))
+        .await;
+    assert_eq!(bad["status"], "error");
+    let (_, bad) = server
+        .get_json(&format!("/api/dashboard/stats/get?type=nope&token={token}"))
+        .await;
+    assert_eq!(bad["status"], "error");
+
+    // getTop returns the selected list.
+    let (_, top) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/getTop?type=lastHour&statsType=TopClients&limit=1&token={token}"
+        ))
+        .await;
+    assert_eq!(top["status"], "ok", "{top}");
+    let clients = top["response"]["topClients"].as_array().unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0]["name"], "192.0.2.10");
+    let (_, top) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/getTop?type=lastHour&statsType=TopDomains&limit=1000&token={token}"
+        ))
+        .await;
+    assert_eq!(top["response"]["topDomains"].as_array().unwrap().len(), 2);
+    let (_, top) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/getTop?type=lastHour&statsType=TopBlockedDomains&limit=1000&token={token}"
+        ))
+        .await;
+    assert_eq!(
+        top["response"]["topBlockedDomains"][0]["name"],
+        "ads.example.com"
+    );
+
+    // Missing token uses the compatibility envelope.
+    let (_, denied) = server.get_json("/api/dashboard/stats/get").await;
+    assert_eq!(denied["status"], "invalid-token");
+}
+
+#[tokio::test]
+async fn blocking_controls_and_domain_overrides() {
+    let server = TestServer::new();
+    let token = server.login().await;
+
+    let (_, settings) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(settings["status"], "ok", "{settings}");
+    assert_eq!(settings["response"]["enableBlocking"], false);
+    assert_eq!(settings["response"]["dnsServerDomain"], "dns-server");
+
+    let (_, enabled) = server
+        .get_json(&format!(
+            "/api/settings/set?enableBlocking=true&token={token}"
+        ))
+        .await;
+    assert_eq!(enabled["status"], "ok", "{enabled}");
+    let (_, settings) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(settings["response"]["enableBlocking"], true);
+
+    let blocked_name = Name::from_ascii("ads.example.").unwrap();
+    assert!(server.control.blocklist().check(&blocked_name).is_none());
+    let (_, added) = server
+        .get_json(&format!(
+            "/api/blocked/add?domain=ads.example&token={token}"
+        ))
+        .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(server.control.blocklist().check(&blocked_name).is_some());
+
+    let (_, dashboard) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastHour&token={token}"
+        ))
+        .await;
+    assert_eq!(dashboard["response"]["stats"]["blockedZones"], 1);
+    assert_eq!(dashboard["response"]["stats"]["allowedZones"], 0);
+
+    let (_, allowed) = server
+        .get_json(&format!(
+            "/api/allowed/add?domain=ads.example&token={token}"
+        ))
+        .await;
+    assert_eq!(allowed["status"], "ok", "{allowed}");
+    assert!(server.control.blocklist().check(&blocked_name).is_none());
+    let (_, dashboard) = server
+        .get_json(&format!(
+            "/api/dashboard/stats/get?type=lastHour&token={token}"
+        ))
+        .await;
+    assert_eq!(dashboard["response"]["stats"]["blockedZones"], 0);
+    assert_eq!(dashboard["response"]["stats"]["allowedZones"], 1);
+
+    let (_, removed) = server
+        .get_json(&format!(
+            "/api/allowed/delete?domain=ads.example&token={token}"
+        ))
+        .await;
+    assert_eq!(removed["status"], "ok");
+    let (_, added) = server
+        .get_json(&format!(
+            "/api/blocked/add?domain=ads.example&token={token}"
+        ))
+        .await;
+    assert_eq!(added["status"], "ok");
+    let (_, removed) = server
+        .get_json(&format!(
+            "/api/blocked/delete?domain=ads.example&token={token}"
+        ))
+        .await;
+    assert_eq!(removed["status"], "ok");
+    assert!(server.control.blocklist().blocked_overrides().is_empty());
+
+    let (_, temporary) = server
+        .get_json(&format!(
+            "/api/settings/temporaryDisableBlocking?minutes=5&token={token}"
+        ))
+        .await;
+    assert_eq!(temporary["status"], "ok", "{temporary}");
+    assert!(temporary["response"]["temporaryDisableBlockingTill"].is_string());
+    let (_, settings) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(settings["response"]["enableBlocking"], false);
+    assert!(settings["response"]["temporaryDisableBlockingTill"].is_string());
+
+    // Re-enabling clears the temporary deadline.
+    let (_, enabled) = server
+        .get_json(&format!(
+            "/api/settings/set?enableBlocking=true&token={token}"
+        ))
+        .await;
+    assert_eq!(enabled["status"], "ok");
+    let (_, settings) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(settings["response"]["enableBlocking"], true);
+    assert!(settings["response"]["temporaryDisableBlockingTill"].is_null());
+
+    // A viewer cannot toggle blocking or override domains.
+    server
+        .control
+        .auth()
+        .create_user("viewer", "viewer password", &["Everyone".to_owned()], false)
+        .expect("viewer");
+    let viewer = server.login_as("viewer", "viewer password").await;
+    let (_, denied) = server
+        .get_json(&format!(
+            "/api/settings/set?enableBlocking=false&token={viewer}"
+        ))
+        .await;
+    assert_eq!(denied["status"], "error");
+    assert_eq!(denied["errorMessage"], "Access was denied.");
+    let (_, denied) = server
+        .get_json(&format!(
+            "/api/blocked/add?domain=bad.example&token={viewer}"
+        ))
+        .await;
+    assert_eq!(denied["status"], "error");
+}
+
+#[tokio::test]
+async fn query_logs_compat_lists_filters_and_paginates_recent_queries() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let stats = server.control.stats();
+    for (source, rcode, qtype, client, domain, transport) in [
+        (
+            QuerySource::Cache,
+            ResponseCode::NoError,
+            RecordType::A,
+            "192.0.2.10",
+            "one.example.com.",
+            Transport::Udp,
+        ),
+        (
+            QuerySource::Blocked,
+            ResponseCode::NXDomain,
+            RecordType::AAAA,
+            "192.0.2.11",
+            "ads.example.com.",
+            Transport::Tcp,
+        ),
+        (
+            QuerySource::Forwarder,
+            ResponseCode::NoError,
+            RecordType::A,
+            "192.0.2.10",
+            "two.example.org.",
+            Transport::Doh,
+        ),
+    ] {
+        stats.record_response(
+            source,
+            rcode,
+            qtype,
+            client.parse().unwrap(),
+            &Name::from_ascii(domain).unwrap(),
+            transport,
+        );
+    }
+
+    let (_, logs) = server
+        .get_json(&format!("/api/logs/query?token={token}"))
+        .await;
+    assert_eq!(logs["status"], "ok", "{logs}");
+    let response = &logs["response"];
+    assert_eq!(response["pageNumber"], 1);
+    assert_eq!(response["totalPages"], 1);
+    assert_eq!(response["totalEntries"], 3);
+    let entries = response["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    // Newest first by default.
+    assert_eq!(entries[0]["qname"], "two.example.org");
+    assert_eq!(entries[0]["clientIpAddress"], "192.0.2.10");
+    assert_eq!(entries[0]["protocol"], "Https");
+    assert_eq!(entries[0]["responseType"], "Recursive");
+    assert_eq!(entries[0]["rcode"], "NOERROR");
+    assert_eq!(entries[0]["qtype"], "A");
+    assert_eq!(entries[0]["qclass"], "IN");
+    assert_eq!(entries[0]["rowNumber"], 1);
+    assert!(entries[0]["timestamp"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(entries[1]["qname"], "ads.example.com");
+    assert_eq!(entries[1]["responseType"], "Blocked");
+
+    // Ascending order and domain filtering.
+    let (_, ascending) = server
+        .get_json(&format!(
+            "/api/logs/query?descendingOrder=false&qname=one.example.com&token={token}"
+        ))
+        .await;
+    let entries = ascending["response"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["qname"], "one.example.com");
+    // The exact filter is not a suffix match.
+    let (_, suffix) = server
+        .get_json(&format!("/api/logs/query?qname=example.com&token={token}"))
+        .await;
+    assert_eq!(suffix["response"]["totalEntries"], 0);
+    // Wildcards use SQL LIKE semantics.
+    let (_, wildcard) = server
+        .get_json(&format!(
+            "/api/logs/query?qname=*.example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(wildcard["response"]["totalEntries"], 2);
+    // Client, protocol, response type and rcode filters.
+    let (_, filtered) = server
+        .get_json(&format!(
+            "/api/logs/query?clientIpAddress=192.0.2.10&protocol=udp&rcode=noerror&qtype=a&token={token}"
+        ))
+        .await;
+    assert_eq!(filtered["response"]["totalEntries"], 1);
+    assert_eq!(
+        filtered["response"]["entries"][0]["qname"],
+        "one.example.com"
+    );
+    let (_, filtered) = server
+        .get_json(&format!(
+            "/api/logs/query?responseType=blocked&token={token}"
+        ))
+        .await;
+    assert_eq!(filtered["response"]["totalEntries"], 1);
+    assert_eq!(
+        filtered["response"]["entries"][0]["qname"],
+        "ads.example.com"
+    );
+
+    // Pagination clamps out-of-range pages like upstream.
+    let (_, page) = server
+        .get_json(&format!(
+            "/api/logs/query?entriesPerPage=1&pageNumber=2&token={token}"
+        ))
+        .await;
+    assert_eq!(page["response"]["pageNumber"], 2);
+    assert_eq!(page["response"]["totalPages"], 3);
+    assert_eq!(page["response"]["entries"][0]["rowNumber"], 2);
+    assert_eq!(page["response"]["entries"][0]["qname"], "ads.example.com");
+    let (_, last) = server
+        .get_json(&format!(
+            "/api/logs/query?entriesPerPage=1&pageNumber=99&token={token}"
+        ))
+        .await;
+    assert_eq!(last["response"]["pageNumber"], 3);
+    assert_eq!(last["response"]["entries"][0]["rowNumber"], 3);
+
+    let (_, bad) = server
+        .get_json(&format!("/api/logs/query?protocol=nope&token={token}"))
+        .await;
+    assert_eq!(bad["status"], "error");
+    let (_, denied) = server.get_json("/api/logs/query").await;
+    assert_eq!(denied["status"], "invalid-token");
 }

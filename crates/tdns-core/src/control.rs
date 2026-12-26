@@ -686,6 +686,24 @@ impl ServerControl {
         &self.stats
     }
 
+    /// Enable or disable blocking live (upstream settings `enableBlocking`).
+    /// Either choice clears a pending temporary-disable deadline.
+    pub fn set_blocklist_enabled(&self, enabled: bool) -> Result<bool> {
+        let mut blocklist = self.runtime.load().blocklist.clone();
+        blocklist.enabled = enabled;
+        self.blocklist.clear_temporary_disable();
+        self.apply_runtime_settings(&RuntimeSettingsUpdate {
+            blocklist: Some(blocklist),
+            ..RuntimeSettingsUpdate::default()
+        })
+    }
+
+    /// Temporarily disable blocking for `minutes` minutes; returns the Unix
+    /// deadline.
+    pub fn temporary_disable_blocking(&self, minutes: u64) -> u64 {
+        self.blocklist.temporary_disable(minutes)
+    }
+
     /// Restore the persisted cache snapshot, when `cache.persist` is on.
     ///
     /// Called once at startup ([`DnsServer::bind`](crate::server::DnsServer::bind)
@@ -1095,10 +1113,13 @@ impl ServerControl {
                     timeout_ms = self.config.server.query_timeout_ms,
                     "query timed out"
                 );
-                self.stats.record(
+                self.stats.record_response(
                     crate::stats::QuerySource::Error,
                     ResponseCode::ServFail,
                     request.question().query_type(),
+                    peer,
+                    request.question().name(),
+                    transport,
                 );
                 Some(
                     ResponseBuilder::from_request(request, self.recursion_allowed(peer))

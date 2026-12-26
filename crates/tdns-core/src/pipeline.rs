@@ -70,6 +70,7 @@ pub async fn resolve(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::BADVERS).into_message(),
             QuerySource::Error,
         ));
@@ -88,6 +89,7 @@ pub async fn resolve(
                     control,
                     request,
                     peer,
+                    transport,
                     builder.rcode(ResponseCode::FormErr).into_message(),
                     QuerySource::Error,
                 ));
@@ -101,19 +103,20 @@ pub async fn resolve(
     // NOTIFY (RFC 1996) is a query-opcode message handled before the
     // "not implemented" reply for every other non-QUERY opcode.
     if request.op_code() == OpCode::Notify {
-        return Some(handle_notify(control, request, peer, builder));
+        return Some(handle_notify(control, request, peer, transport, builder));
     }
     // Dynamic updates (RFC 2136): the zone section is RequestView's single
     // question, the prerequisite and update sections are the message's answer
     // and authority sections.
     if request.op_code() == OpCode::Update {
-        return Some(handle_update(control, request, peer, builder));
+        return Some(handle_update(control, request, peer, transport, builder));
     }
     if request.op_code() != OpCode::Query {
         return Some(finish(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::NotImp).into_message(),
             QuerySource::Error,
         ));
@@ -125,6 +128,7 @@ pub async fn resolve(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         ));
@@ -136,6 +140,7 @@ pub async fn resolve(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         ));
@@ -147,6 +152,7 @@ pub async fn resolve(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         ));
@@ -168,6 +174,7 @@ pub async fn resolve(
                         control,
                         request,
                         peer,
+                        transport,
                         builder.rcode(ResponseCode::Refused).into_message(),
                         QuerySource::Refused,
                     ),
@@ -176,10 +183,10 @@ pub async fn resolve(
         }
     }
 
-    let message = match builtin(control, request, peer, builder) {
+    let message = match builtin(control, request, peer, transport, builder) {
         BuiltinOutcome::Answered(response) => response,
         BuiltinOutcome::NotHandled(builder) => {
-            resolve_after_builtin(control, request, peer, &info, builder).await
+            resolve_after_builtin(control, request, peer, transport, &info, builder).await
         }
     };
     app_post(control, &info, message)
@@ -189,6 +196,7 @@ async fn resolve_after_builtin(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    transport: Transport,
     info: &RequestInfo,
     builder: ResponseBuilder,
 ) -> Message {
@@ -209,7 +217,14 @@ async fn resolve_after_builtin(
     };
     if let Some(matched) = matched {
         let response = blocked(control, request, builder, &matched);
-        return finish(control, request, peer, response, QuerySource::Blocked);
+        return finish(
+            control,
+            request,
+            peer,
+            transport,
+            response,
+            QuerySource::Blocked,
+        );
     }
 
     if let Some(answer) = control.zones().query(&qname, qtype, request.dnssec_ok()) {
@@ -220,6 +235,7 @@ async fn resolve_after_builtin(
                 control,
                 request,
                 peer,
+                transport,
                 builder.rcode(ResponseCode::Refused).into_message(),
                 QuerySource::Refused,
             );
@@ -261,6 +277,7 @@ async fn resolve_after_builtin(
             control,
             request,
             peer,
+            transport,
             builder.into_message(),
             QuerySource::Authoritative,
         );
@@ -277,6 +294,7 @@ async fn resolve_after_builtin(
             control,
             request,
             peer,
+            transport,
             from_records(
                 request,
                 builder.authoritative(app_answer.authoritative),
@@ -296,6 +314,7 @@ async fn resolve_after_builtin(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         );
@@ -321,6 +340,7 @@ async fn resolve_after_builtin(
                         control,
                         request,
                         peer,
+                        transport,
                         builder.rcode(ResponseCode::ServFail).into_message(),
                         QuerySource::Error,
                     );
@@ -331,6 +351,7 @@ async fn resolve_after_builtin(
                         control,
                         request,
                         peer,
+                        transport,
                         builder.rcode(ResponseCode::ServFail).into_message(),
                         QuerySource::Error,
                     );
@@ -362,7 +383,14 @@ async fn resolve_after_builtin(
                             upstream.additionals,
                             security,
                         );
-                        return finish(control, request, peer, message, QuerySource::Recursor);
+                        return finish(
+                            control,
+                            request,
+                            peer,
+                            transport,
+                            message,
+                            QuerySource::Recursor,
+                        );
                     }
                     Err(error) => {
                         warn!(%error, qname = %qname, "stub zone resolution failed");
@@ -370,6 +398,7 @@ async fn resolve_after_builtin(
                             control,
                             request,
                             peer,
+                            transport,
                             builder.rcode(ResponseCode::ServFail).into_message(),
                             QuerySource::Error,
                         );
@@ -453,7 +482,14 @@ async fn resolve_after_builtin(
                             upstream.additionals,
                             SecurityStatus::Insecure,
                         );
-                        return finish(control, request, peer, message, QuerySource::Forwarder);
+                        return finish(
+                            control,
+                            request,
+                            peer,
+                            transport,
+                            message,
+                            QuerySource::Forwarder,
+                        );
                     }
                     Err(error) => {
                         warn!(%error, qname = %qname, "forwarder zone resolution failed");
@@ -461,6 +497,7 @@ async fn resolve_after_builtin(
                             control,
                             request,
                             peer,
+                            transport,
                             builder.rcode(ResponseCode::ServFail).into_message(),
                             QuerySource::Error,
                         );
@@ -484,14 +521,28 @@ async fn resolve_after_builtin(
             cached.additionals,
             security,
         );
-        return finish(control, request, peer, message, QuerySource::Cache);
+        return finish(
+            control,
+            request,
+            peer,
+            transport,
+            message,
+            QuerySource::Cache,
+        );
     }
 
     // Expired entry still inside the serve-stale window: try a singleflight
     // refresh and serve the stale answer if it does not arrive in time.
     if let Some(stale) = control.cache().get_stale(&key).await {
         let message = serve_stale(control, request, builder, &key, stale).await;
-        return finish(control, request, peer, message, QuerySource::Cache);
+        return finish(
+            control,
+            request,
+            peer,
+            transport,
+            message,
+            QuerySource::Cache,
+        );
     }
 
     let forwarder = control.forwarder();
@@ -514,7 +565,7 @@ async fn resolve_after_builtin(
                 upstream.additionals,
                 security,
             );
-            finish(control, request, peer, message, source)
+            finish(control, request, peer, transport, message, source)
         }
         Err(error) => {
             warn!(%error, qname = %qname, "upstream resolution failed");
@@ -522,6 +573,7 @@ async fn resolve_after_builtin(
                 control,
                 request,
                 peer,
+                transport,
                 builder.rcode(ResponseCode::ServFail).into_message(),
                 QuerySource::Error,
             )
@@ -539,6 +591,7 @@ fn handle_notify(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    transport: Transport,
     builder: ResponseBuilder,
 ) -> Message {
     // TSIG, when present, must verify against a configured key. This is
@@ -568,6 +621,7 @@ fn handle_notify(
                 control,
                 request,
                 peer,
+                transport,
                 builder.rcode(ResponseCode::Refused).into_message(),
                 QuerySource::Refused,
             );
@@ -580,6 +634,7 @@ fn handle_notify(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         );
@@ -596,6 +651,7 @@ fn handle_notify(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::Refused).into_message(),
             QuerySource::Refused,
         );
@@ -614,6 +670,7 @@ fn handle_notify(
             control,
             request,
             peer,
+            transport,
             builder
                 .authoritative(true)
                 .rcode(ResponseCode::NoError)
@@ -626,6 +683,7 @@ fn handle_notify(
         control,
         request,
         peer,
+        transport,
         builder
             .authoritative(true)
             .rcode(ResponseCode::NoError)
@@ -653,27 +711,76 @@ fn handle_update(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    transport: Transport,
     builder: ResponseBuilder,
 ) -> Message {
     let message = request.message();
     if message.queries.len() != 1 {
-        return update_response(control, request, peer, builder, ResponseCode::FormErr, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::FormErr,
+            None,
+        );
     }
     let Some(zone_query) = message.queries.first() else {
-        return update_response(control, request, peer, builder, ResponseCode::FormErr, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::FormErr,
+            None,
+        );
     };
     if zone_query.query_type() != RecordType::SOA {
-        return update_response(control, request, peer, builder, ResponseCode::FormErr, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::FormErr,
+            None,
+        );
     }
     if zone_query.query_class() != DNSClass::IN {
-        return update_response(control, request, peer, builder, ResponseCode::NotAuth, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::NotAuth,
+            None,
+        );
     }
     let origin = zone_query.name().canonical();
     let Some(zone) = control.zones().find_zone(&origin) else {
-        return update_response(control, request, peer, builder, ResponseCode::NotAuth, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::NotAuth,
+            None,
+        );
     };
     if !zone.kind().is_primary() {
-        return update_response(control, request, peer, builder, ResponseCode::Refused, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::Refused,
+            None,
+        );
     }
 
     // Authorization comes before prerequisite evaluation so an unauthorized
@@ -684,11 +791,19 @@ fn handle_update(
         match authorize_update_tsig(control, &zone, message) {
             Ok(auth) => Some(auth),
             Err(rcode) => {
-                return update_response(control, request, peer, builder, rcode, None);
+                return update_response(control, request, peer, transport, builder, rcode, None);
             }
         }
     } else {
-        return update_response(control, request, peer, builder, ResponseCode::Refused, None);
+        return update_response(
+            control,
+            request,
+            peer,
+            transport,
+            builder,
+            ResponseCode::Refused,
+            None,
+        );
     };
 
     match control
@@ -699,6 +814,7 @@ fn handle_update(
             control,
             request,
             peer,
+            transport,
             builder,
             ResponseCode::NoError,
             tsig_auth,
@@ -711,7 +827,15 @@ fn handle_update(
                 detail = %error.detail,
                 "dynamic update failed"
             );
-            update_response(control, request, peer, builder, error.rcode, tsig_auth)
+            update_response(
+                control,
+                request,
+                peer,
+                transport,
+                builder,
+                error.rcode,
+                tsig_auth,
+            )
         }
     }
 }
@@ -752,6 +876,7 @@ fn update_response(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    transport: Transport,
     builder: ResponseBuilder,
     rcode: ResponseCode,
     tsig_auth: Option<(Arc<TsigKey>, Vec<u8>)>,
@@ -774,7 +899,7 @@ fn update_response(
         ResponseCode::Refused => QuerySource::Refused,
         _ => QuerySource::Error,
     };
-    finish(control, request, peer, response, source)
+    finish(control, request, peer, transport, response, source)
 }
 
 /// Resolve through the configured upstream (forwarder first, then recursor),
@@ -991,6 +1116,7 @@ fn builtin(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    transport: Transport,
     builder: ResponseBuilder,
 ) -> BuiltinOutcome {
     let original = request.question().name();
@@ -1022,6 +1148,7 @@ fn builtin(
             control,
             request,
             peer,
+            transport,
             builder.into_message(),
             QuerySource::Authoritative,
         ));
@@ -1033,6 +1160,7 @@ fn builtin(
             control,
             request,
             peer,
+            transport,
             builder.rcode(ResponseCode::NXDomain).into_message(),
             QuerySource::Authoritative,
         ));
@@ -1092,13 +1220,17 @@ fn finish(
     control: &ServerControl,
     request: &RequestView<'_>,
     peer: IpAddr,
+    transport: Transport,
     message: Message,
     source: QuerySource,
 ) -> Message {
-    control.stats().record(
+    control.stats().record_response(
         source,
         message.metadata.response_code,
         request.question().query_type(),
+        peer,
+        request.question().name(),
+        transport,
     );
     if control.config().logging.query_log {
         tracing::info!(
