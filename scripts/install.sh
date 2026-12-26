@@ -271,6 +271,25 @@ else
     warn "systemctl not found; skipping systemd unit installation"
 fi
 
+# Warn when another resolver already owns port 53: starting tdns would fail
+# with "cannot bind 0.0.0.0:53: Address already in use".
+check_port_53() {
+    listeners=""
+    if command -v ss >/dev/null 2>&1; then
+        listeners=$(ss -lntup 2>/dev/null | grep -E '[[:space:]](\[?[^[:space:]]*\]?):53[[:space:]]' | grep -v '"tdns"' || true)
+    elif command -v netstat >/dev/null 2>&1; then
+        listeners=$(netstat -lntup 2>/dev/null | grep -E '[:.]53[[:space:]]' | grep -v 'tdns' || true)
+    fi
+    if [ -n "$listeners" ]; then
+        warn "something is already listening on port 53:"
+        printf '%s\n' "$listeners" >&2
+        warn "starting tdns will fail until you stop it or free port 53"
+        warn "common cause: systemd-resolved; set DNSStubListener=no in /etc/systemd/resolved.conf and run: systemctl restart systemd-resolved"
+        warn "or change server.listen in $CONFIG_DIR/tdns.toml to another address"
+    fi
+}
+check_port_53
+
 info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
 info "configuration: $CONFIG_DIR/tdns.toml"
 info "start with: systemctl enable --now tdns"

@@ -76,6 +76,13 @@ Then run `sudo systemctl restart tdns` and allow tcp/5380 in the firewall if
 one is active. If no admin password was configured, the generated password is
 printed in the startup logs.
 
+If `systemctl status tdns` shows `cannot bind 0.0.0.0:53: Address already in
+use`, another resolver owns port 53 (often the `systemd-resolved` stub
+listener). Stop it or set `DNSStubListener=no` in
+`/etc/systemd/resolved.conf`, then restart `systemd-resolved` and `tdns`. See
+[OPERATIONS.md](OPERATIONS.md#port-53-already-in-use). The installer also warns
+about port 53 listeners it finds.
+
 ### Uninstall
 
 `scripts/uninstall.sh` removes what the installer added: stops and disables the

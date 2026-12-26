@@ -15,6 +15,11 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `scripts/install.sh` checks port 53 after installing and warns, with the
+  `systemd-resolved` fix, when another process already listens there.
+- `docs/OPERATIONS.md`: the port 53 troubleshooting section now gives the exact
+  commands to disable the `systemd-resolved` stub listener and notes that the
+  host must keep a resolver after it is off.
 - `scripts/install.sh` now explains that the default web console address
   `127.0.0.1:5380` is loopback only and prints how to reach it from the LAN;
   `API_LISTEN` (for example `API_LISTEN=0.0.0.0:5380`) sets the address written

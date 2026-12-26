@@ -504,9 +504,20 @@ sudo ss -lntup | grep ':53 '
 
 Common culprits are `systemd-resolved` (stub listener on 127.0.0.53),
 `dnsmasq`, `unbound`, or Docker with another DNS container. Either stop the
-other resolver or disable the systemd-resolved stub listener
-(`DNSStubListener=no` in `/etc/systemd/resolved.conf`, then
-`systemctl restart systemd-resolved`), or bind tdns to specific addresses.
+other resolver or disable the systemd-resolved stub listener:
+
+```sh
+sudo sed -i 's/^#\?DNSStubListener=.*/DNSStubListener=no/' /etc/systemd/resolved.conf
+sudo systemctl restart systemd-resolved
+sudo systemctl reset-failed tdns
+sudo systemctl start tdns
+```
+
+If the file has no `DNSStubListener=` line yet, add it under `[Resolve]`.
+After the stub listener is off, the host loses the 127.0.0.53 resolver; point
+`/etc/resolv.conf` at `127.0.0.1` (tdns) or keep another resolver on the LAN.
+Instead of changing the host resolver, you can bind tdns to another address
+or port with `server.listen` in `/etc/tdns/tdns.toml`.
 
 ### Permission denied binding port 53
 
