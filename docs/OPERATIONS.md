@@ -284,8 +284,16 @@ allow_signup_only_for_mapped_users = true
 The image supports `linux/amd64` and `linux/arm64`, runs as uid/gid `10001` and
 exposes 53/udp, 53/tcp and 5380/tcp.
 
+Releases are tagged automatically: when a push to `master` changes the
+`[workspace.package]` version in `Cargo.toml`, the `Tag release` workflow
+(`.github/workflows/tag.yml`) creates the matching annotated `v<version>` tag
+if it is missing and starts the `Release` workflow for that tag. If the tag
+already exists, the workflow does nothing, so merging other commits never
+re-tags an old version. To release, bump the version, update `CHANGELOG.md` and
+merge to `master`; no manual `git tag` or `git push --tags` is needed.
+
 Images are published to GHCR by the release workflow (`ghcr.io/gabryca/dnsserverrust`,
-tagged `latest` and with the git tag, e.g. `v0.6.0`). A Docker Hub mirror is optional:
+tagged `latest` and with the git tag, e.g. `v0.6.1`). A Docker Hub mirror is optional:
 set the repository variable `DOCKERHUB_ENABLED=true` and the `DOCKERHUB_TOKEN` secret
 (`DOCKERHUB_USERNAME` defaults to `anonymousgca`) to also push
 `docker.io/<user>/dnsserverrust` on every release. Locally, an uncommitted
@@ -419,11 +427,11 @@ different liveness check.
 
 ```sh
 # Upgrade to a specific release (configuration is preserved)
-sudo VERSION=v0.6.0 sh install.sh
+sudo VERSION=v0.6.1 sh install.sh
 sudo systemctl restart tdns
 
 # Roll back
-sudo VERSION=v0.6.0 sh install.sh
+sudo VERSION=v0.6.1 sh install.sh
 sudo systemctl restart tdns
 ```
 
@@ -446,7 +454,7 @@ docker compose up -d
 ```
 
 Roll back by pinning an older tag in `docker-compose.yml` (or `docker run`),
-for example `ghcr.io/gabryca/dnsserverrust:0.6.0`, and running
+for example `ghcr.io/gabryca/dnsserverrust:0.6.1`, and running
 `docker compose up -d` again. The `tdns-data` volume is untouched.
 
 ### Manual backup/restore

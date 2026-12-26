@@ -3,6 +3,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Started by tag.yml (or manually): dispatch against a tag ref, e.g.
+  # gh workflow run release.yml --ref v0.6.1
+  workflow_dispatch:
 
 permissions:
   contents: read

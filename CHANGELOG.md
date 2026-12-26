@@ -6,6 +6,15 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-26
+
+### Added
+
+- Automatic release tagging: `.github/workflows/tag.yml` reads the workspace
+  version from `Cargo.toml` on every push to `master` and, when the `v<version>`
+  tag does not exist yet, creates it and starts the Release workflow for it.
+  The Release workflow also accepts manual runs (`workflow_dispatch`).
+
 ### Fixed
 
 - Docker image build: the dependency-cache layer now copies the manifests and
@@ -660,7 +669,8 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.1
 [0.6.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.0
 [0.5.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.5.0
 [0.4.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.4.0
