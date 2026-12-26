@@ -48,7 +48,10 @@ What it does:
 4. Installs `/usr/local/bin/tdns`.
 5. Creates the `tdns` system user/group (idempotent) and the directories
    `/etc/tdns` (with `zones/`) and `/var/log/tdns`.
-6. Writes a sample `/etc/tdns/tdns.toml` **only if it does not exist**.
+6. Writes a sample `/etc/tdns/tdns.toml` **only if it does not exist**. The
+   sample `[api] listen` defaults to `127.0.0.1:5380`; set
+   `API_LISTEN=0.0.0.0:5380` on the first install to write a LAN address
+   instead.
 7. Installs `packaging/systemd/tdns.service` and runs `systemctl daemon-reload`.
 
 Start it and check the result:
@@ -60,8 +63,34 @@ journalctl -u tdns -n 50 --no-pager
 tdns healthcheck --url http://127.0.0.1:5380/health
 ```
 
-The web console/API is at <http://127.0.0.1:5380> by default. If no admin
-password was configured, the generated password is printed in the startup logs.
+The web console/API is at <http://127.0.0.1:5380> by default. It listens on
+loopback only, so another device on the LAN gets `connection refused` until you
+change `[api] listen` in `/etc/tdns/tdns.toml`:
+
+```toml
+[api]
+listen = "0.0.0.0:5380"
+```
+
+Then run `sudo systemctl restart tdns` and allow tcp/5380 in the firewall if
+one is active. If no admin password was configured, the generated password is
+printed in the startup logs.
+
+### Uninstall
+
+`scripts/uninstall.sh` removes what the installer added: stops and disables the
+systemd unit, deletes `/usr/local/bin/tdns`, `/etc/tdns` (configuration, auth
+state, zones), `/var/log/tdns`, and the `tdns` user and group.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/master/scripts/uninstall.sh
+less uninstall.sh
+sudo sh uninstall.sh
+```
+
+Pass `--keep-config` to remove only the service and the binary and keep
+`/etc/tdns`, `/var/log/tdns` and the `tdns` user. Run it before a clean
+reinstall when you want a fresh sample configuration.
 
 Prerequisites: `curl` or `wget`, `tar`, `sha256sum` (coreutils), `passwd`
 (`useradd`/`groupadd`) and systemd.

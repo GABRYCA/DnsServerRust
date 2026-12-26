@@ -243,6 +243,7 @@ crates/               Rust crates (see above)
 docs/                 architecture, compatibility, install, operations, upstream sync
 packaging/systemd/    hardened systemd unit
 scripts/install.sh    Ubuntu/Debian installer
+scripts/uninstall.sh  Ubuntu/Debian uninstaller
 Dockerfile            multi-arch container image
 upstream.lock.json    tracked Technitium upstream revision
 .upstream/            local C# reference checkout (git-ignored, never committed)

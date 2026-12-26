@@ -520,8 +520,14 @@ other resolver or disable the systemd-resolved stub listener
 
 ### API unreachable (connection refused)
 
-- On a host install the API binds `127.0.0.1:5380` by default; connect from the
-  same machine or change `api.listen`.
+- On a host install the API binds `127.0.0.1:5380` by default, so other
+  devices on the LAN get `connection refused`. Test on the server with
+  `curl http://127.0.0.1:5380/health`, then set `api.listen = "0.0.0.0:5380"`,
+  restart `tdns` and open tcp/5380 in the firewall if one is active. Keep it on
+  loopback behind a reverse proxy when possible.
+- Check that the service runs: `systemctl status tdns` and
+  `journalctl -u tdns -n 50 --no-pager`. A startup failure (for example port 53
+  already taken) also causes `connection refused`.
 - In Docker, keep `api.listen = "0.0.0.0:5380"` and publish 5380.
 - Check `api.enabled = true` and the firewall.
 

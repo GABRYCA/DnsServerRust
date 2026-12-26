@@ -4,6 +4,10 @@
 # Usage:
 #   sudo sh install.sh                  # latest release
 #   sudo VERSION=v0.6.2 sh install.sh    # specific release
+#   sudo API_LISTEN=0.0.0.0:5380 sh install.sh  # web console on all interfaces
+#
+# API_LISTEN sets the [api] listen address written to a new sample config.
+# It defaults to 127.0.0.1:5380 (loopback only).
 #
 # The script downloads the release archive for this machine's architecture,
 # verifies its SHA-256 checksum when the release publishes one, installs the
@@ -193,9 +197,16 @@ install -d -m 0750 -o tdns -g tdns "$LOG_DIR"
 
 # --- Sample configuration (never overwrite) --------------------------------
 
+API_LISTEN="${API_LISTEN:-127.0.0.1:5380}"
+case "$API_LISTEN" in
+    *[[:space:]\"\'\\#]*) die "invalid API_LISTEN '$API_LISTEN' (expected IP:port)" ;;
+esac
+printf '%s' "$API_LISTEN" | grep -Eq '^([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}$' ||
+    die "invalid API_LISTEN '$API_LISTEN' (expected for example 127.0.0.1:5380 or 0.0.0.0:5380)"
+
 if [ ! -e "$CONFIG_DIR/tdns.toml" ]; then
     info "writing sample $CONFIG_DIR/tdns.toml"
-    cat > "$CONFIG_DIR/tdns.toml" <<'EOF'
+    cat > "$CONFIG_DIR/tdns.toml" <<EOF
 # tdns configuration (TechnitiumDNSRust).
 # Precedence: built-in defaults < this file < TDNS_* environment variables.
 # Full reference: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/OPERATIONS.md
@@ -216,7 +227,8 @@ mode = "allowOnlyForPrivateNetworks"
 [api]
 enabled = true
 # Keep the API on loopback unless it sits behind a reverse proxy or firewall.
-listen = "127.0.0.1:5380"
+# Use "0.0.0.0:5380" to reach the console from other devices on the LAN.
+listen = "$API_LISTEN"
 auth_file = "/etc/tdns/auth.json"
 
 [zones]
@@ -262,4 +274,14 @@ fi
 info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
 info "configuration: $CONFIG_DIR/tdns.toml"
 info "start with: systemctl enable --now tdns"
-info "web console: http://127.0.0.1:5380"
+case "$API_LISTEN" in
+    127.*:* | \[::1\]:* | localhost:*)
+        info "web console: http://$API_LISTEN (loopback only)"
+        info "to open it from another device, set [api] listen = \"0.0.0.0:5380\" in $CONFIG_DIR/tdns.toml and restart tdns"
+        ;;
+    *)
+        info "web console: http://$API_LISTEN"
+        info "the console is reachable on this address; allow port 5380 in the firewall if needed"
+        ;;
+esac
+info "if it does not answer: systemctl status tdns; journalctl -u tdns -n 50 --no-pager"

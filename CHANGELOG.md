@@ -6,8 +6,19 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/uninstall.sh` removes an installed `tdns`: it stops and disables the
+  systemd unit, deletes the binary, the unit file, `/etc/tdns` (configuration,
+  auth state, zones), `/var/log/tdns` and the `tdns` user and group.
+  `--keep-config` removes only the service and the binary.
+
 ### Fixed
 
+- `scripts/install.sh` now explains that the default web console address
+  `127.0.0.1:5380` is loopback only and prints how to reach it from the LAN;
+  `API_LISTEN` (for example `API_LISTEN=0.0.0.0:5380`) sets the address written
+  to a new sample configuration.
 - `scripts/install.sh` no longer overwrites the release tag: it read
   `/etc/os-release` in the same shell, which sets `VERSION` (for example
   `24.04.5 LTS`), so a plain `sudo sh install.sh` built a broken download URL
