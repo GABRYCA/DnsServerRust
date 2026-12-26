@@ -1315,51 +1315,45 @@ mod tests {
         }
     }
 
+    /// Mock server that plays the root, TLD and authoritative roles on one
+    /// socket. macOS only configures 127.0.0.1 on the loopback interface, so
+    /// binding 127.0.0.2/3/4 fails there with EADDRNOTAVAIL. Delegation glue
+    /// points back at the same socket and the handler picks the role from the
+    /// question: `test.`/`example.test.` NS queries get referrals, everything
+    /// else goes to `authority`.
     async fn hierarchy(
         authority: impl Fn(&Message) -> Option<Message> + Send + Sync + 'static,
     ) -> Hierarchy {
-        // One shared port on distinct loopback addresses, so delegation glue
-        // (which only carries an IP) can reach the right mock server.
-        let auth_socket = UdpSocket::bind("127.0.0.4:0").await.unwrap();
-        let port = auth_socket.local_addr().unwrap().port();
-        let tld_socket = UdpSocket::bind(("127.0.0.3", port)).await.unwrap();
-        let root_socket = UdpSocket::bind(("127.0.0.2", port)).await.unwrap();
-        let auth_address = auth_socket.local_addr().unwrap();
-        let tld_address = tld_socket.local_addr().unwrap();
-        let root_address = root_socket.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
 
-        let auth_task = serve(auth_socket, Arc::new(authority)).await;
-        let tld_task = serve(
-            tld_socket,
+        let task = serve(
+            socket,
             Arc::new(move |q: &Message| {
-                Some(referral(
-                    q,
-                    &name("example.test."),
-                    &name("ns.example.test."),
-                    auth_address.ip(),
-                ))
-            }),
-        )
-        .await;
-        let root_task = serve(
-            root_socket,
-            Arc::new(move |q: &Message| {
-                Some(referral(
-                    q,
-                    &name("test."),
-                    &name("ns.test."),
-                    tld_address.ip(),
-                ))
+                let question = q.queries.first()?;
+                let qname = question.name().canonical();
+                let qtype = question.query_type();
+                if qtype == RecordType::NS && qname == name("test.") {
+                    return Some(referral(q, &name("test."), &name("ns.test."), address.ip()));
+                }
+                if qtype == RecordType::NS && qname == name("example.test.") {
+                    return Some(referral(
+                        q,
+                        &name("example.test."),
+                        &name("ns.example.test."),
+                        address.ip(),
+                    ));
+                }
+                authority(q)
             }),
         )
         .await;
 
         let recursor =
-            Recursor::from_servers(vec![root_address], Duration::from_millis(500), 0, false)
-                .unwrap();
+            Recursor::from_servers(vec![address], Duration::from_millis(500), 0, false).unwrap();
         Hierarchy {
             recursor,
-            tasks: vec![auth_task, tld_task, root_task],
+            tasks: vec![task],
         }
     }
 
@@ -1550,61 +1544,37 @@ mod tests {
         type Seen = Arc<std::sync::Mutex<Vec<(Name, RecordType)>>>;
         let seen: Seen = Arc::default();
 
-        let auth_socket = UdpSocket::bind("127.0.0.4:0").await.unwrap();
-        let port = auth_socket.local_addr().unwrap().port();
-        let tld_socket = UdpSocket::bind(("127.0.0.3", port)).await.unwrap();
-        let root_socket = UdpSocket::bind(("127.0.0.2", port)).await.unwrap();
-        let auth_address = auth_socket.local_addr().unwrap();
-        let tld_address = tld_socket.local_addr().unwrap();
-        let root_address = root_socket.local_addr().unwrap();
+        // Same single-socket mock hierarchy as `hierarchy`, recording every
+        // question that arrives.
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
 
-        let record = |seen: Seen, q: &Message| {
-            seen.lock()
-                .unwrap()
-                .push((q.queries[0].name().canonical(), q.queries[0].query_type()));
-        };
-
-        let root_seen = Arc::clone(&seen);
-        let root_task = serve(
-            root_socket,
+        let task_seen = Arc::clone(&seen);
+        let task = serve(
+            socket,
             Arc::new(move |q: &Message| {
-                record(Arc::clone(&root_seen), q);
-                Some(referral(
-                    q,
-                    &name("test."),
-                    &name("ns.test."),
-                    tld_address.ip(),
-                ))
-            }),
-        )
-        .await;
-        let tld_seen = Arc::clone(&seen);
-        let tld_task = serve(
-            tld_socket,
-            Arc::new(move |q: &Message| {
-                record(Arc::clone(&tld_seen), q);
-                Some(referral(
-                    q,
-                    &name("example.test."),
-                    &name("ns.example.test."),
-                    auth_address.ip(),
-                ))
-            }),
-        )
-        .await;
-        let auth_seen = Arc::clone(&seen);
-        let auth_task = serve(
-            auth_socket,
-            Arc::new(move |q: &Message| {
-                record(Arc::clone(&auth_seen), q);
+                let question = q.queries.first()?;
+                let qname = question.name().canonical();
+                let qtype = question.query_type();
+                task_seen.lock().unwrap().push((qname.clone(), qtype));
+                if qtype == RecordType::NS && qname == name("test.") {
+                    return Some(referral(q, &name("test."), &name("ns.test."), address.ip()));
+                }
+                if qtype == RecordType::NS && qname == name("example.test.") {
+                    return Some(referral(
+                        q,
+                        &name("example.test."),
+                        &name("ns.example.test."),
+                        address.ip(),
+                    ));
+                }
                 Some(answer_a(q, &name("www.example.test."), "192.0.2.7"))
             }),
         )
         .await;
 
         let recursor =
-            Recursor::from_servers(vec![root_address], Duration::from_millis(1000), 0, false)
-                .unwrap();
+            Recursor::from_servers(vec![address], Duration::from_millis(1000), 0, false).unwrap();
         let response = recursor
             .resolve(&query("www.example.test.", RecordType::A))
             .await
@@ -1621,9 +1591,7 @@ mod tests {
             ],
             "intermediate queries must only ask for the next label"
         );
-        root_task.abort();
-        tld_task.abort();
-        auth_task.abort();
+        task.abort();
     }
 
     #[tokio::test]

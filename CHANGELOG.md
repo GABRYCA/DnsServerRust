@@ -30,6 +30,10 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   binary runs before it changes the systemd unit.
 - Automatic releases self-heal: a failed, cancelled or incomplete release is
   retried by the next push to `master`.
+- Recursor mock-hierarchy tests no longer bind the loopback aliases
+  `127.0.0.2`–`127.0.0.4`, which macOS does not configure (this failed CI on
+  macOS with `EADDRNOTAVAIL`); the mock server now plays all three roles on
+  `127.0.0.1`.
 
 ## [0.6.1] - 2026-12-26
 
