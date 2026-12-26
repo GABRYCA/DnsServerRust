@@ -27,8 +27,15 @@ sudo sh install.sh
 Install a specific release instead of the latest:
 
 ```sh
-sudo VERSION=v0.6.1 sh install.sh
+sudo VERSION=v0.6.2 sh install.sh
 ```
+
+Release archives are built automatically by GitHub Actions. A push to `master`
+that changes the workspace version creates the `v<version>` tag and starts the
+Release workflow. The `Tag release` workflow also checks on every push that
+the release has both Linux archives (`x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`) and their `.sha256` files, and starts the release
+again if they are missing.
 
 What it does:
 

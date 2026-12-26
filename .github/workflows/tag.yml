@@ -5,8 +5,13 @@ name: Tag release
 # A push made with GITHUB_TOKEN does not trigger other workflows, so the
 # Release workflow is started explicitly with workflow_dispatch.
 #
-# To release: bump [workspace.package] version in Cargo.toml and merge to
-# master. If the tag already exists, this workflow does nothing.
+# It also self-heals: on every push to master, if the tag exists but its GitHub
+# Release is missing or does not have the Linux install assets yet (for
+# example because an earlier release run failed or was cancelled), the Release
+# workflow is dispatched again. If the release is complete, nothing happens.
+#
+# To release: bump [workspace.package] version in Cargo.toml and push to
+# master.
 
 on:
   push:
@@ -23,7 +28,7 @@ concurrency:
 
 jobs:
   tag:
-    name: Create tag if missing
+    name: Ensure tag and release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,20 +54,58 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
-      - name: Create tag and start release
+      - name: Create tag if missing
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists; nothing to do."
+            echo "Tag $TAG already exists."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "Release $TAG"
           git push origin "$TAG"
-          gh workflow run release.yml --ref "$TAG"
-          echo "Created $TAG and started the Release workflow."
+          echo "Created $TAG."
+      - name: Start release if assets are missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            "tdns-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "tdns-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256"
+            "tdns-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "tdns-${TAG}-aarch64-unknown-linux-gnu.tar.gz.sha256"
+          )
+
+          complete=0
+          if assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null); then
+            complete=1
+            for name in "${expected[@]}"; do
+              if ! grep -qxF "$name" <<< "$assets"; then
+                complete=0
+              fi
+            done
+          fi
+          if [ "$complete" -eq 1 ]; then
+            echo "Release $TAG already has all Linux install assets; nothing to do."
+            exit 0
+          fi
+
+          # Do not queue a second run when one is already queued or running.
+          active=$(gh api \
+            "repos/${REPO}/actions/workflows/release.yml/runs?branch=${TAG}&per_page=10" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [ "$active" -gt 0 ]; then
+            echo "A Release run for $TAG is already in progress; not dispatching another."
+            exit 0
+          fi
+
+          gh workflow run release.yml --repo "$REPO" --ref "$TAG"
+          echo "Dispatched the Release workflow for $TAG."

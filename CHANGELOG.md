@@ -6,6 +6,31 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-26
+
+### Changed
+
+- Release builds run the Linux ARM64 job on a native arm64 GitHub runner
+  (`ubuntu-24.04-arm`) instead of slow QEMU emulation, and build the macOS
+  Intel archive on an Intel runner (`macos-15-intel`), so releases finish
+  reliably.
+- The Release workflow publishes the artifacts that were built even when one
+  platform job fails or is cancelled by runner capacity, so the Ubuntu/Debian
+  installer assets are not blocked by an unrelated platform failure.
+- The Tag release workflow now checks on every push to `master` that the
+  release for the workspace version has the Linux install archives and their
+  SHA-256 files. If the release or assets are missing, it starts the Release
+  workflow again without queueing duplicates; otherwise it does nothing.
+
+### Fixed
+
+- `scripts/install.sh`: replaces the binary atomically (upgrades work while
+  the service is running), requires the exact
+  `tdns-<version>-<target>/tdns` archive entry, and verifies that the installed
+  binary runs before it changes the systemd unit.
+- Automatic releases self-heal: a failed, cancelled or incomplete release is
+  retried by the next push to `master`.
+
 ## [0.6.1] - 2026-12-26
 
 ### Added
@@ -669,7 +694,8 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.2
 [0.6.1]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.1
 [0.6.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.0
 [0.5.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.5.0

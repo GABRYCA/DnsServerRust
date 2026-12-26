@@ -287,10 +287,17 @@ exposes 53/udp, 53/tcp and 5380/tcp.
 Releases are tagged automatically: when a push to `master` changes the
 `[workspace.package]` version in `Cargo.toml`, the `Tag release` workflow
 (`.github/workflows/tag.yml`) creates the matching annotated `v<version>` tag
-if it is missing and starts the `Release` workflow for that tag. If the tag
-already exists, the workflow does nothing, so merging other commits never
+if it is missing and starts the `Release` workflow for that tag. On every push
+to `master` it also checks that the release has both Linux install archives
+and their `.sha256` files; if the release is missing or incomplete, it starts
+the Release workflow again (unless one is already queued or running). When the
+release is complete, the workflow does nothing, so merging other commits never
 re-tags an old version. To release, bump the version, update `CHANGELOG.md` and
-merge to `master`; no manual `git tag` or `git push --tags` is needed.
+merge to `master`; no manual `git tag` or `git push --tags` is needed. The
+Linux ARM64 archive is built on a native arm64 runner, and the macOS Intel
+archive on an Intel runner; if one platform fails, the Release workflow still
+publishes the artifacts that were built and the next push retries the missing
+ones.
 
 Images are published to GHCR by the release workflow (`ghcr.io/gabryca/dnsserverrust`,
 tagged `latest` and with the git tag, e.g. `v0.6.1`). A Docker Hub mirror is optional:
@@ -427,11 +434,11 @@ different liveness check.
 
 ```sh
 # Upgrade to a specific release (configuration is preserved)
-sudo VERSION=v0.6.1 sh install.sh
+sudo VERSION=v0.6.2 sh install.sh
 sudo systemctl restart tdns
 
 # Roll back
-sudo VERSION=v0.6.1 sh install.sh
+sudo VERSION=v0.6.2 sh install.sh
 sudo systemctl restart tdns
 ```
 

@@ -32,7 +32,9 @@ jobs:
             binary: tdns
             docker: linux/amd64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            # Native arm64 runner: building under QEMU on an x64 runner is far
+            # too slow (AWS-LC + Rust LTO) and frequently misses the timeout.
+            os: ubuntu-24.04-arm
             archive: tar.gz
             binary: tdns
             docker: linux/arm64
@@ -47,7 +49,8 @@ jobs:
             binary: tdns
             docker: ""
           - target: x86_64-apple-darwin
-            os: macos-latest
+            # Intel runner: macos-latest is arm64 and heavily queued/cancelled.
+            os: macos-15-intel
             archive: tar.gz
             binary: tdns
             docker: ""
@@ -64,8 +67,8 @@ jobs:
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@v1
-      - uses: docker/setup-qemu-action@v3
-        if: matrix.docker
+      # Both Linux targets build natively: amd64 on ubuntu-latest, arm64 on
+      # ubuntu-24.04-arm. No QEMU emulation is needed.
       - uses: docker/setup-buildx-action@v3
         if: matrix.docker
       - name: Build (native)
@@ -137,6 +140,11 @@ jobs:
   release:
     name: GitHub Release
     needs: build
+    # Publish whatever was built even if one platform failed or was cancelled
+    # by runner capacity, so the Linux install script still has its assets.
+    # The Tag release workflow re-dispatches this workflow on a later push when
+    # a platform asset is still missing.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -145,12 +153,18 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Require at least one artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! compgen -G "dist/*" > /dev/null; then
+            echo "::error::no release artifacts were produced"
+            exit 1
+          fi
+          ls -l dist
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.sha256
+          files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -158,6 +172,7 @@ jobs:
   docker:
     name: Docker image
     needs: [build, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:

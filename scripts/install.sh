@@ -3,7 +3,7 @@
 #
 # Usage:
 #   sudo sh install.sh                  # latest release
-#   sudo VERSION=v0.6.1 sh install.sh    # specific release
+#   sudo VERSION=v0.6.2 sh install.sh    # specific release
 #
 # The script downloads the release archive for this machine's architecture,
 # verifies its SHA-256 checksum when the release publishes one, installs the
@@ -29,6 +29,7 @@ command -v uname >/dev/null 2>&1 || die "uname not found"
 command -v tar >/dev/null 2>&1 || die "tar not found"
 command -v install >/dev/null 2>&1 || die "install not found"
 command -v mktemp >/dev/null 2>&1 || die "mktemp not found"
+command -v find >/dev/null 2>&1 || die "find not found"
 
 if [ -r /etc/os-release ]; then
     # shellcheck disable=SC1091
@@ -98,7 +99,8 @@ fi
 
 # --- Download and verify ----------------------------------------------------
 
-ARCHIVE="${BIN_NAME}-${VERSION}-${TARGET}.tar.gz"
+NAME="${BIN_NAME}-${VERSION}-${TARGET}"
+ARCHIVE="${NAME}.tar.gz"
 URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
 
 info "downloading $URL"
@@ -117,11 +119,20 @@ else
 fi
 
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
-BINARY=$(find "$TMP_DIR" -type f -name "$BIN_NAME" | head -n 1)
-[ -n "$BINARY" ] || die "archive $ARCHIVE does not contain $BIN_NAME"
+BINARY="$TMP_DIR/$NAME/$BIN_NAME"
+[ -f "$BINARY" ] || die "archive $ARCHIVE does not contain $NAME/$BIN_NAME"
 
+# Catch a binary that does not run on this system (for example, glibc too old)
+# before replacing the installed binary or changing any service configuration.
+if ! "$BINARY" version >/dev/null 2>&1; then
+    die "$ARCHIVE cannot run on this system (is glibc 2.36+ installed?)"
+fi
+
+# Replace atomically so upgrading while the service is running does not fail
+# with "Text file busy" and never leaves a half-written binary behind.
 install -d -m 0755 "$PREFIX/bin"
-install -m 0755 "$BINARY" "$PREFIX/bin/$BIN_NAME"
+install -m 0755 "$BINARY" "$PREFIX/bin/.$BIN_NAME.new"
+mv -f "$PREFIX/bin/.$BIN_NAME.new" "$PREFIX/bin/$BIN_NAME"
 
 # --- User, group and directories --------------------------------------------
 
