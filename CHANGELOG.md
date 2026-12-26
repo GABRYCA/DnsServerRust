@@ -101,16 +101,49 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the compat error envelope. Zone creation handles Primary, Secondary,
   Stub and Forwarder zones (literal IPs become reverse zones, subnets are
   rejected), records handle A/AAAA/NS/CNAME/PTR/MX/TXT/SRV and APP types
-  with suffixed TTLs and overwrite, and `totalClients` is currently always
-  0. `/api/cache/flush` keeps native Bearer-only POST behaviour (compat
-  GET/form/`token` requires Cache DELETE; native POST requires Cache
-  MODIFY), and `/api/status` answers without a token with the public fields
-  while a valid token gets the native summary. Partial subset of upstream's
-  roughly 139 endpoints: settings, DHCP, admin/user management
-  (`createToken`, ...), logs, DNSSEC management, zone
+  with suffixed TTLs and overwrite. `/api/cache/flush` keeps native
+  Bearer-only POST behaviour (compat GET/form/`token` requires Cache DELETE;
+  native POST requires Cache MODIFY), and `/api/status` answers without a
+  token with the public fields while a valid token gets the native summary.
+  Partial subset of upstream's roughly 139 endpoints: DHCP, admin/user
+  management (`createToken`, ...), DNSSEC management, zone
   options/import/clone/convert, other record types (CAA, DS, ...), TXT
   `characterStringsBase64`/`splitText`, the `ptr` parameter and IP-subnet
-  reverse zones are not implemented.
+  reverse zones are not implemented (the dashboard/stats, settings,
+  query-log and allow/block override compat routes are listed below).
+- Technitium-compatible dashboard and management routes plus the rebuilt web
+  console. New compat routes (Technitium envelope, token parameter or
+  Bearer, RBAC sections, read-only secondary guard):
+  `/api/dashboard/stats/get` (per-range counters, main chart series,
+  response/query-type/protocol doughnut charts plus top clients/domains/
+  blocked domains for `lastHour|lastDay|lastWeek|lastMonth|lastYear|custom`
+  with `start`/`end`), `/api/dashboard/stats/getTop` (`TopClients`,
+  `TopDomains`, `TopBlockedDomains`, `limit` clamped to 1..=1000,
+  `onlyRateLimitedClients`), `/api/settings/get`, `/api/settings/set`
+  (`enableBlocking` only), `/api/settings/temporaryDisableBlocking`
+  (`minutes` 0..=525600), `/api/logs/query` (filters for client,
+  protocol, response type, rcode, qname exact or `*` wildcard, qtype,
+  qclass, time range; pagination like upstream), and
+  `/api/allowed/add|delete` + `/api/blocked/add|delete` for suffix-matched
+  manual overrides. The stats engine now keeps minute/hour/day/month
+  history (persisted with `server.stats_file`), dropped and unique-client
+  counters (`dropped_queries`/`total_clients` in `/api/dashboard/stats`,
+  `/api/status`, `/metrics` and compat metrics), top-domain/top-client
+  tracking and an in-memory ring of the last 1000 answered/dropped queries
+  (newest first, not persisted). Manual allow/block overrides take
+  precedence over loaded rules (block beats allow at the same suffix) and
+  the temporary-disable deadline suppresses blocking until it expires. The
+  embedded console is rebuilt as a tabbed SPA (Dashboard, Zones, Security,
+  Server) whose Dashboard matches upstream's layout: range selector with
+  custom datetime range, 11 stat tiles with percentages, main line chart
+  and three doughnut charts drawn by a self-hosted inline canvas renderer
+  with hover tooltips and legend toggles persisted in `localStorage`, zone
+  stats, Top Clients / Top Domains / Top Blocked Domains tables with row
+  menus, More top-stats modal, Query Logs modal, DNS Client modal and the
+  Blocking dropdown including temporary disable. Gap: Top Clients
+  reverse-DNS `domain` is only filled for loopback (`localhost`), query
+  logs have empty `answer` text, and the other upstream tabs are not
+  rebuilt as full pages.
 - Windows service support (`tdns service ...`): `install` registers the
   binary with the Service Control Manager (elevated prompt required;
   `--config` is validated and stored as an absolute path, start type `auto`
@@ -125,9 +158,12 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   upstream WinForms tray companion is not ported yet.
 - Stats and cache persistence across restarts. `server.stats_file` (or
   `TDNS_STATS_FILE`) stores the lifetime query counters, per-rcode, per-source
-  and per-qtype breakdowns, the QPS ring and the uptime origin in a JSON file
-  that is reloaded at startup, so dashboard stats and Prometheus counters
-  continue instead of resetting. `cache.persist = true` (env
+  and per-qtype breakdowns, the QPS ring, the dashboard interval history
+  (`minute_stats`/`hour_stats`/`day_stats`/`month_stats`; absent fields
+  default so older state files still load) and the uptime origin in a JSON
+  file that is reloaded at startup, so dashboard stats, history charts,
+  top lists and Prometheus counters continue instead of resetting.
+  `cache.persist = true` (env
   `TDNS_CACHE_PERSIST`, optional `cache.persist_file`, default
   `data/cache.json`) snapshots unexpired cache entries and cache counters
   every 60 s and on clean shutdown, storing expiry deadlines as wall-clock

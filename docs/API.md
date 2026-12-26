@@ -42,9 +42,10 @@ console in the URL fragment.)
 Two exceptions exist for compatibility with upstream Technitium (see
 [Compatibility with the Technitium API](#compatibility-with-the-technitium-api)):
 
-- The compatibility routes (`/api/user/*`, `/api/dashboard/metrics/*`, `/api/zones/list|create|...`,
-  `/api/apps/list|...`) also accept a `token` parameter in the query string or form body, and
-  answer errors with HTTP 200 envelopes instead of HTTP status codes.
+- The compatibility routes (`/api/user/*`, `/api/dashboard/*`, `/api/settings/get|set|temporaryDisableBlocking`,
+  `/api/logs/*`, `/api/allowed/*`, `/api/blocked/*`, `/api/zones/*`, `/api/apps/*`, `/api/cache/flush`)
+  also accept a `token` parameter in the query string or form body, and answer errors with HTTP 200
+  envelopes instead of HTTP status codes.
 - `GET|POST /api/status` answers without a token with a small public object; presenting a token
   (header or `token` parameter) upgrades it to the detailed summary below.
 
@@ -157,6 +158,10 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET&#124;POST | `/api/status` | Optional | Server status summary; public shape without a token, detailed with a valid token. |
 | GET&#124;POST | `/api/user/login`, `/api/user/logout`, `/api/user/session/get` | Compat | Technitium-compatible session routes (flat envelope). |
 | GET&#124;POST | `/api/dashboard/metrics/json`, `/api/dashboard/metrics/text` | Compat | Technitium-compatible dashboard metrics (JSON envelope / raw text). |
+| GET&#124;POST | `/api/dashboard/stats/get`, `/api/dashboard/stats/getTop` | Compat | Technitium-compatible dashboard history, charts and top lists. |
+| GET&#124;POST | `/api/settings/get`, `/api/settings/set`, `/api/settings/temporaryDisableBlocking` | Compat | Technitium-compatible settings read, `enableBlocking` toggle and temporary blocking disable. |
+| GET&#124;POST | `/api/logs/query` | Compat | Technitium-compatible query log over the recent-queries ring (last 1000). |
+| GET&#124;POST | `/api/allowed/add`, `/api/allowed/delete`, `/api/blocked/add`, `/api/blocked/delete` | Compat | Technitium-compatible manual allow/block overrides. |
 | GET&#124;POST | `/api/zones/list`, `/api/zones/create`, `/api/zones/delete`, `/api/zones/enable`, `/api/zones/disable`, `/api/zones/resync`, `/api/zones/export` | Compat | Technitium-compatible zone routes. |
 | GET&#124;POST | `/api/zones/records/get`, `/api/zones/records/add`, `/api/zones/records/delete` | Compat | Technitium-compatible record routes. |
 | GET&#124;POST | `/api/apps/list`, `/api/apps/config/get`, `/api/apps/config/set`, `/api/apps/uninstall` | Compat | Technitium-compatible app routes. |
@@ -503,6 +508,10 @@ Query counters, rates and cache statistics.
   "uptime_secs": 3600,
   "total_queries": 25,
   "blocked_queries": 3,
+  "dropped_queries": 0,
+  "total_clients": 2,
+  "stale_served": 0,
+  "qpm_limited": 0,
   "qps_1m": 0.05,
   "qps_5m": 0.01,
   "by_source": [
@@ -517,13 +526,17 @@ Query counters, rates and cache statistics.
 
 `by_source` always contains all eight source names in a fixed order (zero entries included);
 `by_rcode` and `by_qtype` only contain non-zero counters, sorted by count. Entries are
-`[label, count]` pairs.
+`[label, count]` pairs. `total_clients` counts distinct client keys seen since start (client
+subnets collapse like the QPM buckets); `dropped_queries` counts queries dropped by QPM limits and
+`qpm_limited` counts rate-limiter rejections (including those answered with TC/HTTP 429).
 
 ### `GET /api/settings`
 
 Returns the full effective configuration as JSON - the same model as the TOML file, with defaults
-filled in and environment overrides applied. It is read-only: there is no endpoint to change
-settings; edit the configuration file and restart the server.
+filled in and environment overrides applied. It is read-only: edit the configuration file and
+restart the server. (The only runtime setting exposed through the HTTP API is the Technitium
+compatibility route `POST /api/settings/set` with `enableBlocking`; see
+[Compatibility with the Technitium API](#compatibility-with-the-technitium-api).)
 
 ```json
 {
@@ -1094,7 +1107,7 @@ repoints it at another primary URL, persists the state and wakes the sync loop.
 ## Compatibility with the Technitium API
 
 On top of the native API above, a subset of the upstream Technitium DNS Server (15.6.2) HTTP API
-is implemented in `crates/tdns-api/src/compat.rs`. It provides 20 compatibility routes (the 19
+is implemented in `crates/tdns-api/src/compat.rs`. It provides 30 compatibility routes (the 29
 routes in the table below plus the dual-mode `/api/cache/flush`); `/api/status` is also
 dual-mode. Everything else uses the native API documented above.
 
@@ -1131,8 +1144,18 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/user/login` | `pass` (required), `user`, `totp`, `includeInfo` (boolean). Flat response; a missing TOTP code returns `status: "2fa-required"`. |
 | `/api/user/logout` | Flat response. |
 | `/api/user/session/get` | Flat response; `invalid-token` when the session is missing or expired. |
-| `/api/dashboard/metrics/json` | Lifetime metrics as JSON; `totalClients` is currently always `0`. |
+| `/api/dashboard/metrics/json` | Lifetime metrics as JSON, including `totalClients`. |
 | `/api/dashboard/metrics/text` | The same metrics as Prometheus-style text (raw body). |
+| `/api/dashboard/stats/get` | `type` = `lastHour` (default), `lastDay`, `lastWeek`, `lastMonth`, `lastYear` or `custom`; `start` and `end` (ISO 8601 date/time, UTC or with `Z`/offset) for `custom`; `utc` (boolean: ISO-8601 chart labels instead of formatted labels); `dontTrimQueryTypeData` (boolean, trims beyond 10 slices to `Others` by default). Returns `stats` (counters, `zones`, `cachedEntries`, `allowedZones`/`blockedZones` manual overrides, `allowListZones`/`blockListZones` loaded rules), `mainChartData`, `queryResponseChartData`, `queryTypeChartData`, `protocolTypeChartData`, `topClients`, `topDomains`, `topBlockedDomains`. Requires Dashboard VIEW. History is kept at minute/hour/day/month resolutions in memory (persisted with `server.stats_file`); there is no per-query zone/DO/EDNS breakdown. |
+| `/api/dashboard/stats/getTop` | `type` and `start`/`end` as above; `statsType` = `TopClients`, `TopDomains` or `TopBlockedDomains`; `limit` clamped to `1..=1000` (default 1000). `TopClients` accepts `noReverseLookup` (accepted for compatibility; no reverse lookups are performed) and `onlyRateLimitedClients`. Returns `topClients`/`topDomains`/`topBlockedDomains`. Requires Dashboard VIEW. |
+| `/api/settings/get` | Current effective settings in the upstream shape (`version`, `uptimestamp`, server domain/endpoints, default TTLs, UDP payload size, DNSSEC validation, `enableBlocking`, blocking type/TTL/addresses/sources, recursion mode/ACL/forwarders/EDNS options, cache settings) plus `temporaryDisableBlockingTill` while a temporary disable is active. Requires Settings VIEW. The config-file-only settings have no upstream counterpart and are not included. |
+| `/api/settings/set` | Only `enableBlocking` (`true`/`false`) is supported; any other parameter is rejected. Requires Settings MODIFY. |
+| `/api/settings/temporaryDisableBlocking` | `minutes` (required, `0..=525600`; `0` disables until the current second elapses). Returns `temporaryDisableBlockingTill` as an ISO-8601 UTC timestamp. Requires Settings MODIFY. |
+| `/api/logs/query` | Query log over the in-memory ring of the last 1000 answered/dropped queries. Filters: `pageNumber` (0 is treated as 1), `entriesPerPage` (1..=1000, default 25), `descendingOrder` (default `true`), `start`/`end`, `clientIpAddress` (exact, normalized), `protocol` (`udp`, `tcp`, `https`, `tls`, `quic`), `responseType`, `rcode` (case-insensitive), `qname` (exact, or `*` wildcards with SQL LIKE semantics), `qtype`, `qclass` (only `IN` entries exist). Returns `pageNumber`, `totalPages`, `totalEntries` and `entries` (`rowNumber`, `timestamp`, `clientIpAddress`, `protocol`, `responseType`, `rcode`, `qname`, `qtype`, `qclass`, `answer` is always empty). Requires Logs VIEW. The log is not persisted across restarts and does not include cached/zone answer text. |
+| `/api/allowed/add` | `domain`; adds a manual allow override (suffix-matched, wins over loaded block rules). Requires Allowed MODIFY. |
+| `/api/allowed/delete` | `domain`; removes a manual allow override. Requires Allowed DELETE. |
+| `/api/blocked/add` | `domain`; adds a manual block override (suffix-matched, takes precedence over loaded rules; response uses the configured blocking mode). Requires Blocked MODIFY. |
+| `/api/blocked/delete` | `domain`; removes a manual block override. Requires Blocked DELETE. |
 | `/api/zones/list` | `filterName`, `filterType`, `pageNumber`, `zonesPerPage`. |
 | `/api/zones/create` | `zone` (or `domain`), `type` = `Primary` (default), `Secondary`, `Stub` or `Forwarder`; `primaryNameServerAddresses` for Secondary/Stub; `zoneTransferProtocol` must be `Tcp` if present; `tsigKeyName` (Secondary only, must exist); `forwarder` and `protocol` = `Udp`, `Tcp`, `Tls` or `Https` for Forwarder zones. A literal IPv4/IPv6 `zone` is converted to its reverse zone; IP subnet notation is rejected. |
 | `/api/zones/delete` | `zone` (or `domain`), or a comma-separated bulk `zones` list returning `{deleted, failed}`. |
@@ -1161,13 +1184,18 @@ dual-mode. Everything else uses the native API documented above.
 
 ### Known gaps
 
-- Upstream Technitium exposes roughly 139 API endpoints; only the 20 compatibility routes above
+- Upstream Technitium exposes roughly 139 API endpoints; only the 30 compatibility routes above
   and the dual-mode `/api/status` are implemented; anything else falls through to the JSON `404`
   response.
-- Not implemented: compatibility routes for settings, DHCP, admin/user management (`createToken`,
-  ...), logs, DNSSEC management, zone options/import/clone/convert, other record types (`CAA`,
+- Not implemented: compatibility routes for DHCP, admin/user management (`createToken`, ...),
+  DNSSEC management, zone options/import/clone/convert, per-zone stats breakdowns (`getZoneStats`,
+  `getZoneTopStats`), cache/allowed/blocked zone listing and flushing, other record types (`CAA`,
   `DS`, ...), TXT `characterStringsBase64`/`splitText`, the `ptr` parameter, and IP-subnet reverse
   zones.
-- `totalClients` in the metrics responses is currently always `0`.
+- `/api/settings/set` accepts only `enableBlocking`; all other upstream settings parameters are
+  rejected with an error. Manual allow/block overrides and the temporary blocking disable are
+  runtime-only and are not persisted across restarts.
+- `/api/logs/query` serves the last 1000 queries kept in memory (newest first); `answer` is empty,
+  there is no per-query zone/DO/EDNS/cache-hit detail, and query logs are not persisted.
 - Zone DNSSEC status mapping is partial: only `Unsigned`, `SignedWithNSEC` and
   `SignedWithNSEC3` are reported.
