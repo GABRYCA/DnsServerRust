@@ -30,7 +30,7 @@
     font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
   header {
-    max-width: 1080px;
+    max-width: 1280px;
     margin: 0 auto;
     padding: 20px 24px 8px;
     display: flex;
@@ -41,7 +41,7 @@
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: .2px; }
   .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
   .version { color: var(--muted); font-weight: 400; font-size: 12px; }
-  main { max-width: 1080px; margin: 0 auto; padding: 8px 24px 40px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 8px 24px 40px; }
   #login-view { display: flex; justify-content: center; padding-top: 8vh; }
   .panel {
     background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
@@ -56,7 +56,7 @@
   p { margin: 0 0 12px; }
   .muted { color: var(--muted); }
   label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-  input {
+  input:not([type="radio"]):not([type="checkbox"]), select, textarea {
     width: 100%;
     background: #0b0f14;
     border: 1px solid var(--border);
@@ -66,7 +66,8 @@
     font: inherit;
     outline: none;
   }
-  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+  select { padding: 8px 9px; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
   button {
     background: #1a2330;
     color: var(--text);
@@ -79,32 +80,23 @@
   }
   button:hover { border-color: #35455a; background: #202b3a; }
   button:disabled { opacity: .6; cursor: progress; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #06121d; font-weight: 600; }
   button.primary:hover { filter: brightness(1.08); }
   button.danger { color: var(--danger); border-color: #4a2a30; }
   button.danger:hover { background: #2a171b; }
   button.ghost { background: transparent; }
+  button.btn-small { font-size: 12px; padding: 4px 12px; border-radius: 6px; }
+  a { color: var(--accent); }
   .login button { width: 100%; }
   .login button + button { margin-top: 8px; }
   .login .field + button { margin-top: 4px; }
   .field { margin-bottom: 12px; }
   .hint { font-size: 12px; margin: 6px 0 0; }
   .error { color: var(--danger); min-height: 1.4em; margin: 10px 0 0; font-size: 13px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .card {
-    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .card .label { font-size: 11px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); }
-  .card .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   .inline { display: flex; gap: 8px; flex: 1; min-width: 240px; }
-  .inline input { flex: 1; }
+  .inline input, .inline select { flex: 1; min-width: 0; }
   .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
   .panel-head h2 { margin: 0; }
   .zone-list, .record-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -126,6 +118,13 @@
   .status-line.error { color: var(--danger); }
   .status-line.warn { color: var(--warn); }
   .warn { color: var(--warn); }
+  .visually-hidden {
+    position: absolute !important;
+    width: 1px; height: 1px;
+    padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0);
+    white-space: nowrap; border: 0;
+  }
   code {
     display: block;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -151,14 +150,425 @@
   .copy-row { display: flex; gap: 8px; align-items: flex-start; }
   .copy-row code { flex: 1; margin: 0; }
   .copy-row button { padding: 7px 10px; font-size: 12px; }
-  #twofa-disable-box { margin-top: 12px; }
+
+  /* Main tabbed panel */
+  .main-panel { padding: 0; overflow: hidden; }
+  .main-panel .panel-heading {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 255, 255, .02);
+  }
+  .panel-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .panel-title span { color: var(--muted); font-weight: 400; }
+  .main-panel .panel-body { padding: 14px 18px 20px; }
+  .nav-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    margin: 0 0 14px;
+    padding: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .tab {
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 6px 6px 0 0;
+    color: var(--muted);
+    padding: 8px 14px;
+    margin-bottom: -1px;
+    font-size: 13px;
+  }
+  .tab:hover { color: var(--text); background: rgba(255, 255, 255, .04); border-color: transparent; }
+  .tab.active {
+    color: var(--accent);
+    background: var(--panel);
+    border-color: var(--border);
+    border-bottom: 1px solid var(--panel);
+    font-weight: 600;
+  }
+  .tab-pane { padding-top: 2px; }
+  .tab-pane > .panel { background: #10151b; }
+
+  /* Dashboard toolbar */
+  .dashboard-toolbar { margin-bottom: 10px; }
+  .range-bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 14px; }
+  .range-group { display: inline-flex; flex-wrap: wrap; }
+  .range-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 0 -1px;
+    padding: 6px 11px;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    user-select: none;
+  }
+  .range-btn:first-child { margin-left: 0; border-radius: 6px 0 0 6px; }
+  .range-btn:last-child { border-radius: 0 6px 6px 0; }
+  .range-btn input { position: absolute; opacity: 0; pointer-events: none; }
+  .range-btn:hover { border-color: #35455a; }
+  .range-btn.active {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+    position: relative;
+    z-index: 1;
+  }
+  .range-btn:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .custom-range { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding-top: 4px; }
+  .custom-range label { margin: 0; }
+  .range-input { width: auto !important; padding: 4px 8px !important; font-size: 12px !important; border-radius: 6px !important; }
+  .custom-range button { font-size: 12px; padding: 4px 10px; }
+
+  .dashboard-loader, .modal-loader {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    color: var(--muted);
+  }
+  .dashboard-loader { height: 420px; }
+  .modal-loader { height: 220px; }
+  .spinner {
+    width: 26px;
+    height: 26px;
+    border: 3px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Stats tiles */
+  .stats-panel {
+    display: grid;
+    grid-template-columns: repeat(11, minmax(0, 1fr));
+    gap: 4px;
+    padding: 6px 0;
+  }
+  .stats-panel .stats-item {
+    display: block;
+    padding: 6px 8px;
+    border-radius: 4px;
+    color: #ffffff;
+    text-decoration: none;
+    min-width: 0;
+  }
+  .stats-panel a.stats-item:hover { filter: brightness(1.1); }
+  .stats-panel .stats-item .number { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .stats-panel .stats-item .percentage { font-size: 10px; font-weight: 700; min-height: 14px; }
+  .stats-panel .stats-item .title { font-size: 12px; font-weight: 700; line-height: 1.25; }
+  .stats-panel .total-queries { background-color: rgba(102, 153, 255, .7); }
+  .stats-panel .no-error { background-color: rgba(92, 184, 92, .7); }
+  .stats-panel .server-failure { background-color: rgba(217, 83, 79, .7); }
+  .stats-panel .nxdomain { background-color: rgba(120, 120, 120, .7); }
+  .stats-panel .refused { background-color: rgba(91, 192, 222, .7); }
+  .stats-panel .auth-hit { background-color: rgba(150, 150, 0, .7); }
+  .stats-panel .recursions { background-color: rgba(23, 162, 184, .7); }
+  .stats-panel .cache-hit { background-color: rgba(111, 84, 153, .7); }
+  .stats-panel .blocked { background-color: rgba(255, 165, 0, .7); }
+  .stats-panel .dropped { background-color: rgba(30, 30, 30, .8); }
+  .stats-panel .clients { background-color: rgba(51, 122, 183, .7); }
+
+  /* Charts */
+  .chart-panel { padding: 10px 12px 12px; margin-bottom: 14px; }
+  .chart-card { padding: 8px 10px 6px; margin-bottom: 14px; }
+  .dashboard-col > .chart-card:last-child { margin-bottom: 0; }
+  .chart-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; padding: 2px 4px 8px; font-size: 12px; }
+  .chart-legend:empty { display: none; }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: var(--text);
+    padding: 2px 5px;
+    font-size: 12px;
+    line-height: 1.3;
+  }
+  .legend-item:hover { background: rgba(255, 255, 255, .07); border-color: transparent; }
+  .legend-item.hidden { color: var(--muted); text-decoration: line-through; opacity: .65; }
+  .legend-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; flex: none; }
+  .legend-swatch.line { width: 18px; height: 4px; border-radius: 2px; }
+  .canvas-wrap { position: relative; }
+  .canvas-wrap canvas { display: block; width: 100%; }
+  #canvasDashboardMain { height: 320px; }
+  .pie-canvas { height: 240px; }
+  .chart-tooltip {
+    position: absolute;
+    z-index: 5;
+    pointer-events: none;
+    background: rgba(10, 14, 19, .96);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
+  }
+  .tooltip-title { font-weight: 600; margin-bottom: 4px; }
+  .tooltip-grid { display: grid; grid-template-columns: auto auto auto; align-items: center; gap: 2px 8px; }
+  .tooltip-name { color: var(--muted); }
+  .tooltip-value { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; padding-left: 8px; }
+  .tooltip-line { display: flex; align-items: center; gap: 8px; }
+  .tooltip-line strong { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+  /* Dashboard columns */
+  .dashboard-columns { display: flex; gap: 14px; align-items: flex-start; }
+  .dashboard-columns + .dashboard-columns { margin-top: 14px; }
+  .dashboard-col { width: 50%; min-width: 0; }
+  .dashboard-col > .panel:last-child { margin-bottom: 0; }
+
+  .zone-stats-panel {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 5px;
+    margin-bottom: 14px;
+  }
+  .zone-stats-panel .stats-item {
+    padding: 8px 6px;
+    border-radius: 4px;
+    background-color: rgba(51, 122, 183, .7);
+    color: #ffffff;
+    min-width: 0;
+  }
+  .zone-stats-panel .stats-item .number { font-size: 14px; font-weight: 700; padding: 6px 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .zone-stats-panel .stats-item .title { font-size: 12px; font-weight: 700; }
+
+  /* Tables */
+  .table-panel { padding: 0; overflow: visible; }
+  .table-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 42px;
+    padding: 4px 8px 4px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .table-panel-title { font-size: 13px; font-weight: 600; padding: 6px 4px; }
+  .table-panel-actions { display: flex; align-items: center; gap: 8px; }
+  .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .data-table th {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--muted);
+    font-weight: 600;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .data-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid rgba(35, 44, 56, .55);
+    vertical-align: top;
+    overflow-wrap: anywhere;
+  }
+  .data-table tbody tr:last-child td { border-bottom: none; }
+  .data-table tbody tr:hover td { background: rgba(255, 255, 255, .03); }
+  .data-table td.empty-row { text-align: center; color: var(--muted); padding: 18px; }
+  .data-table tr.rate-limited td { color: #ffa500; }
+  .data-table .menu-col { width: 40px; text-align: right; padding-left: 4px; padding-right: 8px; }
+  .data-table tfoot th {
+    border-top: 1px solid var(--border);
+    border-bottom: none;
+    color: var(--muted);
+    text-transform: none;
+    letter-spacing: 0;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .row-menu-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 18px;
+    line-height: 1.1;
+  }
+  .row-menu-btn:hover, .row-menu-btn:focus-visible { color: var(--text); border-color: var(--border); background: rgba(255, 255, 255, .05); }
+  .table-scroll { overflow-x: auto; }
+  .query-logs-table th, .query-logs-table td { white-space: nowrap; }
+  .query-logs-table td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 160px; }
+
+  /* Dropdowns */
+  .dropdown { position: relative; display: inline-block; }
+  .dropdown-toggle .caret {
+    display: inline-block;
+    width: 0; height: 0;
+    margin-left: 4px;
+    vertical-align: middle;
+    border-top: 4px solid currentColor;
+    border-right: 4px solid transparent;
+    border-left: 4px solid transparent;
+  }
+  .dropdown-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    min-width: 200px;
+    background: #161d26;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px;
+    margin: 0;
+    list-style: none;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
+    z-index: 50;
+  }
+  .dropdown-menu li { list-style: none; }
+  .dropdown-menu button {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    color: var(--text);
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+  }
+  .dropdown-menu button:hover, .dropdown-menu button:focus-visible { background: rgba(94, 177, 239, .15); color: var(--accent); }
+  .row-menu { position: fixed; right: auto; top: 0; left: 0; z-index: 300; min-width: 180px; }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    background: rgba(3, 6, 10, .72);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 5vh 16px 24px;
+    overflow-y: auto;
+  }
+  .modal-dialog { width: min(720px, 100%); }
+  .modal-dialog.modal-lg { width: min(860px, 100%); }
+  .modal-dialog.modal-xl { width: min(1120px, 100%); }
+  .modal-content {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 10vh - 24px);
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, .55);
+    overflow: hidden;
+  }
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .modal-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .modal-close { background: transparent; border: none; color: var(--muted); font-size: 22px; line-height: 1; padding: 0 6px; }
+  .modal-close:hover { color: var(--text); background: transparent; border-color: transparent; }
+  .modal-body { padding: 14px 16px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
+  .modal-footer { padding: 10px 16px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+  .modal-scroll { max-height: 58vh; overflow-y: auto; }
+
+  /* Alerts and toasts */
+  .alert {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid;
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+  .alert strong { flex: none; }
+  .alert-success { background: rgba(87, 201, 139, .12); border-color: rgba(87, 201, 139, .45); color: #9be7be; }
+  .alert-error { background: rgba(229, 100, 110, .12); border-color: rgba(229, 100, 110, .45); color: #ffb7bd; }
+  .alert-warning { background: rgba(229, 181, 103, .12); border-color: rgba(229, 181, 103, .45); color: #f3d29a; }
+  .alert-info { background: rgba(94, 177, 239, .12); border-color: rgba(94, 177, 239, .45); color: #b9dcf7; }
+  .alert-close { margin-left: auto; background: transparent; border: none; color: inherit; font-size: 16px; line-height: 1; padding: 0 2px; flex: none; }
+  .alert-close:hover { background: transparent; border-color: transparent; filter: brightness(1.2); }
+  .toast-container {
+    position: fixed;
+    top: 14px;
+    right: 14px;
+    z-index: 400;
+    width: min(430px, calc(100vw - 28px));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .toast-container .alert {
+    margin: 0;
+    pointer-events: auto;
+    background-color: #111820;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  }
+
+  /* Query logs modal */
+  .filter-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px 10px;
+    align-items: end;
+    margin-bottom: 12px;
+  }
+  .filter-field label { margin-bottom: 3px; }
+  .filter-field input, .filter-field select { padding: 6px 8px; font-size: 12.5px; }
+  .filter-actions { display: flex; gap: 6px; }
+  .filter-actions button { padding: 6px 12px; font-size: 12.5px; }
+  .pagination-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; font-size: 12px; }
+  .pagination { display: inline-flex; flex-wrap: wrap; gap: 3px; }
+  .page-btn { font-size: 12px; padding: 3px 8px; border-radius: 5px; }
+  .page-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+
+  /* DNS client modal */
+  .dns-client-form { margin-bottom: 12px; }
+  .dns-client-summary { font-size: 13px; margin: 0 0 10px; color: var(--muted); }
+  .dns-client-result h5 { margin: 12px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .answer-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .answer-list li {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    overflow-wrap: anywhere;
+  }
+  .answer-list li.muted { font-family: inherit; background: transparent; border: none; padding: 2px 0; }
+
   [hidden] { display: none !important; }
+
+  @media (max-width: 900px) {
+    .stats-panel { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    .dashboard-columns { flex-direction: column; }
+    .dashboard-col { width: 100%; }
+  }
+  @media (max-width: 620px) {
+    header, main { padding-left: 14px; padding-right: 14px; }
+    .stats-panel { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .zone-stats-panel { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    #canvasDashboardMain { height: 260px; }
+    .pie-canvas { height: 220px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand"><span class="dot"></span>TechnitiumDNSRust <span class="version" id="version"></span></div>
   <div class="row" id="session" hidden>
+    <span class="muted" id="server-domain"></span>
     <span class="muted" id="uptime"></span>
     <button class="ghost" id="logout" type="button">Log out</button>
   </div>
@@ -188,103 +598,574 @@
 </main>
 
 <main id="app-view" hidden>
-  <section class="cards">
-    <div class="card"><span class="label">Queries</span><span class="value" id="stat-queries">&ndash;</span></div>
-    <div class="card"><span class="label">QPS (1m)</span><span class="value" id="stat-qps">&ndash;</span></div>
-    <div class="card"><span class="label">Cache hit ratio</span><span class="value" id="stat-cache">&ndash;</span></div>
-    <div class="card"><span class="label">Blocked</span><span class="value" id="stat-blocked">&ndash;</span></div>
-  </section>
+  <section class="panel main-panel">
+    <div class="panel-heading">
+      <h3 class="panel-title">DNS Server<span id="lblDnsServerDomain"></span></h3>
+    </div>
+    <div class="panel-body">
+      <div class="nav-tabs" role="tablist" aria-label="Console sections">
+        <button type="button" class="tab active" id="tab-btn-dashboard" role="tab" aria-selected="true" aria-controls="tab-dashboard" data-tab="dashboard">Dashboard</button>
+        <button type="button" class="tab" id="tab-btn-zones" role="tab" aria-selected="false" aria-controls="tab-zones" data-tab="zones" tabindex="-1">Zones</button>
+        <button type="button" class="tab" id="tab-btn-security" role="tab" aria-selected="false" aria-controls="tab-security" data-tab="security" tabindex="-1">Security</button>
+        <button type="button" class="tab" id="tab-btn-server" role="tab" aria-selected="false" aria-controls="tab-server" data-tab="server" tabindex="-1">Server</button>
+      </div>
 
-  <section class="panel">
-    <h2>Server</h2>
-    <div class="row">
-      <button id="flush-cache" type="button">Flush cache</button>
-      <button id="reload-blocklist" type="button">Reload blocklist</button>
-      <button id="create-token" type="button">Create API token</button>
-      <span class="muted" id="blocklist-info"></span>
-    </div>
-    <div id="token-box" hidden>
-      <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
-      <code id="token-value"></code>
-    </div>
-  </section>
-
-  <section class="panel" id="security-panel">
-    <div class="panel-head">
-      <h2>Security</h2>
-      <span class="muted" id="twofa-status">Checking 2FA status&hellip;</span>
-    </div>
-    <div class="row">
-      <button id="twofa-enable-start" type="button" hidden>Enable 2FA</button>
-      <button id="twofa-disable-start" class="danger" type="button" hidden>Disable 2FA</button>
-    </div>
-    <p class="status-line" id="twofa-message" role="status"></p>
-    <div id="twofa-setup" hidden>
-      <div class="twofa-grid">
-        <div class="qr" id="twofa-qr" role="img" aria-label="QR code for the authenticator app"></div>
-        <div class="twofa-fields">
-          <div>
-            <p class="field-label">Secret</p>
-            <div class="copy-row">
-              <code id="twofa-secret"></code>
-              <button type="button" class="ghost" data-copy="twofa-secret" aria-label="Copy secret">Copy</button>
+      <section id="tab-dashboard" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-dashboard">
+        <div class="dashboard-toolbar">
+          <div class="range-bar">
+            <div class="range-group" role="radiogroup" aria-label="Statistics range">
+              <label class="range-btn active"><input type="radio" name="rdStatType" value="lastHour" autocomplete="off" checked><span>Last Hour</span></label>
+              <label class="range-btn"><input type="radio" name="rdStatType" value="lastDay" autocomplete="off"><span>Last Day</span></label>
+              <label class="range-btn"><input type="radio" name="rdStatType" value="lastWeek" autocomplete="off"><span>Last Week</span></label>
+              <label class="range-btn"><input type="radio" name="rdStatType" value="lastMonth" autocomplete="off"><span>Last Month</span></label>
+              <label class="range-btn"><input type="radio" name="rdStatType" value="lastYear" autocomplete="off"><span>Last Year</span></label>
+              <label class="range-btn"><input type="radio" name="rdStatType" value="custom" autocomplete="off"><span>Custom</span></label>
+            </div>
+            <div id="divCustomDayWise" class="custom-range" hidden>
+              <label for="dpCustomDayWiseStart">Start</label>
+              <input type="datetime-local" id="dpCustomDayWiseStart" class="range-input">
+              <label for="dpCustomDayWiseEnd">End</label>
+              <input type="datetime-local" id="dpCustomDayWiseEnd" class="range-input">
+              <button type="button" id="btnCustomDayWise">Show</button>
             </div>
           </div>
-          <div>
-            <p class="field-label">otpauth URI</p>
-            <div class="copy-row">
-              <code id="twofa-uri"></code>
-              <button type="button" class="ghost" data-copy="twofa-uri" aria-label="Copy otpauth URI">Copy</button>
+        </div>
+
+        <div id="divDashboardLoader" class="dashboard-loader">
+          <div class="spinner" aria-hidden="true"></div>
+          <span class="muted">Loading dashboard&hellip;</span>
+        </div>
+
+        <div id="divDashboard" hidden>
+          <div class="stats-panel">
+            <a href="#" class="stats-item total-queries">
+              <div class="number" id="divDashboardStatsTotalQueries">0</div>
+              <div class="percentage">100%</div>
+              <div class="title">Total Queries</div>
+            </a>
+            <a href="#" class="stats-item no-error">
+              <div class="number" id="divDashboardStatsTotalNoError">0</div>
+              <div class="percentage" id="divDashboardStatsTotalNoErrorPercentage">0%</div>
+              <div class="title">No Error</div>
+            </a>
+            <a href="#" class="stats-item server-failure">
+              <div class="number" id="divDashboardStatsTotalServerFailure">0</div>
+              <div class="percentage" id="divDashboardStatsTotalServerFailurePercentage">0%</div>
+              <div class="title">Server Failure</div>
+            </a>
+            <a href="#" class="stats-item nxdomain">
+              <div class="number" id="divDashboardStatsTotalNxDomain">0</div>
+              <div class="percentage" id="divDashboardStatsTotalNxDomainPercentage">0%</div>
+              <div class="title">NX Domain</div>
+            </a>
+            <a href="#" class="stats-item refused">
+              <div class="number" id="divDashboardStatsTotalRefused">0</div>
+              <div class="percentage" id="divDashboardStatsTotalRefusedPercentage">0%</div>
+              <div class="title">Refused</div>
+            </a>
+            <a href="#" class="stats-item auth-hit">
+              <div class="number" id="divDashboardStatsTotalAuthHit">0</div>
+              <div class="percentage" id="divDashboardStatsTotalAuthHitPercentage">0%</div>
+              <div class="title">Authoritative</div>
+            </a>
+            <a href="#" class="stats-item recursions">
+              <div class="number" id="divDashboardStatsTotalRecursions">0</div>
+              <div class="percentage" id="divDashboardStatsTotalRecursionsPercentage">0%</div>
+              <div class="title">Recursive</div>
+            </a>
+            <a href="#" class="stats-item cache-hit">
+              <div class="number" id="divDashboardStatsTotalCacheHit">0</div>
+              <div class="percentage" id="divDashboardStatsTotalCacheHitPercentage">0%</div>
+              <div class="title">Cached</div>
+            </a>
+            <a href="#" class="stats-item blocked">
+              <div class="number" id="divDashboardStatsTotalBlocked">0</div>
+              <div class="percentage" id="divDashboardStatsTotalBlockedPercentage">0%</div>
+              <div class="title">Blocked</div>
+            </a>
+            <div class="stats-item dropped">
+              <div class="number" id="divDashboardStatsTotalDropped">0</div>
+              <div class="percentage" id="divDashboardStatsTotalDroppedPercentage">0%</div>
+              <div class="title">Dropped</div>
+            </div>
+            <div class="stats-item clients">
+              <div class="number" id="divDashboardStatsTotalClients">0</div>
+              <div class="percentage">&nbsp;</div>
+              <div class="title">Clients</div>
             </div>
           </div>
-          <form class="inline" id="twofa-enable-form">
-            <input id="twofa-enable-code" aria-label="Authenticator code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
-            <button class="primary" type="submit">Confirm</button>
-            <button type="button" class="ghost" id="twofa-cancel">Cancel</button>
+
+          <div class="panel chart-panel">
+            <div id="legend_canvasDashboardMain" class="chart-legend" aria-label="Main chart legend"></div>
+            <div class="canvas-wrap">
+              <canvas id="canvasDashboardMain" role="img" aria-label="Queries over time chart"></canvas>
+              <div class="chart-tooltip" id="tooltip_canvasDashboardMain" hidden></div>
+            </div>
+          </div>
+
+          <div class="dashboard-columns">
+            <div class="dashboard-col">
+              <div class="panel chart-card">
+                <div id="legend_canvasDashboardPie" class="chart-legend" aria-label="Query response chart legend"></div>
+                <div class="canvas-wrap">
+                  <canvas id="canvasDashboardPie" class="pie-canvas" role="img" aria-label="Query response types chart"></canvas>
+                  <div class="chart-tooltip" id="tooltip_canvasDashboardPie" hidden></div>
+                </div>
+              </div>
+              <div class="panel chart-card">
+                <div id="legend_canvasDashboardPie2" class="chart-legend" aria-label="Query type chart legend"></div>
+                <div class="canvas-wrap">
+                  <canvas id="canvasDashboardPie2" class="pie-canvas" role="img" aria-label="Query types chart"></canvas>
+                  <div class="chart-tooltip" id="tooltip_canvasDashboardPie2" hidden></div>
+                </div>
+              </div>
+              <div class="panel chart-card">
+                <div id="legend_canvasDashboardPie3" class="chart-legend" aria-label="Protocol type chart legend"></div>
+                <div class="canvas-wrap">
+                  <canvas id="canvasDashboardPie3" class="pie-canvas" role="img" aria-label="Protocol types chart"></canvas>
+                  <div class="chart-tooltip" id="tooltip_canvasDashboardPie3" hidden></div>
+                </div>
+              </div>
+            </div>
+            <div class="dashboard-col">
+              <div class="zone-stats-panel">
+                <div class="stats-item">
+                  <div class="number" id="divDashboardStatsZones">0</div>
+                  <div class="title">Zones</div>
+                </div>
+                <div class="stats-item">
+                  <div class="number" id="divDashboardStatsCachedEntries">0</div>
+                  <div class="title">Cache</div>
+                </div>
+                <div class="stats-item">
+                  <div class="number" id="divDashboardStatsAllowedZones">0</div>
+                  <div class="title">Allowed</div>
+                </div>
+                <div class="stats-item">
+                  <div class="number" id="divDashboardStatsBlockedZones">0</div>
+                  <div class="title">Blocked</div>
+                </div>
+                <div class="stats-item">
+                  <div class="number" id="divDashboardStatsAllowListZones">0</div>
+                  <div class="title">Allow List</div>
+                </div>
+                <div class="stats-item">
+                  <div class="number" id="divDashboardStatsBlockListZones">0</div>
+                  <div class="title">Block List</div>
+                </div>
+              </div>
+
+              <div class="panel table-panel">
+                <div class="table-panel-head">
+                  <span class="table-panel-title">Top Clients</span>
+                  <div class="table-panel-actions">
+                    <button type="button" class="btn-small" data-top-stats="TopClients">More</button>
+                  </div>
+                </div>
+                <table class="data-table" aria-label="Top clients">
+                  <thead>
+                    <tr>
+                      <th>Client</th>
+                      <th>Queries</th>
+                      <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="tableTopClients"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="dashboard-columns">
+            <div class="dashboard-col">
+              <div class="panel table-panel">
+                <div class="table-panel-head">
+                  <span class="table-panel-title">Top Domains</span>
+                  <div class="table-panel-actions">
+                    <button type="button" class="btn-small" data-top-stats="TopDomains">More</button>
+                  </div>
+                </div>
+                <table class="data-table" aria-label="Top domains">
+                  <thead>
+                    <tr>
+                      <th>Domain</th>
+                      <th>Hits</th>
+                      <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="tableTopDomains"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="dashboard-col">
+              <div class="panel table-panel">
+                <div class="table-panel-head">
+                  <span class="table-panel-title">Top Blocked Domains</span>
+                  <div class="table-panel-actions">
+                    <div class="dropdown">
+                      <button type="button" id="btnDashboardBlockingOptions" class="btn-small dropdown-toggle" aria-haspopup="true" aria-expanded="false" aria-controls="mnuDashboardBlockingOptions">Blocking <span class="caret" aria-hidden="true"></span></button>
+                      <ul class="dropdown-menu" id="mnuDashboardBlockingOptions" role="menu" hidden>
+                        <li id="mnuDashboardBlockingOptionsEnableBlocking" hidden><button type="button" role="menuitem" data-blocking-action="enable">Enable Blocking</button></li>
+                        <li id="mnuDashboardBlockingOptionsDisableBlocking" hidden><button type="button" role="menuitem" data-blocking-action="disable">Disable Blocking</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="1">Disable Blocking For 1 Minute</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="2">Disable Blocking For 2 Minutes</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="5">Disable Blocking For 5 Minutes</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="10">Disable Blocking For 10 Minutes</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="15">Disable Blocking For 15 Minutes</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="30">Disable Blocking For 30 Minutes</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="60">Disable Blocking For 1 Hour</button></li>
+                        <li><button type="button" role="menuitem" data-blocking-action="temporary" data-minutes="180">Disable Blocking For 3 Hours</button></li>
+                      </ul>
+                    </div>
+                    <button type="button" class="btn-small" data-top-stats="TopBlockedDomains">More</button>
+                  </div>
+                </div>
+                <table class="data-table" aria-label="Top blocked domains">
+                  <thead>
+                    <tr>
+                      <th>Domain</th>
+                      <th>Hits</th>
+                      <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="tableTopBlockedDomains"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-zones" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-zones" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Zones</h2>
+            <form class="inline" id="create-zone-form">
+              <input id="new-zone" placeholder="example.com" aria-label="New zone name" required>
+              <button class="primary" type="submit">Create zone</button>
+            </form>
+          </div>
+          <ul id="zone-list" class="zone-list"></ul>
+        </div>
+
+        <div class="panel" id="zone-panel" hidden>
+          <div class="panel-head">
+            <h2 id="zone-title">Zone</h2>
+            <div class="row">
+              <button id="export-zone" type="button">Export</button>
+              <button class="danger" id="delete-zone" type="button">Delete zone</button>
+            </div>
+          </div>
+          <ul id="record-list" class="record-list"></ul>
+          <form class="inline" id="add-record-form">
+            <input id="new-record" placeholder="www 300 IN A 192.0.2.1" aria-label="BIND record line" required>
+            <button class="primary" type="submit">Add record</button>
           </form>
         </div>
-      </div>
-    </div>
-    <div id="twofa-disable-box" hidden>
-      <form id="twofa-disable-form">
-        <label for="twofa-disable-code">Enter a code from your authenticator app to disable 2FA</label>
-        <div class="inline">
-          <input id="twofa-disable-code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
-          <button class="danger" type="submit">Confirm disable</button>
-          <button type="button" class="ghost" id="twofa-disable-cancel">Cancel</button>
+      </section>
+
+      <section id="tab-security" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-security" hidden>
+        <div class="panel" id="security-panel">
+          <div class="panel-head">
+            <h2>Security</h2>
+            <span class="muted" id="twofa-status">Checking 2FA status&hellip;</span>
+          </div>
+          <div class="row">
+            <button id="twofa-enable-start" type="button" hidden>Enable 2FA</button>
+            <button id="twofa-disable-start" class="danger" type="button" hidden>Disable 2FA</button>
+          </div>
+          <p class="status-line" id="twofa-message" role="status"></p>
+          <div id="twofa-setup" hidden>
+            <div class="twofa-grid">
+              <div class="qr" id="twofa-qr" role="img" aria-label="QR code for the authenticator app"></div>
+              <div class="twofa-fields">
+                <div>
+                  <p class="field-label">Secret</p>
+                  <div class="copy-row">
+                    <code id="twofa-secret"></code>
+                    <button type="button" class="ghost" data-copy="twofa-secret" aria-label="Copy secret">Copy</button>
+                  </div>
+                </div>
+                <div>
+                  <p class="field-label">otpauth URI</p>
+                  <div class="copy-row">
+                    <code id="twofa-uri"></code>
+                    <button type="button" class="ghost" data-copy="twofa-uri" aria-label="Copy otpauth URI">Copy</button>
+                  </div>
+                </div>
+                <form class="inline" id="twofa-enable-form">
+                  <input id="twofa-enable-code" aria-label="Authenticator code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+                  <button class="primary" type="submit">Confirm</button>
+                  <button type="button" class="ghost" id="twofa-cancel">Cancel</button>
+                </form>
+              </div>
+            </div>
+          </div>
+          <div id="twofa-disable-box" hidden>
+            <form id="twofa-disable-form">
+              <label for="twofa-disable-code">Enter a code from your authenticator app to disable 2FA</label>
+              <div class="inline">
+                <input id="twofa-disable-code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>
+                <button class="danger" type="submit">Confirm disable</button>
+                <button type="button" class="ghost" id="twofa-disable-cancel">Cancel</button>
+              </div>
+            </form>
+          </div>
         </div>
-      </form>
-    </div>
-  </section>
+      </section>
 
-  <section class="panel">
-    <div class="panel-head">
-      <h2>Zones</h2>
-      <form class="inline" id="create-zone-form">
-        <input id="new-zone" placeholder="example.com" aria-label="New zone name" required>
-        <button class="primary" type="submit">Create zone</button>
-      </form>
+      <section id="tab-server" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-server" hidden>
+        <div class="panel">
+          <h2>Server</h2>
+          <div class="row">
+            <button id="flush-cache" type="button">Flush cache</button>
+            <button id="reload-blocklist" type="button">Reload blocklist</button>
+            <button id="create-token" type="button">Create API token</button>
+            <span class="muted" id="blocklist-info"></span>
+          </div>
+          <div id="token-box" hidden>
+            <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
+            <code id="token-value"></code>
+          </div>
+        </div>
+      </section>
     </div>
-    <ul id="zone-list" class="zone-list"></ul>
-  </section>
-
-  <section class="panel" id="zone-panel" hidden>
-    <div class="panel-head">
-      <h2 id="zone-title">Zone</h2>
-      <div class="row">
-        <button id="export-zone" type="button">Export</button>
-        <button class="danger" id="delete-zone" type="button">Delete zone</button>
-      </div>
-    </div>
-    <ul id="record-list" class="record-list"></ul>
-    <form class="inline" id="add-record-form">
-      <input id="new-record" placeholder="www 300 IN A 192.0.2.1" aria-label="BIND record line" required>
-      <button class="primary" type="submit">Add record</button>
-    </form>
   </section>
 
   <p class="status-line" id="message" role="status"></p>
 </main>
+
+<div id="modalTopStats" class="modal-backdrop" hidden>
+  <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="lblTopStatsTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h4 class="modal-title" id="lblTopStatsTitle">Top Stats</h4>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="divTopStatsAlert"></div>
+        <div id="divTopStatsLoader" class="modal-loader" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <span class="muted">Loading&hellip;</span>
+        </div>
+        <div id="divTopStatsData" class="modal-scroll" hidden>
+          <table id="tableTopStatsClients" class="data-table" hidden>
+            <thead>
+              <tr>
+                <th>Client</th>
+                <th>Queries</th>
+                <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="tbodyTopStatsClients"></tbody>
+            <tfoot><tr><th colspan="3" id="tfootTopStatsClients"></th></tr></tfoot>
+          </table>
+          <table id="tableTopStatsDomains" class="data-table" hidden>
+            <thead>
+              <tr>
+                <th>Domain</th>
+                <th>Hits</th>
+                <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="tbodyTopStatsDomains"></tbody>
+            <tfoot><tr><th colspan="3" id="tfootTopStatsDomains"></th></tr></tfoot>
+          </table>
+          <table id="tableTopStatsBlockedDomains" class="data-table" hidden>
+            <thead>
+              <tr>
+                <th>Domain</th>
+                <th>Hits</th>
+                <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="tbodyTopStatsBlockedDomains"></tbody>
+            <tfoot><tr><th colspan="3" id="tfootTopStatsBlockedDomains"></th></tr></tfoot>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost" data-close-modal>Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="modalQueryLogs" class="modal-backdrop" hidden>
+  <div class="modal-dialog modal-xl" role="dialog" aria-modal="true" aria-labelledby="lblQueryLogsTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h4 class="modal-title" id="lblQueryLogsTitle">Query Logs</h4>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="divQueryLogsAlert"></div>
+        <form id="frmQueryLogs" class="filter-grid" autocomplete="off">
+          <div class="filter-field">
+            <label for="txtQueryLogQName">Domain</label>
+            <input type="text" id="txtQueryLogQName" placeholder="example.com" spellcheck="false">
+          </div>
+          <div class="filter-field">
+            <label for="txtQueryLogClientIpAddress">Client IP Address</label>
+            <input type="text" id="txtQueryLogClientIpAddress" placeholder="192.0.2.1" spellcheck="false">
+          </div>
+          <div class="filter-field">
+            <label for="optQueryLogsResponseCode">RCODE</label>
+            <select id="optQueryLogsResponseCode">
+              <option value="">All</option>
+              <option value="NOERROR">NOERROR</option>
+              <option value="SERVFAIL">SERVFAIL</option>
+              <option value="NXDOMAIN">NXDOMAIN</option>
+              <option value="REFUSED">REFUSED</option>
+              <option value="FORMERR">FORMERR</option>
+              <option value="NOTIMP">NOTIMP</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="optQueryLogsResponseType">Response Type</label>
+            <select id="optQueryLogsResponseType">
+              <option value="">All</option>
+              <option value="Authoritative">Authoritative</option>
+              <option value="Recursive">Recursive</option>
+              <option value="Cached">Cached</option>
+              <option value="Blocked">Blocked</option>
+              <option value="Dropped">Dropped</option>
+              <option value="Refused">Refused</option>
+              <option value="Error">Error</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="optQueryLogsProtocol">Protocol</label>
+            <select id="optQueryLogsProtocol">
+              <option value="">All</option>
+              <option value="Udp">Udp</option>
+              <option value="Tcp">Tcp</option>
+              <option value="Https">Https</option>
+              <option value="Tls">Tls</option>
+              <option value="Quic">Quic</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="txtQueryLogQType">Type</label>
+            <select id="txtQueryLogQType">
+              <option value="">All</option>
+              <option value="A">A</option>
+              <option value="AAAA">AAAA</option>
+              <option value="CNAME">CNAME</option>
+              <option value="MX">MX</option>
+              <option value="TXT">TXT</option>
+              <option value="NS">NS</option>
+              <option value="SOA">SOA</option>
+              <option value="PTR">PTR</option>
+              <option value="SRV">SRV</option>
+              <option value="HTTPS">HTTPS</option>
+              <option value="SVCB">SVCB</option>
+              <option value="DS">DS</option>
+              <option value="DNSKEY">DNSKEY</option>
+              <option value="ANY">ANY</option>
+            </select>
+          </div>
+          <div class="filter-actions">
+            <button type="submit" class="primary" id="btnQueryLogsShow">Show</button>
+            <button type="button" class="ghost" id="btnQueryLogsReset">Reset</button>
+          </div>
+        </form>
+        <div id="divQueryLogsLoader" class="modal-loader" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <span class="muted">Loading&hellip;</span>
+        </div>
+        <div id="divQueryLogsTable" hidden>
+          <div class="pagination-bar">
+            <span id="tableQueryLogsTopStatus" class="muted"></span>
+            <div class="pagination" id="tableQueryLogsTopPagination"></div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table query-logs-table" aria-label="Query logs">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Timestamp</th>
+                  <th>Client IP Address</th>
+                  <th>Protocol</th>
+                  <th>Response Type</th>
+                  <th>RCODE</th>
+                  <th>Domain</th>
+                  <th>Type</th>
+                  <th>Class</th>
+                  <th class="menu-col"><span class="visually-hidden">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody id="tableQueryLogsBody"></tbody>
+            </table>
+          </div>
+          <div class="pagination-bar">
+            <span id="tableQueryLogsFooterStatus" class="muted"></span>
+            <div class="pagination" id="tableQueryLogsFooterPagination"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost" data-close-modal>Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="modalDnsClient" class="modal-backdrop" hidden>
+  <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="lblDnsClientTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h4 class="modal-title" id="lblDnsClientTitle">DNS Client</h4>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="divDnsClientAlert"></div>
+        <form id="frmDnsClient" class="dns-client-form" autocomplete="off">
+          <div class="inline">
+            <input type="text" id="txtDnsClientDomain" placeholder="example.com" aria-label="Domain name" spellcheck="false" required>
+            <select id="optDnsClientType" aria-label="Record type">
+              <option value="A">A</option>
+              <option value="AAAA">AAAA</option>
+              <option value="CNAME">CNAME</option>
+              <option value="MX">MX</option>
+              <option value="TXT">TXT</option>
+              <option value="NS">NS</option>
+              <option value="SOA">SOA</option>
+              <option value="PTR">PTR</option>
+              <option value="SRV">SRV</option>
+              <option value="HTTPS">HTTPS</option>
+              <option value="SVCB">SVCB</option>
+              <option value="DS">DS</option>
+              <option value="DNSKEY">DNSKEY</option>
+              <option value="ANY">ANY</option>
+            </select>
+            <button type="submit" class="primary" id="btnDnsClientResolve">Resolve</button>
+          </div>
+        </form>
+        <div id="divDnsClientLoader" class="modal-loader" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <span class="muted">Resolving&hellip;</span>
+        </div>
+        <div id="divDnsClientResult" class="dns-client-result" hidden>
+          <p class="dns-client-summary" id="divDnsClientSummary"></p>
+          <h5>Answers</h5>
+          <ul id="listDnsClientAnswers" class="answer-list"></ul>
+          <h5>Authorities</h5>
+          <ul id="listDnsClientAuthorities" class="answer-list"></ul>
+          <h5>Additionals</h5>
+          <ul id="listDnsClientAdditionals" class="answer-list"></ul>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost" data-close-modal>Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="rowMenu" class="dropdown-menu row-menu" role="menu" hidden></div>
+<div id="toast-container" class="toast-container" aria-live="polite"></div>
 
 <script>
 (() => {
@@ -293,10 +1174,63 @@
   const $ = (id) => document.getElementById(id);
   const TOKEN_KEY = 'tdns.token';
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const CHART_FONT = '11px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  const PIE_IDS = ['canvasDashboardPie', 'canvasDashboardPie2', 'canvasDashboardPie3'];
+  const STAT_FIELDS = [
+    ['divDashboardStatsTotalQueries', 'totalQueries'],
+    ['divDashboardStatsTotalNoError', 'totalNoError'],
+    ['divDashboardStatsTotalServerFailure', 'totalServerFailure'],
+    ['divDashboardStatsTotalNxDomain', 'totalNxDomain'],
+    ['divDashboardStatsTotalRefused', 'totalRefused'],
+    ['divDashboardStatsTotalAuthHit', 'totalAuthoritative'],
+    ['divDashboardStatsTotalRecursions', 'totalRecursive'],
+    ['divDashboardStatsTotalCacheHit', 'totalCached'],
+    ['divDashboardStatsTotalBlocked', 'totalBlocked'],
+    ['divDashboardStatsTotalDropped', 'totalDropped'],
+    ['divDashboardStatsTotalClients', 'totalClients'],
+    ['divDashboardStatsZones', 'zones'],
+    ['divDashboardStatsCachedEntries', 'cachedEntries'],
+    ['divDashboardStatsAllowedZones', 'allowedZones'],
+    ['divDashboardStatsBlockedZones', 'blockedZones'],
+    ['divDashboardStatsAllowListZones', 'allowListZones'],
+    ['divDashboardStatsBlockListZones', 'blockListZones'],
+  ];
+  const PERCENT_FIELDS = [
+    ['divDashboardStatsTotalNoErrorPercentage', 'totalNoError'],
+    ['divDashboardStatsTotalServerFailurePercentage', 'totalServerFailure'],
+    ['divDashboardStatsTotalNxDomainPercentage', 'totalNxDomain'],
+    ['divDashboardStatsTotalRefusedPercentage', 'totalRefused'],
+    ['divDashboardStatsTotalAuthHitPercentage', 'totalAuthoritative'],
+    ['divDashboardStatsTotalRecursionsPercentage', 'totalRecursive'],
+    ['divDashboardStatsTotalCacheHitPercentage', 'totalCached'],
+    ['divDashboardStatsTotalBlockedPercentage', 'totalBlocked'],
+    ['divDashboardStatsTotalDroppedPercentage', 'totalDropped'],
+  ];
+
+  const chartStates = {
+    canvasDashboardMain: { kind: 'line', labels: [], datasets: [], hidden: null, hover: null, geometry: null },
+    canvasDashboardPie: { kind: 'doughnut', labels: [], values: [], colors: [], hidden: null, hover: null, geometry: null },
+    canvasDashboardPie2: { kind: 'doughnut', labels: [], values: [], colors: [], hidden: null, hover: null, geometry: null },
+    canvasDashboardPie3: { kind: 'doughnut', labels: [], values: [], colors: [], hidden: null, hover: null, geometry: null },
+  };
+
   let token = sessionStorage.getItem(TOKEN_KEY);
   let selectedZone = null;
   let statsTimer = null;
   let totpRequired = false;
+  let currentTab = 'dashboard';
+  let dashboardLoaded = false;
+  let modalStack = [];
+  let rowMenuState = null;
+  let blockingMenuOpen = false;
+  let queryLogsPage = 1;
+  let queryLogsRequestSeq = 0;
+  let topStatsRequestSeq = 0;
+  let resizeFrame = null;
+
+  // ---------------------------------------------------------------------
+  // Basic helpers and HTTP
+  // ---------------------------------------------------------------------
 
   function setMessage(text, kind) {
     const element = $('message');
@@ -332,8 +1266,39 @@
     return data;
   }
 
+  async function compatCall(path, params) {
+    const url = new URL(path, window.location.origin);
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+      }
+    }
+    const headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    let response;
+    try {
+      response = await fetch(url.pathname + url.search, { headers, cache: 'no-store' });
+    } catch (error) {
+      throw new Error('Could not reach the server: ' + error.message);
+    }
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = null; }
+    }
+    if (data && data.status === 'invalid-token') {
+      signOut('Session expired, sign in again.');
+      throw new Error('Session expired, sign in again');
+    }
+    if (!response.ok || !data || data.status !== 'ok') {
+      const detail = (data && (data.errorMessage || data.error)) || ('Request failed (' + response.status + ')');
+      throw new Error(detail);
+    }
+    return data.response !== undefined ? data.response : data;
+  }
+
   function formatCount(value) {
-    return new Intl.NumberFormat().format(value || 0);
+    return new Intl.NumberFormat().format(Number(value) || 0);
   }
 
   function formatDuration(secs) {
@@ -347,6 +1312,51 @@
     return secs + 's';
   }
 
+  function showAlert(kind, title, message, placeholder) {
+    const box = document.createElement('div');
+    box.className = 'alert alert-' + kind;
+    box.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    const strong = document.createElement('strong');
+    strong.textContent = title;
+    const span = document.createElement('span');
+    span.textContent = message;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'alert-close';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.textContent = '\u00D7';
+    close.addEventListener('click', () => box.remove());
+    box.append(strong, span, close);
+    if (placeholder) {
+      placeholder.replaceChildren(box);
+      return;
+    }
+    const toast = $('toast-container');
+    toast.append(box);
+    if (kind !== 'error') setTimeout(() => box.remove(), 6000);
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall through */ }
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  // ---------------------------------------------------------------------
+  // Session, tabs and login
+  // ---------------------------------------------------------------------
+
   function resetLoginForm() {
     totpRequired = false;
     $('login-totp-row').hidden = true;
@@ -355,20 +1365,67 @@
     $('login-error').textContent = '';
   }
 
+  function resetDashboardUi() {
+    dashboardLoaded = false;
+    $('divDashboard').hidden = true;
+    $('divDashboardLoader').hidden = false;
+    for (const id of ['tableTopClients', 'tableTopDomains', 'tableTopBlockedDomains']) {
+      if ($(id)) $(id).replaceChildren();
+    }
+    for (const id of ['legend_canvasDashboardMain', 'legend_canvasDashboardPie', 'legend_canvasDashboardPie2', 'legend_canvasDashboardPie3']) {
+      if ($(id)) $(id).replaceChildren();
+    }
+    for (const id of Object.keys(chartStates)) {
+      const state = chartStates[id];
+      if (state.kind === 'line') { state.labels = []; state.datasets = []; }
+      else { state.labels = []; state.values = []; state.colors = []; }
+      state.hidden = null;
+      state.hover = null;
+      state.geometry = null;
+      hideTooltip(id);
+    }
+    if ($('divTopStatsData')) $('divTopStatsData').hidden = true;
+    if ($('divTopStatsLoader')) $('divTopStatsLoader').hidden = true;
+    if ($('divTopStatsAlert')) $('divTopStatsAlert').replaceChildren();
+    if ($('divQueryLogsAlert')) $('divQueryLogsAlert').replaceChildren();
+    if ($('divQueryLogsTable')) $('divQueryLogsTable').hidden = true;
+    if ($('divQueryLogsLoader')) $('divQueryLogsLoader').hidden = true;
+    if ($('divDnsClientAlert')) $('divDnsClientAlert').replaceChildren();
+    if ($('divDnsClientResult')) $('divDnsClientResult').hidden = true;
+    if ($('divDnsClientLoader')) $('divDnsClientLoader').hidden = true;
+    $('uptime').textContent = '';
+    $('lblDnsServerDomain').textContent = '';
+    $('server-domain').textContent = '';
+  }
+
   function showLogin() {
     $('login-view').hidden = false;
     $('app-view').hidden = true;
     $('session').hidden = true;
     if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+    closeAllModals();
+    closeRowMenu();
+    setBlockingMenu(false);
   }
 
   function showApp() {
     $('login-view').hidden = true;
     $('app-view').hidden = false;
     $('session').hidden = false;
-    refreshAll();
+    updateRangeButtons();
+    selectTab('dashboard');
+    loadUptime();
+    loadZones();
+    loadBlocklistInfo();
+    loadServerDomain();
     loadSecurityStatus();
-    if (!statsTimer) statsTimer = setInterval(loadStats, 5000);
+    if (!statsTimer) {
+      statsTimer = setInterval(() => {
+        if (!token) return;
+        if (currentTab === 'dashboard' && selectedStatsType() === 'lastHour') refreshDashboard(true);
+        loadUptime();
+      }, 60000);
+    }
   }
 
   function signOut(message) {
@@ -379,8 +1436,34 @@
     $('token-box').hidden = true;
     resetLoginForm();
     resetSecurityUi();
+    closeAllModals();
+    closeRowMenu();
+    setBlockingMenu(false);
+    resetDashboardUi();
     showLogin();
     $('login-error').textContent = message || '';
+  }
+
+  function selectTab(name) {
+    currentTab = name;
+    document.querySelectorAll('.nav-tabs [data-tab]').forEach((button) => {
+      const active = button.dataset.tab === name;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+      button.tabIndex = active ? 0 : -1;
+    });
+    document.querySelectorAll('.tab-pane').forEach((pane) => {
+      pane.hidden = pane.id !== 'tab-' + name;
+    });
+    if (!token) return;
+    if (name === 'dashboard') {
+      if (dashboardLoaded) drawAllCharts();
+      refreshDashboard();
+    } else if (name === 'zones') {
+      loadZones();
+    } else if (name === 'server') {
+      loadBlocklistInfo();
+    }
   }
 
   // --- SSO ---------------------------------------------------------------
@@ -417,7 +1500,1236 @@
     }
   }
 
-  // --- Two-factor authentication -----------------------------------------
+  // ---------------------------------------------------------------------
+  // Layout helpers: alerts, modals, row menus, tabs
+  // ---------------------------------------------------------------------
+
+  function openModal(id, focusSelector) {
+    const modal = $(id);
+    if (!modal) return;
+    if (modal.hidden) {
+      modalStack.push({ id, previousFocus: document.activeElement });
+      modal.hidden = false;
+    }
+    modal.style.zIndex = String(200 + modalStack.length * 10);
+    const target = (focusSelector && modal.querySelector(focusSelector)) ||
+      modal.querySelector('[data-close-modal]') || modal.querySelector('button, input, select, textarea');
+    if (target) target.focus({ preventScroll: true });
+  }
+
+  function closeModal(id) {
+    const modal = $(id);
+    if (!modal) return;
+    modal.hidden = true;
+    modal.style.zIndex = '';
+    const index = modalStack.findIndex((entry) => entry.id === id);
+    if (index >= 0) {
+      const entry = modalStack.splice(index, 1)[0];
+      if (entry.previousFocus && document.contains(entry.previousFocus)) {
+        entry.previousFocus.focus({ preventScroll: true });
+      }
+    }
+    if (!modalStack.length && $('rowMenu')) closeRowMenu();
+  }
+
+  function closeAllModals() {
+    while (modalStack.length) closeModal(modalStack[modalStack.length - 1].id);
+  }
+
+  function topModal() {
+    return modalStack.length ? $(modalStack[modalStack.length - 1].id) : null;
+  }
+
+  function trapFocus(event) {
+    const top = topModal();
+    if (!top) return;
+    if (rowMenuState && !$('rowMenu').hidden) return;
+    const focusables = Array.from(top.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => !el.disabled && el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      last.focus();
+      event.preventDefault();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      first.focus();
+      event.preventDefault();
+    } else if (!top.contains(document.activeElement)) {
+      first.focus();
+      event.preventDefault();
+    }
+  }
+
+  function openRowMenu(button, entries) {
+    const menu = $('rowMenu');
+    if (rowMenuState && rowMenuState.button === button && !menu.hidden) {
+      closeRowMenu();
+      return;
+    }
+    closeRowMenu();
+    menu.replaceChildren();
+    for (const entry of entries) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.setAttribute('role', 'menuitem');
+      item.textContent = entry.label;
+      item.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRowMenu();
+        Promise.resolve().then(() => entry.action());
+      });
+      menu.append(item);
+    }
+    menu.hidden = false;
+    const rect = button.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    let left = rect.right - menuRect.width;
+    left = Math.max(8, Math.min(window.innerWidth - menuRect.width - 8, left));
+    let top = rect.bottom + 4;
+    if (top + menuRect.height > window.innerHeight - 8) {
+      top = Math.max(8, rect.top - menuRect.height - 4);
+    }
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+    button.setAttribute('aria-expanded', 'true');
+    rowMenuState = { button, entries };
+    const first = menu.querySelector('button');
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function closeRowMenu() {
+    const menu = $('rowMenu');
+    if (!menu || menu.hidden) return;
+    menu.hidden = true;
+    menu.replaceChildren();
+    if (rowMenuState && rowMenuState.button) rowMenuState.button.setAttribute('aria-expanded', 'false');
+    rowMenuState = null;
+  }
+
+  function setBlockingMenu(open) {
+    const menu = $('mnuDashboardBlockingOptions');
+    const button = $('btnDashboardBlockingOptions');
+    if (!menu || !button) return;
+    blockingMenuOpen = open;
+    menu.hidden = !open;
+    button.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  // ---------------------------------------------------------------------
+  // Charts (self-hosted canvas renderer, no external libraries)
+  // ---------------------------------------------------------------------
+
+  function legendStorageKey(canvasId) {
+    return 'chart_' + canvasId + '_legend';
+  }
+
+  function getHiddenSet(canvasId) {
+    const state = chartStates[canvasId];
+    if (state.hidden instanceof Set) return state.hidden;
+    const hidden = new Set();
+    try {
+      const raw = localStorage.getItem(legendStorageKey(canvasId));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && item.hidden === true && typeof item.title === 'string') hidden.add(item.title);
+          }
+        }
+      }
+    } catch (_) { /* localStorage may be unavailable */ }
+    state.hidden = hidden;
+    return hidden;
+  }
+
+  function saveLegend(canvasId) {
+    const state = chartStates[canvasId];
+    const hidden = getHiddenSet(canvasId);
+    let entries;
+    if (state.kind === 'line') {
+      entries = state.datasets.map((dataset) => ({ title: dataset.label, hidden: hidden.has(dataset.label) }));
+    } else {
+      entries = state.labels.map((label) => ({ title: label, hidden: hidden.has(label) }));
+    }
+    try { localStorage.setItem(legendStorageKey(canvasId), JSON.stringify(entries)); } catch (_) { /* ignore */ }
+  }
+
+  function hideTooltip(canvasId) {
+    const tooltip = $('tooltip_' + canvasId);
+    if (tooltip) {
+      tooltip.hidden = true;
+      tooltip.replaceChildren();
+    }
+  }
+
+  function canvasMetrics(canvas) {
+    const rect = canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
+    const pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    return { ctx, width: rect.width, height: rect.height };
+  }
+
+  function traceSmoothLine(ctx, points, tension) {
+    if (!points.length) return;
+    ctx.moveTo(points[0].x, points[0].y);
+    if (points.length === 1) return;
+    if (points.length === 2) {
+      ctx.lineTo(points[1].x, points[1].y);
+      return;
+    }
+    for (let i = 0; i < points.length - 1; i++) {
+      const p0 = points[i - 1] || points[i];
+      const p1 = points[i];
+      const p2 = points[i + 1];
+      const p3 = points[i + 2] || p2;
+      const cp1x = p1.x + (p2.x - p0.x) * tension;
+      const cp1y = p1.y + (p2.y - p0.y) * tension;
+      const cp2x = p2.x - (p3.x - p1.x) * tension;
+      const cp2y = p2.y - (p3.y - p1.y) * tension;
+      ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+    }
+  }
+
+  function niceStep(rough) {
+    if (!(rough > 0)) return 1;
+    const exp = Math.floor(Math.log10(rough));
+    const base = Math.pow(10, exp);
+    const frac = rough / base;
+    let nice;
+    if (frac <= 1) nice = 1;
+    else if (frac <= 2) nice = 2;
+    else if (frac <= 5) nice = 5;
+    else nice = 10;
+    return nice * base;
+  }
+
+  function formatTickValue(value) {
+    if (Number.isInteger(value)) return value.toLocaleString();
+    return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+
+  function drawChart(canvasId) {
+    const canvas = $(canvasId);
+    const state = chartStates[canvasId];
+    if (!canvas || !state || canvas.offsetParent === null) return;
+    if (state.kind === 'line') drawLineChart(canvas, state);
+    else drawDoughnutChart(canvas, state);
+  }
+
+  function drawAllCharts() {
+    for (const id of Object.keys(chartStates)) drawChart(id);
+  }
+
+  function drawLineChart(canvas, state) {
+    const metrics = canvasMetrics(canvas);
+    if (!metrics) return;
+    const { ctx, width, height } = metrics;
+    const labels = state.labels;
+    const datasets = state.datasets;
+    const hidden = getHiddenSet('canvasDashboardMain');
+    const visible = datasets.filter((dataset) => !hidden.has(dataset.label));
+    const n = labels.length;
+
+    let maxValue = 0;
+    for (const dataset of visible) {
+      for (let i = 0; i < n; i++) {
+        const value = Number(dataset.data[i]) || 0;
+        if (value > maxValue) maxValue = value;
+      }
+    }
+    let step = niceStep(Math.max(1, maxValue) / 5);
+    if (step < 1) step = 1;
+    const yMax = step * 5;
+    const tickValues = [0, step, step * 2, step * 3, step * 4, step * 5];
+    const tickLabels = tickValues.map(formatTickValue);
+
+    ctx.font = CHART_FONT;
+    const maxTickWidth = Math.max(...tickLabels.map((label) => ctx.measureText(label).width));
+    const padLeft = Math.ceil(maxTickWidth) + 14;
+    const padRight = 14;
+    const padTop = 12;
+    const padBottom = 28;
+    const plotLeft = padLeft;
+    const plotTop = padTop;
+    const plotWidth = Math.max(10, width - padLeft - padRight);
+    const plotHeight = Math.max(10, height - padTop - padBottom);
+    const plotBottom = plotTop + plotHeight;
+    const yFor = (value) => plotBottom - (value / yMax) * plotHeight;
+    const xFor = (index) => n <= 1 ? plotLeft + plotWidth / 2 : plotLeft + (index / (n - 1)) * plotWidth;
+
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < tickValues.length; i++) {
+      const y = yFor(tickValues[i]);
+      ctx.strokeStyle = i === 0 ? 'rgba(255,255,255,0.18)' : 'rgba(255,255,255,0.07)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(plotLeft, Math.round(y) + 0.5);
+      ctx.lineTo(plotLeft + plotWidth, Math.round(y) + 0.5);
+      ctx.stroke();
+      ctx.fillStyle = '#8a97a8';
+      ctx.fillText(tickLabels[i], plotLeft - 8, y);
+    }
+
+    if (n > 0) {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = '#8a97a8';
+      let maxLabelWidth = 20;
+      for (let i = 0; i < n; i++) {
+        const w = ctx.measureText(labels[i]).width;
+        if (w > maxLabelWidth) maxLabelWidth = w;
+      }
+      const maxTicks = Math.max(2, Math.floor(plotWidth / (maxLabelWidth + 18)));
+      const tickStep = Math.max(1, Math.ceil(n / maxTicks));
+      const indices = [];
+      for (let i = 0; i < n; i += tickStep) indices.push(i);
+      if (n > 1 && indices[indices.length - 1] !== n - 1) {
+        const lastTick = indices[indices.length - 1];
+        if (n - 1 - lastTick >= Math.ceil(tickStep * 0.6)) indices.push(n - 1);
+      }
+      for (const index of indices) {
+        const label = labels[index];
+        const w = ctx.measureText(label).width;
+        let x = xFor(index);
+        x = Math.max(4 + w / 2, Math.min(width - 4 - w / 2, x));
+        ctx.fillText(label, x, plotBottom + 8);
+      }
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plotLeft, plotTop - 2, plotWidth, plotHeight + 4);
+    ctx.clip();
+
+    if (visible.length && n > 0) {
+      for (const dataset of visible) {
+        const points = [];
+        for (let i = 0; i < n; i++) points.push({ x: xFor(i), y: yFor(Number(dataset.data[i]) || 0) });
+        ctx.beginPath();
+        traceSmoothLine(ctx, points, 0.2);
+        ctx.lineTo(points[points.length - 1].x, yFor(0));
+        ctx.lineTo(points[0].x, yFor(0));
+        ctx.closePath();
+        ctx.fillStyle = dataset.backgroundColor;
+        ctx.fill();
+
+        ctx.beginPath();
+        traceSmoothLine(ctx, points, 0.2);
+        ctx.strokeStyle = dataset.borderColor;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        if (points.length === 1) {
+          ctx.beginPath();
+          ctx.arc(points[0].x, points[0].y, 3, 0, Math.PI * 2);
+          ctx.fillStyle = dataset.borderColor;
+          ctx.fill();
+        } else if (n <= 31) {
+          for (const point of points) {
+            ctx.beginPath();
+            ctx.arc(point.x, point.y, 2.2, 0, Math.PI * 2);
+            ctx.fillStyle = '#10151b';
+            ctx.fill();
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = dataset.borderColor;
+            ctx.stroke();
+          }
+        }
+      }
+      if (state.hover !== null && state.hover >= 0 && state.hover < n) {
+        const hx = xFor(state.hover);
+        ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(hx) + 0.5, plotTop);
+        ctx.lineTo(Math.round(hx) + 0.5, plotBottom);
+        ctx.stroke();
+        for (const dataset of visible) {
+          const hy = yFor(Number(dataset.data[state.hover]) || 0);
+          ctx.beginPath();
+          ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+          ctx.fillStyle = dataset.borderColor;
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#0c0f13';
+          ctx.stroke();
+        }
+      }
+    } else if (n === 0) {
+      ctx.fillStyle = '#8a97a8';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('No Data', plotLeft + plotWidth / 2, plotTop + plotHeight / 2);
+    }
+    ctx.restore();
+
+    state.geometry = {
+      left: plotLeft,
+      top: plotTop,
+      width: plotWidth,
+      height: plotHeight,
+      bottom: plotBottom,
+      n,
+    };
+  }
+
+  function drawDonutSegment(ctx, cx, cy, inner, outer, start, end, color) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, outer, start, end);
+    ctx.arc(cx, cy, inner, end, start, true);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  function drawDoughnutChart(canvas, state) {
+    const metrics = canvasMetrics(canvas);
+    if (!metrics) return;
+    const { ctx, width, height } = metrics;
+    const labels = state.labels;
+    const values = state.values;
+    const colors = state.colors;
+    const hidden = getHiddenSet(canvas.id);
+
+    let total = 0;
+    for (let i = 0; i < labels.length; i++) {
+      if (hidden.has(labels[i])) continue;
+      total += Math.max(0, Number(values[i]) || 0);
+    }
+    const cx = width / 2;
+    const cy = height / 2;
+    const outer = Math.max(20, Math.min(width, height) / 2 - 8);
+    const inner = outer * 0.62;
+
+    if (total <= 0) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, (outer + inner) / 2, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = outer - inner;
+      ctx.stroke();
+      state.geometry = { cx, cy, inner, outer, total: 0, segments: [] };
+      return;
+    }
+
+    let angle = -Math.PI / 2;
+    const segments = [];
+    for (let i = 0; i < labels.length; i++) {
+      const label = labels[i];
+      const value = Number(values[i]) || 0;
+      if (hidden.has(label) || !(value > 0)) continue;
+      const sweep = (value / total) * Math.PI * 2;
+      segments.push({
+        label,
+        index: i,
+        value,
+        start: angle,
+        end: angle + sweep,
+        color: colors.length ? colors[i % colors.length] : '#5eb1ef',
+      });
+      angle += sweep;
+    }
+    state.geometry = { cx, cy, inner, outer, total, segments };
+
+    for (const segment of segments) {
+      if (segment.index === state.hover) continue;
+      drawDonutSegment(ctx, cx, cy, inner, outer, segment.start, segment.end, segment.color);
+    }
+    const active = segments.find((segment) => segment.index === state.hover);
+    if (active) drawDonutSegment(ctx, cx, cy, inner, outer + 5, active.start, active.end, active.color);
+  }
+
+  function renderMainLegend() {
+    const container = $('legend_canvasDashboardMain');
+    const state = chartStates.canvasDashboardMain;
+    const hidden = getHiddenSet('canvasDashboardMain');
+    container.replaceChildren();
+    for (const dataset of state.datasets) {
+      const isHidden = hidden.has(dataset.label);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'legend-item' + (isHidden ? ' hidden' : '');
+      button.setAttribute('aria-pressed', isHidden ? 'false' : 'true');
+      const swatch = document.createElement('span');
+      swatch.className = 'legend-swatch line';
+      swatch.style.backgroundColor = dataset.borderColor;
+      const text = document.createElement('span');
+      text.textContent = dataset.label;
+      button.append(swatch, text);
+      button.addEventListener('click', () => {
+        if (hidden.has(dataset.label)) hidden.delete(dataset.label);
+        else hidden.add(dataset.label);
+        saveLegend('canvasDashboardMain');
+        renderMainLegend();
+        drawChart('canvasDashboardMain');
+      });
+      container.append(button);
+    }
+  }
+
+  function renderPieLegend(canvasId) {
+    const container = $('legend_' + canvasId);
+    const state = chartStates[canvasId];
+    if (!container) return;
+    const hidden = getHiddenSet(canvasId);
+    container.replaceChildren();
+    state.labels.forEach((label, index) => {
+      const color = state.colors.length ? state.colors[index % state.colors.length] : '#5eb1ef';
+      const isHidden = hidden.has(label);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'legend-item' + (isHidden ? ' hidden' : '');
+      button.setAttribute('aria-pressed', isHidden ? 'false' : 'true');
+      const swatch = document.createElement('span');
+      swatch.className = 'legend-swatch';
+      swatch.style.backgroundColor = color;
+      const text = document.createElement('span');
+      text.textContent = label;
+      button.append(swatch, text);
+      button.addEventListener('click', () => {
+        if (hidden.has(label)) hidden.delete(label);
+        else hidden.add(label);
+        saveLegend(canvasId);
+        renderPieLegend(canvasId);
+        drawChart(canvasId);
+      });
+      container.append(button);
+    });
+  }
+
+  function positionTooltip(canvas, tooltip, pointerX, pointerY) {
+    const wrap = tooltip.parentElement;
+    const wrapRect = wrap.getBoundingClientRect();
+    const canvasRect = canvas.getBoundingClientRect();
+    tooltip.hidden = false;
+    const tw = tooltip.offsetWidth;
+    const th = tooltip.offsetHeight;
+    let px = canvasRect.left - wrapRect.left + pointerX + 14;
+    let py = canvasRect.top - wrapRect.top + pointerY - th / 2;
+    if (px + tw > wrapRect.width - 4) px = canvasRect.left - wrapRect.left + pointerX - tw - 14;
+    px = Math.max(4, Math.min(wrapRect.width - tw - 4, px));
+    py = Math.max(4, Math.min(wrapRect.height - th - 4, py));
+    tooltip.style.left = px + 'px';
+    tooltip.style.top = py + 'px';
+  }
+
+  function updateMainTooltip(canvas, index, pointerX, pointerY) {
+    const tooltip = $('tooltip_canvasDashboardMain');
+    if (!tooltip) return;
+    const state = chartStates.canvasDashboardMain;
+    const hidden = getHiddenSet('canvasDashboardMain');
+    tooltip.replaceChildren();
+    const title = document.createElement('div');
+    title.className = 'tooltip-title';
+    title.textContent = state.labels[index] || '';
+    tooltip.append(title);
+    const grid = document.createElement('div');
+    grid.className = 'tooltip-grid';
+    for (const dataset of state.datasets) {
+      if (hidden.has(dataset.label)) continue;
+      const swatch = document.createElement('span');
+      swatch.className = 'legend-swatch line';
+      swatch.style.backgroundColor = dataset.borderColor;
+      const name = document.createElement('span');
+      name.className = 'tooltip-name';
+      name.textContent = dataset.label;
+      const value = document.createElement('span');
+      value.className = 'tooltip-value';
+      value.textContent = formatCount(dataset.data[index] || 0);
+      grid.append(swatch, name, value);
+    }
+    tooltip.append(grid);
+    positionTooltip(canvas, tooltip, pointerX, pointerY);
+  }
+
+  function onMainPointerMove(event) {
+    const canvas = event.currentTarget;
+    const state = chartStates.canvasDashboardMain;
+    const geo = state.geometry;
+    if (!geo || geo.n < 1) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    if (x < geo.left - 4 || x > geo.left + geo.width + 4 || y < geo.top - 4 || y > geo.bottom + 4) {
+      clearMainHover();
+      return;
+    }
+    const ratio = geo.width > 0 ? (x - geo.left) / geo.width : 0;
+    let index = geo.n <= 1 ? 0 : Math.round(ratio * (geo.n - 1));
+    index = Math.max(0, Math.min(geo.n - 1, index));
+    if (state.hover !== index) {
+      state.hover = index;
+      drawChart('canvasDashboardMain');
+    }
+    updateMainTooltip(canvas, index, x, y);
+  }
+
+  function clearMainHover() {
+    const state = chartStates.canvasDashboardMain;
+    if (state.hover !== null) {
+      state.hover = null;
+      drawChart('canvasDashboardMain');
+    }
+    hideTooltip('canvasDashboardMain');
+  }
+
+  function onPiePointerMove(canvasId, event) {
+    const canvas = event.currentTarget;
+    const state = chartStates[canvasId];
+    const geo = state.geometry;
+    if (!geo || !geo.segments || !geo.segments.length) {
+      if (state.hover !== null) { state.hover = null; drawChart(canvasId); }
+      hideTooltip(canvasId);
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const dx = x - geo.cx;
+    const dy = y - geo.cy;
+    const dist = Math.hypot(dx, dy);
+    let hit = null;
+    if (dist >= geo.inner && dist <= geo.outer + 6) {
+      let angle = Math.atan2(dy, dx);
+      if (angle < -Math.PI / 2) angle += Math.PI * 2;
+      for (const segment of geo.segments) {
+        if (angle >= segment.start && angle < segment.end) { hit = segment; break; }
+      }
+    }
+    const nextHover = hit ? hit.index : null;
+    if (state.hover !== nextHover) {
+      state.hover = nextHover;
+      drawChart(canvasId);
+    }
+    if (!hit) {
+      hideTooltip(canvasId);
+      return;
+    }
+    const tooltip = $('tooltip_' + canvasId);
+    if (!tooltip) return;
+    tooltip.replaceChildren();
+    const line = document.createElement('div');
+    line.className = 'tooltip-line';
+    const swatch = document.createElement('span');
+    swatch.className = 'legend-swatch';
+    swatch.style.backgroundColor = hit.color;
+    const label = document.createElement('span');
+    label.textContent = hit.label;
+    const percent = geo.total > 0 ? ((hit.value * 100) / geo.total).toFixed(2) + '%' : '0%';
+    const value = document.createElement('strong');
+    value.textContent = formatCount(hit.value) + ' (' + percent + ')';
+    line.append(swatch, label, value);
+    tooltip.append(line);
+    positionTooltip(canvas, tooltip, x, y);
+  }
+
+  function clearPieHover(canvasId) {
+    const state = chartStates[canvasId];
+    if (state.hover !== null) {
+      state.hover = null;
+      drawChart(canvasId);
+    }
+    hideTooltip(canvasId);
+  }
+
+  // ---------------------------------------------------------------------
+  // Dashboard
+  // ---------------------------------------------------------------------
+
+  function selectedStatsType() {
+    const checked = document.querySelector('input[name="rdStatType"]:checked');
+    return checked ? checked.value : 'lastHour';
+  }
+
+  function updateRangeButtons() {
+    document.querySelectorAll('input[name="rdStatType"]').forEach((radio) => {
+      const label = radio.closest('.range-btn');
+      if (label) label.classList.toggle('active', radio.checked);
+    });
+  }
+
+  function dashboardQueryParams() {
+    const type = selectedStatsType();
+    const params = { type, utc: 'true' };
+    if (type === 'custom') {
+      const startValue = $('dpCustomDayWiseStart').value;
+      const endValue = $('dpCustomDayWiseEnd').value;
+      if (!startValue) {
+        showAlert('warning', 'Missing!', 'Please select a start date.');
+        $('dpCustomDayWiseStart').focus();
+        return null;
+      }
+      if (!endValue) {
+        showAlert('warning', 'Missing!', 'Please select an end date.');
+        $('dpCustomDayWiseEnd').focus();
+        return null;
+      }
+      const startLocal = new Date(startValue);
+      const endLocal = new Date(endValue);
+      if (Number.isNaN(startLocal.getTime())) {
+        showAlert('warning', 'Invalid!', 'Please select a valid start date.');
+        $('dpCustomDayWiseStart').focus();
+        return null;
+      }
+      if (Number.isNaN(endLocal.getTime())) {
+        showAlert('warning', 'Invalid!', 'Please select a valid end date.');
+        $('dpCustomDayWiseEnd').focus();
+        return null;
+      }
+      const startUtcMs = Date.parse(startValue + 'Z');
+      const endUtcMs = Date.parse(endValue + 'Z');
+      const useUtc = !Number.isNaN(startUtcMs) && !Number.isNaN(endUtcMs) &&
+        (Math.trunc((endUtcMs - startUtcMs) / 86400000) + 1) > 7;
+      params.start = useUtc ? new Date(startUtcMs).toISOString() : startLocal.toISOString();
+      params.end = useUtc ? new Date(endUtcMs).toISOString() : endLocal.toISOString();
+    }
+    return params;
+  }
+
+  function formatChartLabels(rawLabels, labelFormat) {
+    const utcFormats = new Set(['MM/DD', 'DD/MM', 'MM/YYYY']);
+    const useUtc = utcFormats.has(labelFormat);
+    const pad = (value) => String(value).padStart(2, '0');
+    return rawLabels.map((raw) => {
+      const value = typeof raw === 'string' ? raw : String(raw);
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return value;
+      const year = useUtc ? date.getUTCFullYear() : date.getFullYear();
+      const month = pad((useUtc ? date.getUTCMonth() : date.getMonth()) + 1);
+      const day = pad(useUtc ? date.getUTCDate() : date.getDate());
+      const hours = pad(useUtc ? date.getUTCHours() : date.getHours());
+      const minutes = pad(useUtc ? date.getUTCMinutes() : date.getMinutes());
+      switch (labelFormat) {
+        case 'HH:mm': return hours + ':' + minutes;
+        case 'MM/DD HH:00': return month + '/' + day + ' ' + hours + ':00';
+        case 'DD/MM HH:00': return day + '/' + month + ' ' + hours + ':00';
+        case 'MM/DD': return month + '/' + day;
+        case 'DD/MM': return day + '/' + month;
+        case 'MM/YYYY': return month + '/' + year;
+        case 'MM/DD HH:mm': return month + '/' + day + ' ' + hours + ':' + minutes;
+        case 'DD/MM HH:mm': return day + '/' + month + ' ' + hours + ':' + minutes;
+        default: return value;
+      }
+    });
+  }
+
+  // Upstream uses near-black colors (e.g. Dropped / CNAME) that are designed
+  // for a light theme; lift them to a visible neutral gray on this dark theme.
+  function readableChartColor(color) {
+    const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(String(color).trim());
+    if (!match) return color;
+    const r = Number(match[1]);
+    const g = Number(match[2]);
+    const b = Number(match[3]);
+    const alpha = match[4] !== undefined ? match[4] : '1';
+    if (Math.max(r, g, b) > 70) return color;
+    return 'rgba(190, 190, 190, ' + alpha + ')';
+  }
+
+  function setupMainChart(chartData) {
+    const state = chartStates.canvasDashboardMain;
+    const labelFormat = chartData && typeof chartData.labelFormat === 'string' ? chartData.labelFormat : '';
+    const rawLabels = chartData && Array.isArray(chartData.labels) ? chartData.labels : [];
+    const rawDatasets = chartData && Array.isArray(chartData.datasets) ? chartData.datasets : [];
+    state.labels = formatChartLabels(rawLabels, labelFormat);
+    state.datasets = rawDatasets
+      .filter((dataset) => dataset && typeof dataset.label === 'string')
+      .map((dataset) => ({
+        label: dataset.label,
+        data: Array.isArray(dataset.data) ? dataset.data.map((value) => Number(value) || 0) : [],
+        borderColor: readableChartColor(typeof dataset.borderColor === 'string' ? dataset.borderColor : '#5eb1ef'),
+        backgroundColor: readableChartColor(typeof dataset.backgroundColor === 'string' ? dataset.backgroundColor : 'rgba(94,177,239,0.1)'),
+      }));
+    state.hover = null;
+    hideTooltip('canvasDashboardMain');
+    renderMainLegend();
+  }
+
+  function setupPieChart(canvasId, chartData) {
+    const state = chartStates[canvasId];
+    const labels = chartData && Array.isArray(chartData.labels) ? chartData.labels.map(String) : [];
+    const datasets = chartData && Array.isArray(chartData.datasets) ? chartData.datasets : [];
+    const dataset = datasets[0] || {};
+    const values = Array.isArray(dataset.data) ? dataset.data.map((value) => Number(value) || 0) : [];
+    const colors = Array.isArray(dataset.backgroundColor) ? dataset.backgroundColor.map((color) => readableChartColor(String(color))) : [];
+    while (values.length < labels.length) values.push(0);
+    state.labels = labels;
+    state.values = values;
+    state.colors = colors;
+    state.hover = null;
+    hideTooltip(canvasId);
+    renderPieLegend(canvasId);
+  }
+
+  function renderDashboard(data) {
+    const stats = (data && data.stats) || {};
+    for (const [id, key] of STAT_FIELDS) {
+      const element = $(id);
+      if (element) element.textContent = formatCount(stats[key]);
+    }
+    const totalQueries = Number(stats.totalQueries) || 0;
+    for (const [id, key] of PERCENT_FIELDS) {
+      const element = $(id);
+      if (!element) continue;
+      if (totalQueries > 0) {
+        element.textContent = ((Number(stats[key]) || 0) * 100 / totalQueries).toFixed(2) + '%';
+      } else {
+        element.textContent = '0%';
+      }
+    }
+
+    setupMainChart((data && data.mainChartData) || {});
+    setupPieChart('canvasDashboardPie', (data && data.queryResponseChartData) || {});
+    setupPieChart('canvasDashboardPie2', (data && data.queryTypeChartData) || {});
+    setupPieChart('canvasDashboardPie3', (data && data.protocolTypeChartData) || {});
+
+    renderTopTable($('tableTopClients'), (data && data.topClients) || [], 'clients', null);
+    renderTopTable($('tableTopDomains'), (data && data.topDomains) || [], 'domains', null);
+    renderTopTable($('tableTopBlockedDomains'), (data && data.topBlockedDomains) || [], 'blocked', null);
+  }
+
+  async function refreshDashboard(hideLoader) {
+    if (!token || currentTab !== 'dashboard') return;
+    const params = dashboardQueryParams();
+    if (!params) return;
+    const loader = $('divDashboardLoader');
+    const dashboard = $('divDashboard');
+    if (!hideLoader) {
+      dashboard.hidden = true;
+      loader.hidden = false;
+    }
+    try {
+      const data = await compatCall('/api/dashboard/stats/get', params);
+      if (!token) return;
+      renderDashboard(data);
+      dashboardLoaded = true;
+      loader.hidden = true;
+      dashboard.hidden = false;
+      drawAllCharts();
+    } catch (error) {
+      if (!token) return;
+      loader.hidden = true;
+      if (!dashboardLoaded) dashboard.hidden = true;
+      showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  function tdText(text) {
+    const td = document.createElement('td');
+    td.textContent = text;
+    return td;
+  }
+
+  function renderTopTable(tbody, items, kind, alertPlaceholder) {
+    if (!tbody) return;
+    tbody.replaceChildren();
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = tdText('No Data');
+      td.colSpan = 3;
+      td.className = 'empty-row';
+      tr.append(td);
+      tbody.append(tr);
+      return;
+    }
+    list.forEach((item) => {
+      const tr = document.createElement('tr');
+      if (kind === 'clients') {
+        if (item.rateLimited) tr.className = 'rate-limited';
+        const tdName = document.createElement('td');
+        tdName.append(document.createTextNode(String(item.name || '')));
+        if (item.rateLimited) tdName.append(document.createTextNode(' (rate limited)'));
+        tdName.append(document.createElement('br'));
+        const domain = typeof item.domain === 'string' && item.domain ? item.domain : '.';
+        tdName.append(document.createTextNode(domain));
+        tr.append(tdName);
+        tr.append(tdText(formatCount(item.hits)));
+      } else {
+        const tdName = document.createElement('td');
+        const display = typeof item.nameIdn === 'string' && item.nameIdn
+          ? item.nameIdn
+          : (item.name ? String(item.name) : '.');
+        tdName.textContent = display;
+        tr.append(tdName);
+        tr.append(tdText(formatCount(item.hits)));
+      }
+      const tdMenu = document.createElement('td');
+      tdMenu.className = 'menu-col';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'row-menu-btn';
+      button.setAttribute('aria-label', 'Options for ' + (kind === 'clients' ? String(item.name || '') : String(item.name || '.')));
+      button.setAttribute('aria-haspopup', 'menu');
+      button.setAttribute('aria-expanded', 'false');
+      button.textContent = '\u22EE';
+      button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const entries = [];
+        if (kind === 'clients') {
+          entries.push({ label: 'Show Query Logs', action: () => openQueryLogs({ clientIp: item.name, alertPlaceholder }) });
+        } else {
+          const domain = item.name || '';
+          entries.push({ label: 'Show Query Logs', action: () => openQueryLogs({ domain, alertPlaceholder }) });
+          entries.push({ label: 'Query DNS Server', action: () => openDnsClient(domain || '.', 'A') });
+          if (kind === 'domains') {
+            entries.push({ label: 'Block Domain', action: () => blockDomain(domain, alertPlaceholder) });
+          } else {
+            entries.push({ label: 'Allow Domain', action: () => allowDomain(domain, alertPlaceholder) });
+          }
+        }
+        openRowMenu(button, entries);
+      });
+      tdMenu.append(button);
+      tr.append(tdMenu);
+      tbody.append(tr);
+    });
+  }
+
+  async function showTopStats(statsType, limit) {
+    if (!token) return;
+    const params = dashboardQueryParams();
+    if (!params) return;
+    params.statsType = statsType;
+    params.limit = String(limit);
+    let titleLabel = 'Top ' + limit + ' Clients';
+    if (statsType === 'TopDomains') titleLabel = 'Top ' + limit + ' Domains';
+    else if (statsType === 'TopBlockedDomains') titleLabel = 'Top ' + limit + ' Blocked Domains';
+    $('lblTopStatsTitle').textContent = titleLabel;
+    $('divTopStatsAlert').replaceChildren();
+    $('divTopStatsData').hidden = true;
+    $('divTopStatsLoader').hidden = false;
+    for (const id of ['tableTopStatsClients', 'tableTopStatsDomains', 'tableTopStatsBlockedDomains']) $(id).hidden = true;
+    for (const id of ['tbodyTopStatsClients', 'tbodyTopStatsDomains', 'tbodyTopStatsBlockedDomains']) $(id).replaceChildren();
+    for (const id of ['tfootTopStatsClients', 'tfootTopStatsDomains', 'tfootTopStatsBlockedDomains']) $(id).textContent = '';
+    openModal('modalTopStats', '.modal-close');
+    const seq = ++topStatsRequestSeq;
+    try {
+      const data = await compatCall('/api/dashboard/stats/getTop', params);
+      if (seq !== topStatsRequestSeq || !token) return;
+      $('divTopStatsLoader').hidden = true;
+      $('divTopStatsData').hidden = false;
+      $('divTopStatsData').scrollTop = 0;
+      const alertPlaceholder = $('divTopStatsAlert');
+      if (data && Array.isArray(data.topClients)) {
+        renderTopTable($('tbodyTopStatsClients'), data.topClients, 'clients', alertPlaceholder);
+        $('tfootTopStatsClients').textContent = data.topClients.length ? 'Total Clients: ' + data.topClients.length : '';
+        $('tableTopStatsClients').hidden = false;
+      } else if (data && Array.isArray(data.topDomains)) {
+        renderTopTable($('tbodyTopStatsDomains'), data.topDomains, 'domains', alertPlaceholder);
+        $('tfootTopStatsDomains').textContent = data.topDomains.length ? 'Total Domains: ' + data.topDomains.length : '';
+        $('tableTopStatsDomains').hidden = false;
+      } else if (data && Array.isArray(data.topBlockedDomains)) {
+        renderTopTable($('tbodyTopStatsBlockedDomains'), data.topBlockedDomains, 'blocked', alertPlaceholder);
+        $('tfootTopStatsBlockedDomains').textContent = data.topBlockedDomains.length ? 'Total Domains: ' + data.topBlockedDomains.length : '';
+        $('tableTopStatsBlockedDomains').hidden = false;
+      }
+    } catch (error) {
+      if (seq !== topStatsRequestSeq || !token) return;
+      $('divTopStatsLoader').hidden = true;
+      showAlert('error', 'Error!', error.message, $('divTopStatsAlert'));
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Blocking controls and domain overrides
+  // ---------------------------------------------------------------------
+
+  async function openBlockingMenu() {
+    setBlockingMenu(true);
+    $('mnuDashboardBlockingOptionsEnableBlocking').hidden = true;
+    $('mnuDashboardBlockingOptionsDisableBlocking').hidden = true;
+    try {
+      const settings = await compatCall('/api/settings/get');
+      if (!blockingMenuOpen) return;
+      if (settings && settings.enableBlocking) {
+        $('mnuDashboardBlockingOptionsDisableBlocking').hidden = false;
+      } else {
+        $('mnuDashboardBlockingOptionsEnableBlocking').hidden = false;
+      }
+    } catch (error) {
+      if (!token) return;
+      if (blockingMenuOpen) showAlert('error', 'Error!', error.message);
+    }
+  }
+
+  async function blockDomain(domain, alertPlaceholder) {
+    try {
+      await compatCall('/api/blocked/add', { domain });
+      showAlert('success', 'Blocked!', "Domain '" + domain + "' was added to Blocked Zone successfully.", alertPlaceholder);
+      refreshDashboard(true);
+    } catch (error) {
+      if (!token) return;
+      showAlert('error', 'Error!', error.message, alertPlaceholder);
+    }
+  }
+
+  async function allowDomain(domain, alertPlaceholder) {
+    try {
+      await compatCall('/api/allowed/add', { domain });
+      showAlert('success', 'Allowed!', "Domain '" + domain + "' was added to Allowed Zone successfully.", alertPlaceholder);
+      refreshDashboard(true);
+    } catch (error) {
+      if (!token) return;
+      showAlert('error', 'Error!', error.message, alertPlaceholder);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Query logs modal
+  // ---------------------------------------------------------------------
+
+  let modalQueryLogsBound = false;
+
+  function resetQueryLogsForm() {
+    const form = $('frmQueryLogs');
+    if (form) form.reset();
+  }
+
+  function openQueryLogs(options) {
+    options = options || {};
+    if (modalStack.some((entry) => entry.id === 'modalTopStats')) closeModal('modalTopStats');
+    resetQueryLogsForm();
+    $('divQueryLogsAlert').replaceChildren();
+    $('divQueryLogsTable').hidden = true;
+    if (options.domain !== undefined && options.domain !== null) {
+      $('txtQueryLogQName').value = options.domain === '' ? '.' : String(options.domain);
+    }
+    if (options.clientIp !== undefined && options.clientIp !== null) {
+      $('txtQueryLogClientIpAddress').value = String(options.clientIp);
+    }
+    queryLogsPage = 1;
+    openModal('modalQueryLogs', '#btnQueryLogsShow');
+    loadQueryLogs(1);
+  }
+
+  function formatLocalTimestamp(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value || '');
+    return date.toLocaleString();
+  }
+
+  function renderPagination(container, pageNumber, totalPages) {
+    container.replaceChildren();
+    if (totalPages <= 0) return;
+    const makeButton = (label, target, options) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'page-btn' + (options && options.active ? ' active' : '');
+      button.textContent = label;
+      if (options && options.ariaLabel) button.setAttribute('aria-label', options.ariaLabel);
+      button.addEventListener('click', () => loadQueryLogs(target));
+      container.append(button);
+    };
+    if (pageNumber > 1) {
+      makeButton('\u00AB', 1, { ariaLabel: 'First' });
+      makeButton('\u2039', pageNumber - 1, { ariaLabel: 'Previous' });
+    }
+    let pageStart = Math.max(1, pageNumber - 5);
+    let pageEnd = pageStart + 9;
+    if (pageEnd > totalPages) {
+      const diff = pageEnd - totalPages;
+      pageEnd = totalPages;
+      pageStart = Math.max(1, pageStart - diff);
+    }
+    for (let page = pageStart; page <= pageEnd; page++) {
+      makeButton(String(page), page, { active: page === pageNumber });
+    }
+    if (pageNumber < totalPages) {
+      makeButton('\u203A', pageNumber + 1, { ariaLabel: 'Next' });
+      makeButton('\u00BB', totalPages, { ariaLabel: 'Last' });
+    }
+  }
+
+  function renderQueryLogs(data) {
+    const entries = data && Array.isArray(data.entries) ? data.entries : [];
+    const tbody = $('tableQueryLogsBody');
+    tbody.replaceChildren();
+    if (!entries.length) {
+      const tr = document.createElement('tr');
+      const td = tdText('No Data');
+      td.colSpan = 10;
+      td.className = 'empty-row';
+      tr.append(td);
+      tbody.append(tr);
+    } else {
+      for (const entry of entries) {
+        const tr = document.createElement('tr');
+        tr.append(tdText(String(entry.rowNumber !== undefined ? entry.rowNumber : '')));
+        tr.append(tdText(formatLocalTimestamp(entry.timestamp)));
+        tr.append(tdText(String(entry.clientIpAddress || '')));
+        tr.append(tdText(String(entry.protocol || '')));
+        tr.append(tdText(String(entry.responseType || '')));
+        tr.append(tdText(String(entry.rcode || '')));
+        const domainCell = tdText(entry.qname ? String(entry.qname) : '.');
+        domainCell.className = 'wrap';
+        tr.append(domainCell);
+        tr.append(tdText(String(entry.qtype || '')));
+        tr.append(tdText(String(entry.qclass || '')));
+        const tdMenu = document.createElement('td');
+        tdMenu.className = 'menu-col';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'row-menu-btn';
+        button.setAttribute('aria-label', 'Options for ' + (entry.qname || '.'));
+        button.setAttribute('aria-haspopup', 'menu');
+        button.setAttribute('aria-expanded', 'false');
+        button.textContent = '\u22EE';
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const qname = entry.qname || '.';
+          const items = [
+            { label: 'Query DNS Server', action: () => openDnsClient(qname, entry.qtype || 'A') },
+          ];
+          const responseType = String(entry.responseType || '').toLowerCase();
+          if (responseType === 'blocked' || responseType === 'upstreamblocked' || responseType === 'upstreamblockedcached') {
+            items.push({ label: 'Allow Domain', action: () => allowDomain(entry.qname || '', $('divQueryLogsAlert')) });
+          } else {
+            items.push({ label: 'Block Domain', action: () => blockDomain(entry.qname || '', $('divQueryLogsAlert')) });
+          }
+          openRowMenu(button, items);
+        });
+        tdMenu.append(button);
+        tr.append(tdMenu);
+        tbody.append(tr);
+      }
+    }
+    const pageNumber = Number(data.pageNumber) || 1;
+    const totalPages = Number(data.totalPages) || 0;
+    const totalEntries = Number(data.totalEntries) || 0;
+    let statusText;
+    if (entries.length > 0) {
+      statusText = entries[0].rowNumber + '-' + entries[entries.length - 1].rowNumber +
+        ' (' + entries.length + ') of ' + totalEntries + ' logs (page ' + pageNumber + ' of ' + totalPages + ')';
+    } else {
+      statusText = '0 logs';
+    }
+    $('tableQueryLogsTopStatus').textContent = statusText;
+    $('tableQueryLogsFooterStatus').textContent = statusText;
+    renderPagination($('tableQueryLogsTopPagination'), pageNumber, totalPages);
+    renderPagination($('tableQueryLogsFooterPagination'), pageNumber, totalPages);
+    $('divQueryLogsTable').hidden = false;
+  }
+
+  async function loadQueryLogs(pageNumber) {
+    if (!token) return;
+    const page = pageNumber === undefined || pageNumber === null ? queryLogsPage : pageNumber;
+    const params = { pageNumber: String(page), entriesPerPage: '25', descendingOrder: 'true' };
+    const qname = $('txtQueryLogQName').value.trim();
+    const clientIp = $('txtQueryLogClientIpAddress').value.trim();
+    const protocol = $('optQueryLogsProtocol').value;
+    const responseType = $('optQueryLogsResponseType').value;
+    const rcode = $('optQueryLogsResponseCode').value;
+    const qtype = $('txtQueryLogQType').value;
+    if (qname) params.qname = qname;
+    if (clientIp) params.clientIpAddress = clientIp;
+    if (protocol) params.protocol = protocol;
+    if (responseType) params.responseType = responseType;
+    if (rcode) params.rcode = rcode;
+    if (qtype) params.qtype = qtype;
+    const seq = ++queryLogsRequestSeq;
+    $('divQueryLogsTable').hidden = true;
+    $('divQueryLogsLoader').hidden = false;
+    try {
+      const data = await compatCall('/api/logs/query', params);
+      if (seq !== queryLogsRequestSeq || !token) return;
+      queryLogsPage = Number(data.pageNumber) || 1;
+      renderQueryLogs(data);
+    } catch (error) {
+      if (seq !== queryLogsRequestSeq || !token) return;
+      showAlert('error', 'Error!', error.message, $('divQueryLogsAlert'));
+    } finally {
+      if (seq === queryLogsRequestSeq) $('divQueryLogsLoader').hidden = true;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // DNS client modal
+  // ---------------------------------------------------------------------
+
+  function fillAnswerList(id, items) {
+    const list = $(id);
+    if (!list) return;
+    list.replaceChildren();
+    if (!items.length) {
+      const li = document.createElement('li');
+      li.className = 'muted';
+      li.textContent = '(empty)';
+      list.append(li);
+      return;
+    }
+    for (const item of items) {
+      const li = document.createElement('li');
+      li.textContent = String(item);
+      list.append(li);
+    }
+  }
+
+  function renderDnsClientResult(result) {
+    const rcode = result && result.rcode !== undefined ? String(result.rcode) : '';
+    const authoritative = result && result.authoritative ? 'true' : 'false';
+    $('divDnsClientSummary').textContent = 'Response Code: ' + rcode + ' | Authoritative: ' + authoritative;
+    fillAnswerList('listDnsClientAnswers', result && Array.isArray(result.answers) ? result.answers : []);
+    fillAnswerList('listDnsClientAuthorities', result && Array.isArray(result.authorities) ? result.authorities : []);
+    fillAnswerList('listDnsClientAdditionals', result && Array.isArray(result.additionals) ? result.additionals : []);
+    $('divDnsClientResult').hidden = false;
+  }
+
+  async function resolveDnsClient() {
+    const domain = $('txtDnsClientDomain').value.trim();
+    if (!domain) {
+      showAlert('warning', 'Missing!', 'Please enter a domain name to resolve.', $('divDnsClientAlert'));
+      $('txtDnsClientDomain').focus();
+      return;
+    }
+    const type = $('optDnsClientType').value;
+    $('divDnsClientAlert').replaceChildren();
+    $('divDnsClientResult').hidden = true;
+    $('divDnsClientLoader').hidden = false;
+    try {
+      const result = await api('/api/dnsClient/resolve?name=' + encodeURIComponent(domain) + '&type=' + encodeURIComponent(type));
+      if (!token) return;
+      renderDnsClientResult(result);
+    } catch (error) {
+      if (!token) return;
+      showAlert('error', 'Error!', error.message, $('divDnsClientAlert'));
+    } finally {
+      if (token) $('divDnsClientLoader').hidden = true;
+    }
+  }
+
+  function openDnsClient(domain, type) {
+    if (modalStack.some((entry) => entry.id === 'modalTopStats')) closeModal('modalTopStats');
+    $('divDnsClientAlert').replaceChildren();
+    $('divDnsClientResult').hidden = true;
+    $('divDnsClientLoader').hidden = true;
+    $('txtDnsClientDomain').value = domain || '';
+    const select = $('optDnsClientType');
+    const desired = String(type || 'A').toUpperCase();
+    let matched = false;
+    for (const option of select.options) {
+      if (option.value.toUpperCase() === desired) { select.value = option.value; matched = true; break; }
+    }
+    if (!matched) select.value = 'A';
+    openModal('modalDnsClient', '#btnDnsClientResolve');
+    resolveDnsClient();
+  }
+
+  // ---------------------------------------------------------------------
+  // Two-factor authentication
+  // ---------------------------------------------------------------------
 
   function setTwofaMessage(text, kind) {
     const element = $('twofa-message');
@@ -478,24 +2790,9 @@
     return true;
   }
 
-  async function copyText(text) {
-    if (navigator.clipboard && window.isSecureContext) {
-      try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall through */ }
-    }
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.append(area);
-    area.select();
-    let ok = false;
-    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
-    area.remove();
-    return ok;
-  }
-
-  // --- Data loading ------------------------------------------------------
+  // ---------------------------------------------------------------------
+  // Existing console data loading
+  // ---------------------------------------------------------------------
 
   async function loadHealth() {
     try {
@@ -506,20 +2803,26 @@
     } catch (_) { /* the console still works without the version badge */ }
   }
 
-  async function loadStats() {
+  async function loadUptime() {
+    if (!token) return;
     try {
       const stats = await api('/api/dashboard/stats');
-      $('stat-queries').textContent = formatCount(stats.total_queries);
-      $('stat-qps').textContent = (stats.qps_1m || 0).toFixed(2);
-      const hits = stats.cache ? stats.cache.hits : 0;
-      const misses = stats.cache ? stats.cache.misses : 0;
-      const lookups = hits + misses;
-      $('stat-cache').textContent = lookups ? ((hits / lookups) * 100).toFixed(1) + '%' : '\u2013';
-      $('stat-blocked').textContent = formatCount(stats.blocked_queries);
+      if (!token) return;
       $('uptime').textContent = 'up ' + formatDuration(stats.uptime_secs);
-    } catch (error) {
-      setMessage(error.message, 'error');
-    }
+    } catch (_) { /* header badge is best effort */ }
+  }
+
+  async function loadServerDomain() {
+    if (!token) return;
+    try {
+      const settings = await compatCall('/api/settings/get');
+      if (!token || !settings) return;
+      const domain = typeof settings.dnsServerDomain === 'string' ? settings.dnsServerDomain : '';
+      if (domain) {
+        $('lblDnsServerDomain').textContent = ' (' + domain + ')';
+        $('server-domain').textContent = domain;
+      }
+    } catch (_) { /* viewers without Settings view still see the dashboard */ }
   }
 
   async function loadBlocklistInfo() {
@@ -588,13 +2891,9 @@
     }
   }
 
-  function refreshAll() {
-    loadStats();
-    loadZones();
-    loadBlocklistInfo();
-  }
-
-  // --- Login -------------------------------------------------------------
+  // ---------------------------------------------------------------------
+  // Login
+  // ---------------------------------------------------------------------
 
   async function submitLogin(event) {
     event.preventDefault();
@@ -658,7 +2957,9 @@
     }
   }
 
-  // --- Event wiring ------------------------------------------------------
+  // ---------------------------------------------------------------------
+  // Event wiring
+  // ---------------------------------------------------------------------
 
   $('login-form').addEventListener('submit', submitLogin);
 
@@ -671,6 +2972,173 @@
     signOut();
   });
 
+  document.querySelectorAll('.nav-tabs [data-tab]').forEach((button) => {
+    button.addEventListener('click', () => selectTab(button.dataset.tab));
+  });
+
+  // Dashboard range controls
+  document.querySelectorAll('input[name="rdStatType"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      updateRangeButtons();
+      const type = selectedStatsType();
+      const customBox = $('divCustomDayWise');
+      if (type === 'custom') {
+        customBox.hidden = false;
+        if (!$('dpCustomDayWiseStart').value) { $('dpCustomDayWiseStart').focus(); return; }
+        if (!$('dpCustomDayWiseEnd').value) { $('dpCustomDayWiseEnd').focus(); return; }
+        refreshDashboard();
+      } else {
+        customBox.hidden = true;
+        refreshDashboard();
+      }
+    });
+  });
+  $('btnCustomDayWise').addEventListener('click', () => refreshDashboard());
+
+  document.querySelectorAll('.stats-panel a.stats-item').forEach((anchor) => {
+    anchor.addEventListener('click', (event) => event.preventDefault());
+  });
+
+  document.querySelectorAll('[data-top-stats]').forEach((button) => {
+    button.addEventListener('click', () => showTopStats(button.dataset.topStats, 1000));
+  });
+
+  // Blocking menu
+  $('btnDashboardBlockingOptions').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (blockingMenuOpen) setBlockingMenu(false);
+    else openBlockingMenu();
+  });
+  document.querySelectorAll('[data-blocking-action]').forEach((button) => {
+    button.addEventListener('click', async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const action = button.dataset.blockingAction;
+      setBlockingMenu(false);
+      if (action === 'enable') {
+        if (!confirm('Are you sure you want to enable blocking?')) return;
+        try {
+          await compatCall('/api/settings/set', { enableBlocking: 'true' });
+          showAlert('success', 'Blocking Enabled!', 'Blocking was enabled successfully.');
+          refreshDashboard(true);
+        } catch (error) {
+          if (token) showAlert('error', 'Error!', error.message);
+        }
+      } else if (action === 'disable') {
+        if (!confirm('Are you sure you want to disable blocking?')) return;
+        try {
+          await compatCall('/api/settings/set', { enableBlocking: 'false' });
+          showAlert('success', 'Blocking Disabled!', 'Blocking was disabled successfully.');
+          refreshDashboard(true);
+        } catch (error) {
+          if (token) showAlert('error', 'Error!', error.message);
+        }
+      } else if (action === 'temporary') {
+        const minutes = Number(button.dataset.minutes);
+        if (!confirm('Are you sure to temporarily disable blocking for ' + minutes + ' minute(s)?')) return;
+        try {
+          await compatCall('/api/settings/temporaryDisableBlocking', { minutes: String(minutes) });
+          showAlert('success', 'Blocking Disabled!', 'Blocking was successfully disabled temporarily for ' + minutes + ' minute(s).');
+          refreshDashboard(true);
+        } catch (error) {
+          if (token) showAlert('error', 'Error!', error.message);
+        }
+      }
+    });
+  });
+
+  // Query logs modal controls
+  $('frmQueryLogs').addEventListener('submit', (event) => {
+    event.preventDefault();
+    loadQueryLogs(1);
+  });
+  $('btnQueryLogsReset').addEventListener('click', () => {
+    resetQueryLogsForm();
+    loadQueryLogs(1);
+  });
+
+  // DNS client modal controls
+  $('frmDnsClient').addEventListener('submit', (event) => {
+    event.preventDefault();
+    resolveDnsClient();
+  });
+
+  // Chart pointer events
+  $('canvasDashboardMain').addEventListener('mousemove', onMainPointerMove);
+  $('canvasDashboardMain').addEventListener('mouseleave', clearMainHover);
+  for (const canvasId of PIE_IDS) {
+    $(canvasId).addEventListener('mousemove', (event) => onPiePointerMove(canvasId, event));
+    $(canvasId).addEventListener('mouseleave', () => clearPieHover(canvasId));
+  }
+
+  window.addEventListener('resize', () => {
+    if (!token || currentTab !== 'dashboard' || !dashboardLoaded) return;
+    if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      drawAllCharts();
+    });
+  });
+
+  // Modal, menu and global keyboard handling
+  document.querySelectorAll('.modal-backdrop').forEach((modal) => {
+    modal.addEventListener('mousedown', (event) => {
+      if (event.target === modal) closeModal(modal.id);
+    });
+    modal.querySelectorAll('[data-close-modal]').forEach((button) => {
+      button.addEventListener('click', () => closeModal(modal.id));
+    });
+  });
+
+  $('rowMenu').addEventListener('keydown', (event) => {
+    if (!rowMenuState) return;
+    const buttons = Array.from($('rowMenu').querySelectorAll('button'));
+    if (!buttons.length) return;
+    const index = buttons.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      buttons[(index + 1) % buttons.length].focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      buttons[(index - 1 + buttons.length) % buttons.length].focus();
+    }
+  });
+
+  document.addEventListener('mousedown', (event) => {
+    if (rowMenuState && !$('rowMenu').contains(event.target) &&
+        !(rowMenuState.button && rowMenuState.button.contains(event.target))) {
+      closeRowMenu();
+    }
+    if (blockingMenuOpen &&
+        !$('mnuDashboardBlockingOptions').contains(event.target) &&
+        !$('btnDashboardBlockingOptions').contains(event.target)) {
+      setBlockingMenu(false);
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      if (rowMenuState) {
+        closeRowMenu();
+        event.preventDefault();
+        return;
+      }
+      if (blockingMenuOpen) {
+        setBlockingMenu(false);
+        event.preventDefault();
+        return;
+      }
+      const top = topModal();
+      if (top) {
+        closeModal(top.id);
+        event.preventDefault();
+      }
+      return;
+    }
+    if (event.key === 'Tab') trapFocus(event);
+  });
+
+  // Existing 2FA handlers
   $('twofa-enable-start').addEventListener('click', async () => {
     setTwofaMessage('');
     clearTwofaSetup();
@@ -775,11 +3243,12 @@
     });
   });
 
+  // Existing server and zone handlers
   $('flush-cache').addEventListener('click', async () => {
     try {
       await api('/api/cache/flush', { method: 'POST' });
       setMessage('Cache flushed.', 'ok');
-      await loadStats();
+      refreshDashboard(true);
     } catch (error) {
       setMessage(error.message, 'error');
     }
