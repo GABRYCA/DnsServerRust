@@ -2001,7 +2001,7 @@ mod tests {
             for entry in std::fs::read_dir(dir.path()).expect("dir") {
                 let entry = entry.expect("entry");
                 let mode = entry.metadata().expect("meta").permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "{}", entry.path);
+                assert_eq!(mode, 0o600, "{}", entry.path().display());
             }
         }
     }
