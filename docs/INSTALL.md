@@ -40,7 +40,8 @@ again if they are missing.
 What it does:
 
 1. Detects `x86_64` or `aarch64` with `uname -m`.
-2. Resolves the release (latest via the GitHub API, or `VERSION`).
+2. Resolves the release (latest via the GitHub API, falling back to the
+   `releases/latest` redirect when the API is rate limited, or `VERSION`).
 3. Downloads `tdns-<version>-<target>.tar.gz` from GitHub Releases and verifies
    its SHA-256 checksum (refuses to install unverified unless
    `ALLOW_UNVERIFIED=1`).

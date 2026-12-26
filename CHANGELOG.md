@@ -6,8 +6,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/install.sh` no longer overwrites the release tag: it read
+  `/etc/os-release` in the same shell, which sets `VERSION` (for example
+  `24.04.5 LTS`), so a plain `sudo sh install.sh` built a broken download URL
+  and failed instead of installing the latest release.
+
 ### Changed
 
+- `scripts/install.sh`: when the GitHub API does not answer (the
+  unauthenticated rate limit is shared per IP), the latest release tag now
+  comes from the redirect of `/releases/latest` with `curl` or `wget` instead
+  of failing. The script also rejects release tags that are not plain
+  `vX.Y.Z` values, so a tag can never change the download URL.
 - Docker image build: the Dockerfile now cross-compiles `linux/arm64` on the
   build host (`$BUILDPLATFORM`) with the GNU `aarch64-linux-gnu` toolchain
   instead of running Cargo under QEMU emulation. The runtime stage copies the

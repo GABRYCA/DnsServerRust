@@ -31,12 +31,18 @@ command -v install >/dev/null 2>&1 || die "install not found"
 command -v mktemp >/dev/null 2>&1 || die "mktemp not found"
 command -v find >/dev/null 2>&1 || die "find not found"
 
+# Read /etc/os-release in a subshell: it also defines VERSION (for example
+# "24.04.5 LTS"), which must not overwrite the release tag from the
+# environment.
 if [ -r /etc/os-release ]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    case "${ID:-}:${ID_LIKE:-}" in
+    os_ids=$(
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        printf '%s:%s' "${ID:-}" "${ID_LIKE:-}"
+    )
+    case "$os_ids" in
         ubuntu:* | debian:* | *:debian* | *:ubuntu*) : ;;
-        *) warn "this installer targets Ubuntu/Debian (found ${ID:-unknown}); continuing" ;;
+        *) warn "this installer targets Ubuntu/Debian (found ${os_ids%%:*}); continuing" ;;
     esac
 fi
 
@@ -84,24 +90,60 @@ esac
 
 # --- Version ----------------------------------------------------------------
 
+# Latest release tag from the GitHub API. The unauthenticated API is rate
+# limited (60 requests per hour per IP, shared on NAT), so this can fail.
+latest_tag_from_api() {
+    download "https://api.github.com/repos/${REPO}/releases/latest" "$TMP_DIR/latest.json" 2>/dev/null ||
+        return 1
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_DIR/latest.json" | head -n 1
+}
+
+# Latest release tag from the redirect of /releases/latest. No API, no rate
+# limit, and it also skips prereleases.
+latest_tag_from_redirect() {
+    url="https://github.com/${REPO}/releases/latest"
+    if command -v curl >/dev/null 2>&1; then
+        final=$(curl -fsSL --retry 3 --retry-delay 2 -o /dev/null -w '%{url_effective}' "$url") || return 1
+    elif command -v wget >/dev/null 2>&1; then
+        final=$(wget -q --server-response --spider "$url" 2>&1 |
+            sed -n 's/.*[Ll]ocation:[[:space:]]*//p' | tail -n 1 | tr -d '\r') || return 1
+    else
+        return 1
+    fi
+    case "$final" in
+        */tag/*) printf '%s\n' "${final##*/tag/}" ;;
+        *) return 1 ;;
+    esac
+}
+
 if [ -z "${VERSION:-}" ]; then
     info "resolving the latest release"
-    download "https://api.github.com/repos/${REPO}/releases/latest" "$TMP_DIR/latest.json" ||
-        die "cannot query the latest release; set VERSION=vX.Y.Z and retry"
-    VERSION=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_DIR/latest.json" | head -n 1)
-    [ -n "$VERSION" ] || die "cannot parse the latest release tag; set VERSION=vX.Y.Z and retry"
+    RELEASE=$(latest_tag_from_api || true)
+    if [ -z "$RELEASE" ]; then
+        warn "the GitHub API did not answer (rate limit?); using the release redirect"
+        RELEASE=$(latest_tag_from_redirect || true)
+    fi
+    [ -n "$RELEASE" ] || die "cannot resolve the latest release; set VERSION=vX.Y.Z and retry"
 else
-    case "$VERSION" in
-        v*) : ;;
-        *) VERSION="v$VERSION" ;;
-    esac
+    RELEASE="$VERSION"
 fi
+
+# Only a plain vX.Y.Z (or vX.Y.Z-suffix) tag is accepted, so the value can go
+# into a download URL safely.
+case "$RELEASE" in
+    v[0-9]*) : ;;
+    [0-9]*) RELEASE="v$RELEASE" ;;
+    *) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.2)" ;;
+esac
+case "$RELEASE" in
+    *[!A-Za-z0-9._-]*) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.2)" ;;
+esac
 
 # --- Download and verify ----------------------------------------------------
 
-NAME="${BIN_NAME}-${VERSION}-${TARGET}"
+NAME="${BIN_NAME}-${RELEASE}-${TARGET}"
 ARCHIVE="${NAME}.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
+URL="https://github.com/${REPO}/releases/download/${RELEASE}/${ARCHIVE}"
 
 info "downloading $URL"
 download "$URL" "$TMP_DIR/$ARCHIVE" || die "download failed: $URL"
@@ -197,13 +239,13 @@ fi
 # --- systemd unit -----------------------------------------------------------
 
 if command -v systemctl >/dev/null 2>&1; then
-    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     UNIT_SOURCE="$SCRIPT_DIR/../packaging/systemd/tdns.service"
     if [ -f "$UNIT_SOURCE" ]; then
         sed "s|/usr/local/bin/tdns|$PREFIX/bin/$BIN_NAME|g" "$UNIT_SOURCE" > "$TMP_DIR/tdns.service"
     else
         info "downloading the systemd unit"
-        download "https://raw.githubusercontent.com/${REPO}/${VERSION}/packaging/systemd/tdns.service" \
+        download "https://raw.githubusercontent.com/${REPO}/${RELEASE}/packaging/systemd/tdns.service" \
             "$TMP_DIR/tdns.service.upstream" || die "cannot download the systemd unit"
         sed "s|/usr/local/bin/tdns|$PREFIX/bin/$BIN_NAME|g" "$TMP_DIR/tdns.service.upstream" > "$TMP_DIR/tdns.service"
     fi
@@ -217,7 +259,7 @@ else
     warn "systemctl not found; skipping systemd unit installation"
 fi
 
-info "installed $PREFIX/bin/$BIN_NAME ($VERSION, $TARGET)"
+info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
 info "configuration: $CONFIG_DIR/tdns.toml"
 info "start with: systemctl enable --now tdns"
 info "web console: http://127.0.0.1:5380"
