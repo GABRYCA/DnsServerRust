@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.6.1** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.6.2** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.6.1` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.6.2` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -159,7 +159,7 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET&#124;POST | `/api/user/login`, `/api/user/logout`, `/api/user/session/get` | Compat | Technitium-compatible session routes (flat envelope). |
 | GET&#124;POST | `/api/dashboard/metrics/json`, `/api/dashboard/metrics/text` | Compat | Technitium-compatible dashboard metrics (JSON envelope / raw text). |
 | GET&#124;POST | `/api/dashboard/stats/get`, `/api/dashboard/stats/getTop` | Compat | Technitium-compatible dashboard history, charts and top lists. |
-| GET&#124;POST | `/api/settings/get`, `/api/settings/set`, `/api/settings/temporaryDisableBlocking`, `/api/settings/forceUpdateBlockLists`, `/api/settings/getTsigKeyNames` | Compat | Technitium-compatible settings read/write (live settings plus `restartRequired`), temporary blocking disable, block-list refresh and TSIG key names. |
+| GET&#124;POST | `/api/settings/get`, `/api/settings/set`, `/api/settings/temporaryDisableBlocking`, `/api/settings/forceUpdateBlockLists`, `/api/settings/getTsigKeyNames` | Compat | Technitium-compatible settings read/write (live settings plus `restartRequired`; startup-only fields are persisted to the configuration file via the full-config pipeline), temporary blocking disable, block-list refresh and TSIG key names. |
 | GET&#124;POST | `/api/logs/query` | Compat | Technitium-compatible query log over the recent-queries ring (last 1000). |
 | GET&#124;POST | `/api/allowed/add`, `/api/allowed/delete`, `/api/allowed/list`, `/api/allowed/flush`, `/api/allowed/import`, `/api/allowed/export`, `/api/blocked/add`, `/api/blocked/delete`, `/api/blocked/list`, `/api/blocked/flush`, `/api/blocked/import`, `/api/blocked/export` | Compat | Technitium-compatible manual allow/block overrides, listing, flush, import and export. |
 | GET&#124;POST | `/api/cache/list`, `/api/cache/delete` | Compat | Technitium-compatible cache listing and subtree delete. |
@@ -167,7 +167,8 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET&#124;POST | `/api/zones/records/get`, `/api/zones/records/add`, `/api/zones/records/delete` | Compat | Technitium-compatible record routes. |
 | GET&#124;POST | `/api/apps/list`, `/api/apps/config/get`, `/api/apps/config/set`, `/api/apps/uninstall` | Compat | Technitium-compatible app routes. |
 | GET | `/api/dashboard/stats` | Yes | Query counters and cache stats. |
-| GET | `/api/settings` | Yes | Effective configuration (read-only). |
+| GET | `/api/settings` | Yes | Configured base plus runtime overlay, secrets redacted. |
+| POST | `/api/settings` | Yes | Deep-merge a JSON settings patch into the configuration and persist it. |
 | GET | `/api/zones` | Yes | List zones. |
 | POST | `/api/zones` | Yes | Create a zone. |
 | GET | `/api/zones/{zone}` | Yes | Zone metadata and records. |
@@ -203,7 +204,10 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | POST | `/api/users/{username}/groups` | Yes | Set a user's group memberships. |
 | GET | `/api/sessions` | Yes | List active login sessions. |
 | DELETE | `/api/sessions/{id}` | Yes | Revoke one login session. |
-| GET | `/api/dhcp/scopes` | Yes | DHCP scopes from configuration. |
+| GET | `/api/dhcp/scopes` | Yes | DHCP scopes from configured settings (including pending restart changes). |
+| POST | `/api/dhcp/scopes` | Yes | Create or replace a DHCP scope. |
+| PUT | `/api/dhcp/scopes/{name}` | Yes | Update a DHCP scope (rename via the body `name`). |
+| DELETE | `/api/dhcp/scopes/{name}` | Yes | Delete a DHCP scope. |
 | GET | `/api/dhcp/leases` | Yes | Active DHCP leases. |
 | POST | `/api/dhcp/leases/release` | Yes | Release a lease by client key. |
 | GET | `/api/apps` | Yes | Loaded DNS apps. |
@@ -230,7 +234,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{ "status": "ok", "version": "0.6.1", "uptime_secs": 1234 }
+{ "status": "ok", "version": "0.6.2", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -458,7 +462,7 @@ returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `
 
 ```json
 {
-  "version": "0.6.1",
+  "version": "0.6.2",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -536,11 +540,32 @@ subnets collapse like the QPM buckets); `dropped_queries` counts queries dropped
 
 ### `GET /api/settings`
 
-Returns the full effective configuration as JSON - the same model as the TOML file, with defaults
-filled in and environment overrides applied. It is read-only: edit the configuration file and
-restart the server. (The only runtime setting exposed through the HTTP API is the Technitium
-compatibility route `POST /api/settings/set` with `enableBlocking`; see
-[Compatibility with the Technitium API](#compatibility-with-the-technitium-api).)
+Settings/View. Returns the full configured configuration as JSON - the same model as the TOML
+file, with defaults and environment overrides applied - plus the runtime overlay for live
+settings. Changes that are saved but require a restart already appear here. Every secret
+(TSIG shared secrets, LDAP bind password, SSO client secret, proxy password, DNS cookie secret,
+cluster API token) is replaced with `************` in the response.
+
+### `POST /api/settings`
+
+Settings/Modify. Body is a JSON object containing any subset of the configuration sections
+(`server`, `recursion`, `cache`, `zones`, `blocklist`, `api`, `logging`, `dhcp`, `transports`,
+`apps`, `cluster`). The patch is deep-merged into the configured configuration: objects merge
+key by key, every other value replaces the existing value. Unknown top-level keys are not
+rejected; they are returned in `restartRequired` so a whole document from `GET /api/settings`
+can be sent back. Legacy top-level `allow_axfr_from`, `allow_update_from` and `tsig_keys` fold
+into `zones`. Redacted or blank secrets keep their stored value. The whole resulting
+configuration is validated before anything is applied.
+
+The response is `{ "status": "ok", "changed": [...], "restartRequired": [...],
+"persisted": bool }`. Live settings take effect at once through the runtime overlay; fields
+that only apply at startup are listed in `restartRequired` under section names (`server`,
+`api`, `logging`, `dhcp`, `transports`, `apps`, `cluster`, `zones.dir`,
+`zones.autoReload`, `zones.defaultTtl`, `cache.maxEntries`, `cache.maxBytes`,
+`cache.persist`, `cache.persistFile`, `blocklist.refreshInterval`, `recursion.rootHints`,
+`recursion.dnssecValidation`, `recursion.trustAnchors`, `recursion.qnameMinimisation`). When
+the server was started with an explicit configuration file, the configuration is written back
+to it atomically (`persisted: true`).
 
 ```json
 {
@@ -985,8 +1010,31 @@ the same gating. Unknown group names are rejected with `400`.
 
 ### `GET /api/dhcp/scopes`
 
-DhcpServer/View. Returns `{ "enabled": bool, "scopes": [...] }` from configuration (scopes are
-listed even while the DHCP server is disabled).
+DhcpServer/View. Returns `{ "enabled": bool, "scopes": [...], "restartRequired": [...],
+"persisted": bool }` from the configured settings (scopes are listed even while the DHCP
+server is disabled, and include changes pending a restart).
+
+### `POST /api/dhcp/scopes`
+
+DhcpServer/Modify. Body is one scope object (`name`, `enabled`, `bind`, `starting_address`,
+`ending_address`, `subnet_mask`, `lease_time_secs`, `domain_name`, `dns_servers`, `router`,
+`server_address`, `broadcast_address`, `ntp_servers`, `wins_servers`, `netbios_node_type`,
+`renewal_time_secs`, `rebinding_time_secs`, `boot_file`, `domain_search_list`, `exclusions`,
+`reservations` (MAC to IPv4 map), `static_routes` (`destination`/`subnet_mask`/`router`),
+`allow_only_reserved_leases`, `dns_updates`, `dns_ttl`, `dns_zone`). Creates the scope or
+replaces the scope with the same name. The running DHCP server keeps its startup scopes; a new
+DHCP server configuration applies on the next restart (`restartRequired: ["dhcp"]`). Returns
+`{ "status": "ok", "scope": {...}, "restartRequired": [...], "persisted": bool }`.
+
+### `PUT /api/dhcp/scopes/{name}`
+
+DhcpServer/Modify. Updates the scope `{name}`; when the body `name` is different the scope is
+renamed. Returns the updated scope and `restartRequired` like `POST`.
+
+### `DELETE /api/dhcp/scopes/{name}`
+
+DhcpServer/Modify. Deletes a scope. `404` when it does not exist. Returns
+`{ "status": "ok", "deleted": name, "restartRequired": [...], "persisted": bool }`.
 
 ### `GET /api/dhcp/leases`
 
@@ -1153,7 +1201,7 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/dashboard/stats/get` | `type` = `lastHour` (default), `lastDay`, `lastWeek`, `lastMonth`, `lastYear` or `custom`; `start` and `end` (ISO 8601 date/time, UTC or with `Z`/offset) for `custom`; `utc` (boolean: ISO-8601 chart labels instead of formatted labels); `dontTrimQueryTypeData` (boolean, trims beyond 10 slices to `Others` by default). Returns `stats` (counters, `zones`, `cachedEntries`, `allowedZones`/`blockedZones` manual overrides, `allowListZones`/`blockListZones` loaded rules), `mainChartData`, `queryResponseChartData`, `queryTypeChartData`, `protocolTypeChartData`, `topClients`, `topDomains`, `topBlockedDomains`. Requires Dashboard VIEW. History is kept at minute/hour/day/month resolutions in memory (persisted with `server.stats_file`); there is no per-query zone/DO/EDNS breakdown. |
 | `/api/dashboard/stats/getTop` | `type` and `start`/`end` as above; `statsType` = `TopClients`, `TopDomains` or `TopBlockedDomains`; `limit` clamped to `1..=1000` (default 1000). `TopClients` accepts `noReverseLookup` (accepted for compatibility; no reverse lookups are performed) and `onlyRateLimitedClients`. Returns `topClients`/`topDomains`/`topBlockedDomains`. Requires Dashboard VIEW. |
 | `/api/settings/get` | Current effective settings in the upstream shape (`version`, `uptimestamp`, server domain/endpoints, default TTLs, UDP payload size, DNSSEC validation, blocking type/TTL/addresses/sources, allow-list domains, recursion mode/ACL/forwarders/EDNS/ECS options, resolver retries/timeout, cache limits and serve-stale/prefetch settings) plus `temporaryDisableBlockingTill` while a temporary disable is active. `forwarders` holds strings in endpoint syntax (`[udp://|tcp://|https://|tls://|doq://]host[:port][/path] [(pinned-ip)]`) and `forwarderProtocol` holds `Udp`, `Tcp`, `Tls`, `Https` or `Doq`. Requires Settings VIEW. Config-file-only settings with no upstream counterpart are not included. |
-| `/api/settings/set` | Accepts the upstream settings parameters returned by `/api/settings/get`. `forwarders` takes one entry per line (or comma-separated plain addresses) using the same endpoint syntax: plain `ip`/`ip:port` keeps the flat list, while URLs, hostnames or pinned IPs become structured upstream endpoints; `forwarderProtocol` sets the transport for entries without a scheme (field order does not matter). Live settings (recursion/forwarders, ACLs, EDNS/ECS, resolver retries/timeout, randomize name, blocking options, allow-list domains, cache TTL bounds, serve-stale and prefetch values, `enableBlocking`) are applied through the runtime overlay; startup-only settings are accepted but not applied and are listed in `response.restartRequired`. Invalid values (including `h3://` upstreams) return an error. Requires Settings MODIFY. |
+| `/api/settings/set` | Accepts the upstream settings parameters returned by `/api/settings/get`. `forwarders` takes one entry per line (or comma-separated plain addresses) using the same endpoint syntax: plain `ip`/`ip:port` keeps the flat list, while URLs, hostnames or pinned IPs become structured upstream endpoints; `forwarderProtocol` sets the transport for entries without a scheme (field order does not matter). Startup-only parameters (`dnsServerDomain`, `defaultRecordTtl`, `defaultNsRecordTtl`, `defaultSoaRecordTtl`, `udpPayloadSize`/`ednsUdpPayloadSize`, `dnssecValidation`, `qnameMinimization`, `saveCache`, `cacheMaximumEntries`, `cacheMaximumBytes`) are persisted into the next configuration; live settings (recursion/forwarders, ACLs, EDNS/ECS including the IPv4/IPv6 overrides, resolver retries/timeout, randomize name, blocking options, block-list update interval, allow-list domains, cache TTL bounds, serve-stale and prefetch values, `enableBlocking`) are applied through the runtime overlay; startup-only changes are listed in `response.restartRequired`. Invalid values (including `h3://` upstreams) return an error. Requires Settings MODIFY. |
 | `/api/settings/temporaryDisableBlocking` | `minutes` (required, `0..=525600`; `0` disables until the current second elapses). Returns `temporaryDisableBlockingTill` as an ISO-8601 UTC timestamp. Requires Settings MODIFY. |
 | `/api/settings/forceUpdateBlockLists` | Refreshes block lists immediately. Requires Settings MODIFY. |
 | `/api/settings/getTsigKeyNames` | Returns `tsigKeyNames` from the running configuration. Requires Settings VIEW. |
@@ -1178,8 +1226,8 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/zones/enable` | `zone` (or `domain`). |
 | `/api/zones/disable` | `zone` (or `domain`). |
 | `/api/zones/resync` | `zone` (or `domain`); Secondary and Stub zones only. |
-| `/api/zones/options/get` | `zone`; returns the zone type, `dnssecStatus` (primary/secondary), `disabled`, `notify`, catalog flags, `xfrTsigKeys`, `updateAcl`, `updateTsigKeys`, `tsigKeyNames` and the type-specific fields (secondary `primaryNameServerAddresses`/`primaryZoneTransferTsigKeyName`, forwarder `forwarderTargets`). Works for disabled zones via their sidecar. Requires Zones VIEW (zone-aware). |
-| `/api/zones/options/set` | `zone` (or `domain`), `disabled`, `notify`; only these options are accepted (unknown parameters are rejected). Requires Zones MODIFY. |
+| `/api/zones/options/get` | `zone`; returns the zone type, `dnssecStatus` (primary/secondary), `disabled`, `notify`, `notifyNameServers`, catalog flags, `xfrTsigKeys`/`zoneTransferTsigKeyNames`, `updateAcl`/`dynamicUpdateNetworkACL`, `updateTsigKeys`/`dynamicUpdateTsigKeyNames`, `tsigKeyNames` and the type-specific fields (secondary `primaryNameServerAddresses`/`primaryZoneTransferTsigKeyName`, forwarder `forwarderTargets`). Works for disabled zones via their sidecar. Requires Zones VIEW (zone-aware). |
+| `/api/zones/options/set` | `zone` (or `domain`), `disabled`, `notify`, `notifyNameServers` (IP or `ip:port` list), `xfrTsigKeyNames`/`zoneTransferTsigKeyNames`, `updateAcl`/`dynamicUpdateNetworkACL` (validated network ACL entries), `updateTsigKeys`/`dynamicUpdateTsigKeyNames`; unknown parameters are rejected. Requires Zones MODIFY. |
 | `/api/zones/export` | `zone`; returns the zone file as a plain-text attachment. |
 | `/api/zones/import` | `zone`; zone file text in the `records` parameter or as a `text/plain` request body; `overwrite` (default true), `overwriteZone` (default false), `overwriteSoaSerial` (default false). Imports into an existing zone. Requires Zones MODIFY. |
 | `/api/zones/clone` | `zone` (new zone) and `sourceZone`; copies the source records with in-zone owner names and targets re-rooted to the new zone. Requires Zones MODIFY plus source zone VIEW. |

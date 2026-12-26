@@ -370,3 +370,171 @@ async fn settings_cache_persistence_change_requires_restart() {
     assert!(!server.control.cache().config().persist);
     assert!(server.control.cache().config().persist_file.is_none());
 }
+
+#[tokio::test]
+async fn settings_patch_persists_and_deep_merges_sections() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let path = server._dir.path().join("tdns.toml");
+    server.control.set_config_path(&path);
+
+    let patch = json!({
+        "server": { "domain": "portal.example", "max_udp_payload": 1400 },
+        "api": { "ldap": {
+            "enabled": false,
+            "server": "ldap.example",
+            "port": 1389,
+            "bind_password": "ldap-secret"
+        }},
+        "transports": { "doh3_listen": ["0.0.0.0:444"] },
+    });
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(Method::POST, "/api/settings", patch),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let value = body_json(&body);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["changed"], true);
+    assert_eq!(value["persisted"], true);
+    let restart = value["restartRequired"].as_array().expect("restart list");
+    for field in ["server", "api", "transports"] {
+        assert!(restart.iter().any(|f| f == field), "{field} in {value}");
+    }
+
+    // The file holds the merged configuration: changed fields plus the
+    // untouched defaults of the same sections.
+    let saved = Config::load(Some(&path)).expect("saved config loads");
+    assert_eq!(saved.server.domain, "portal.example");
+    assert_eq!(saved.server.max_udp_payload, 1400);
+    assert_eq!(
+        saved.server.tcp_max_connections,
+        Config::default().server.tcp_max_connections
+    );
+    assert_eq!(saved.api.ldap.server, "ldap.example");
+    assert_eq!(saved.api.ldap.port, 1389);
+    assert_eq!(saved.api.ldap.bind_password, "ldap-secret");
+    assert_eq!(saved.api.listen, Config::default().api.listen);
+    assert_eq!(
+        saved.transports.doh3_listen,
+        vec!["0.0.0.0:444".parse::<SocketAddr>().unwrap()]
+    );
+
+    // GET /api/settings shows the saved (next-start) values with secrets
+    // redacted, and a second identical patch reports no change.
+    let (status, _, body) = server
+        .send(with_token(request(Method::GET, "/api/settings"), &token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let shown = body_json(&body);
+    assert_eq!(shown["server"]["domain"], "portal.example");
+    assert_eq!(shown["api"]["ldap"]["bind_password"], REDACTED);
+
+    // Round-tripping the redacted document keeps the stored secret.
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(Method::POST, "/api/settings", shown),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["changed"], false);
+    let saved = Config::load(Some(&path)).expect("saved config loads");
+    assert_eq!(saved.api.ldap.bind_password, "ldap-secret");
+}
+
+#[tokio::test]
+async fn dhcp_scopes_can_be_created_updated_and_deleted() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let path = server._dir.path().join("tdns.toml");
+    server.control.set_config_path(&path);
+
+    let scope = json!({
+        "name": "lan",
+        "enabled": true,
+        "bind": "0.0.0.0:67",
+        "starting_address": "192.168.10.100",
+        "ending_address": "192.168.10.200",
+        "subnet_mask": "255.255.255.0",
+        "lease_time_secs": 86400,
+        "router": "192.168.10.1",
+        "dns_servers": ["192.168.10.1"],
+    });
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(Method::POST, "/api/dhcp/scopes", scope.clone()),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let created = body_json(&body);
+    assert_eq!(created["created"], true);
+    assert_eq!(created["scope"]["name"], "lan");
+    assert!(
+        created["restartRequired"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "dhcp")
+    );
+
+    let (status, _, body) = server
+        .send(with_token(request(Method::GET, "/api/dhcp/scopes"), &token))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&body)["scopes"].as_array().unwrap().len(), 1);
+
+    let mut updated = scope.clone();
+    updated["ending_address"] = json!("192.168.10.150");
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(Method::PUT, "/api/dhcp/scopes/lan", updated),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body_json(&body)["scope"]["ending_address"],
+        "192.168.10.150"
+    );
+    let saved = Config::load(Some(&path)).expect("saved config loads");
+    assert_eq!(saved.dhcp.scopes.len(), 1);
+    assert_eq!(
+        saved.dhcp.scopes[0].ending_address,
+        "192.168.10.150".parse::<std::net::Ipv4Addr>().unwrap()
+    );
+
+    // Invalid scope (range outside subnet) is refused and changes nothing.
+    let mut bad = scope.clone();
+    bad["name"] = json!("bad");
+    bad["ending_address"] = json!("10.0.0.5");
+    let (status, _, _) = server
+        .send(with_token(
+            json_request(Method::POST, "/api/dhcp/scopes", bad),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, body) = server
+        .send(with_token(
+            request(Method::DELETE, "/api/dhcp/scopes/lan"),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["deleted"], true);
+    let saved = Config::load(Some(&path)).expect("saved config loads");
+    assert!(saved.dhcp.scopes.is_empty());
+
+    let (status, _, _) = server
+        .send(with_token(
+            request(Method::DELETE, "/api/dhcp/scopes/lan"),
+            &token,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

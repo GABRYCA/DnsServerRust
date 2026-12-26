@@ -159,6 +159,12 @@ async fn serve(
 
     let server = DnsServer::bind(config, auth).await?;
     let control = Arc::clone(server.control());
+    // Settings saved through the API are written back to the configuration
+    // file so they survive a restart. Without an explicit file there is
+    // nowhere to persist them.
+    if let Some(path) = config_path {
+        control.set_config_path(path);
+    }
     info!(
         version = env!("CARGO_PKG_VERSION"),
         "starting TechnitiumDNSRust"

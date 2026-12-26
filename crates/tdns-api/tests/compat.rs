@@ -2386,3 +2386,74 @@ async fn compat_zone_import_clone_convert_and_dnssec() {
     assert_eq!(properties["response"]["dnssecStatus"], "Unsigned");
     assert!(properties["response"]["dnssecPrivateKeys"].is_null());
 }
+
+#[tokio::test]
+async fn zone_options_acl_tsig_keys_and_notify_targets_round_trip() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    create_zone(&server, &token, "acl-options.example").await;
+
+    let (_, saved) = server
+        .post_form_json(
+            "/api/zones/options/set",
+            &[
+                ("token", &token),
+                ("zone", "acl-options.example"),
+                ("notify", "true"),
+                ("updateAcl", "192.0.2.0/24, 10.0.0.0/8"),
+                ("updateTsigKeys", "update-key.\nother-key."),
+                ("xfrTsigKeyNames", "xfr-key."),
+                ("notifyNameServers", "192.0.2.53:53\n192.0.2.54"),
+            ],
+        )
+        .await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+
+    let (_, options) = server
+        .get_json(&format!(
+            "/api/zones/options/get?zone=acl-options.example&token={token}"
+        ))
+        .await;
+    assert_eq!(
+        options["response"]["updateAcl"],
+        json!(["192.0.2.0/24", "10.0.0.0/8"])
+    );
+    assert_eq!(
+        options["response"]["dynamicUpdateNetworkACL"],
+        json!(["192.0.2.0/24", "10.0.0.0/8"])
+    );
+    assert_eq!(
+        options["response"]["updateTsigKeys"],
+        json!(["update-key.", "other-key."])
+    );
+    assert_eq!(
+        options["response"]["zoneTransferTsigKeyNames"],
+        json!(["xfr-key."])
+    );
+    assert_eq!(
+        options["response"]["notifyNameServers"],
+        json!(["192.0.2.53:53", "192.0.2.54:53"])
+    );
+
+    // An invalid ACL is rejected and leaves the stored ACL untouched.
+    let (_, bad) = server
+        .post_form_json(
+            "/api/zones/options/set",
+            &[
+                ("token", &token),
+                ("zone", "acl-options.example"),
+                ("updateAcl", "not-a-network"),
+            ],
+        )
+        .await;
+    assert_eq!(bad["status"], "error", "{bad}");
+    let (_, options) = server
+        .get_json(&format!(
+            "/api/zones/options/get?zone=acl-options.example&token={token}"
+        ))
+        .await;
+    assert_eq!(
+        options["response"]["updateAcl"],
+        json!(["192.0.2.0/24", "10.0.0.0/8"])
+    );
+}

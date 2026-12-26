@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -261,6 +262,76 @@ pub struct RuntimeSettingsUpdate {
     pub blocklist: Option<BlocklistConfig>,
 }
 
+/// Outcome of [`ServerControl::apply_full_config`].
+#[derive(Debug, Clone, Default)]
+pub struct ConfigUpdateOutcome {
+    /// Whether the effective configuration changed.
+    pub changed: bool,
+    /// Fields that only take effect after a server restart.
+    pub restart_required: Vec<String>,
+    /// Whether the configuration was written to the configured file.
+    pub persisted: bool,
+}
+
+/// Startup-only fields that differ between two configurations.
+fn restart_fields(next: &Config, current: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    if next.server != current.server {
+        out.push("server".to_owned());
+    }
+    if next.api != current.api {
+        out.push("api".to_owned());
+    }
+    if next.logging != current.logging {
+        out.push("logging".to_owned());
+    }
+    if next.dhcp != current.dhcp {
+        out.push("dhcp".to_owned());
+    }
+    if next.transports != current.transports {
+        out.push("transports".to_owned());
+    }
+    if next.apps != current.apps {
+        out.push("apps".to_owned());
+    }
+    if next.cluster != current.cluster {
+        out.push("cluster".to_owned());
+    }
+    if next.zones.dir != current.zones.dir
+        || next.zones.auto_reload != current.zones.auto_reload
+        || next.zones.default_ttl != current.zones.default_ttl
+    {
+        out.push("zones.dir/autoReload/defaultTtl".to_owned());
+    }
+    if next.cache.max_entries != current.cache.max_entries
+        || next.cache.max_bytes != current.cache.max_bytes
+    {
+        out.push("cache.maxEntries/maxBytes".to_owned());
+    }
+    if next.cache.persist != current.cache.persist
+        || next.cache.persist_file != current.cache.persist_file
+    {
+        out.push("cache.persist/persistFile".to_owned());
+    }
+    if next.blocklist.refresh_interval_secs != current.blocklist.refresh_interval_secs {
+        out.push("blocklist.refreshInterval".to_owned());
+    }
+    let (next_recursion, current_recursion) = (&next.recursion, &current.recursion);
+    if next_recursion.root_hints != current_recursion.root_hints {
+        out.push("recursion.rootHints".to_owned());
+    }
+    if next_recursion.dnssec_validation != current_recursion.dnssec_validation {
+        out.push("recursion.dnssecValidation".to_owned());
+    }
+    if next_recursion.trust_anchors != current_recursion.trust_anchors {
+        out.push("recursion.trustAnchors".to_owned());
+    }
+    if next_recursion.qname_minimisation != current_recursion.qname_minimisation {
+        out.push("recursion.qnameMinimisation".to_owned());
+    }
+    out
+}
+
 /// Check the cache invariants that `Config::validate` also enforces, so a
 /// runtime update cannot install a cache configuration the server would have
 /// refused at startup.
@@ -292,6 +363,14 @@ fn validate_cache(config: &CacheConfig) -> Result<()> {
 #[derive(Debug)]
 pub struct ServerControl {
     config: Arc<Config>,
+    /// The configured base used by [`effective_config`](Self::effective_config).
+    /// Starts as the startup configuration and is replaced by settings saved
+    /// through the API, so restart-only fields show their new values while
+    /// the running subsystems keep their startup values until the restart.
+    configured: ArcSwap<Config>,
+    /// Configuration file that settings changes are written to, when the
+    /// server was started with an explicit configuration file.
+    config_path: Mutex<Option<PathBuf>>,
     /// Settings that can change while running (cluster sync). The startup
     /// [`Config`] keeps the values that need a restart.
     runtime: ArcSwap<RuntimeSettings>,
@@ -463,6 +542,8 @@ impl ServerControl {
 
         let cookies = Arc::new(crate::cookies::CookieService::from_config(&config.server));
         Ok(Arc::new(Self {
+            configured: ArcSwap::from_pointee(config.clone()),
+            config_path: Mutex::new(None),
             config: Arc::new(config),
             runtime: ArcSwap::from_pointee(runtime),
             zones: Arc::new(zones),
@@ -547,6 +628,98 @@ impl ServerControl {
         config.cluster.role = cluster.role;
         config.cluster.primary_url = cluster.primary_url.clone();
         config
+    }
+
+    /// The configured base with the live runtime overlay merged in. This is
+    /// the configuration a restart would load (including startup-only changes
+    /// saved through the API but not yet in force).
+    pub fn configured_config(&self) -> Config {
+        let configured = self.configured.load();
+        let mut config = (**configured).clone();
+        let runtime = self.runtime.load();
+        let mut recursion = runtime.recursion.clone();
+        recursion.root_hints = configured.recursion.root_hints.clone();
+        recursion.dnssec_validation = configured.recursion.dnssec_validation;
+        recursion.trust_anchors = configured.recursion.trust_anchors.clone();
+        recursion.qname_minimisation = configured.recursion.qname_minimisation;
+        config.recursion = recursion;
+        let mut cache = runtime.cache.clone();
+        cache.max_entries = configured.cache.max_entries;
+        cache.max_bytes = configured.cache.max_bytes;
+        cache.persist = configured.cache.persist;
+        cache.persist_file = configured.cache.persist_file.clone();
+        config.cache = cache;
+        config.blocklist = runtime.blocklist.clone();
+        config.zones.allow_axfr_from = runtime.allow_axfr_from.clone();
+        config.zones.allow_update_from = runtime.allow_update_from.clone();
+        config.zones.tsig_keys = runtime.tsig_key_configs.clone();
+        let cluster = self.cluster.load();
+        config.cluster.role = cluster.role;
+        config.cluster.primary_url = cluster.primary_url.clone();
+        config
+    }
+
+    /// Set the configuration file that settings updates are written to.
+    pub fn set_config_path(&self, path: impl Into<PathBuf>) {
+        *self
+            .config_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(path.into());
+    }
+
+    /// The configuration file in use, when one was set.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Validate and apply a full configuration.
+    ///
+    /// Live settings change immediately. Startup-only fields are stored as the
+    /// configured base (reported in [`ConfigUpdateOutcome::restart_required`])
+    /// and the document is written to the configuration file when one is set,
+    /// so the change survives the next restart. Nothing is applied or written
+    /// when validation fails.
+    pub fn apply_full_config(&self, next: Config) -> Result<ConfigUpdateOutcome> {
+        next.validate()?;
+        let in_force = self.effective_config();
+        let configured = self.configured_config();
+        let changed = next != configured;
+        let restart_required = restart_fields(&next, &in_force);
+        let update = RuntimeSettingsUpdate {
+            recursion: Some(next.recursion.clone()),
+            allow_axfr_from: Some(next.zones.allow_axfr_from.clone()),
+            allow_update_from: Some(next.zones.allow_update_from.clone()),
+            tsig_keys: Some(next.zones.tsig_keys.clone()),
+            cache: Some(next.cache.clone()),
+            blocklist: Some(next.blocklist.clone()),
+        };
+        let prepared = self.prepare_runtime_settings(&update)?;
+        let path = self.config_path();
+        let mut persisted = false;
+        if let Some(path) = &path {
+            next.save(path)?;
+            persisted = true;
+        }
+        self.cache.reconfigure(prepared.cache.clone());
+        self.blocklist.reconfigure(prepared.blocklist.clone());
+        self.runtime.store(Arc::new(prepared));
+        self.configured.store(Arc::new(next));
+        Ok(ConfigUpdateOutcome {
+            changed,
+            restart_required,
+            persisted,
+        })
+    }
+
+    /// Apply an edit to a copy of the effective configuration through
+    /// [`apply_full_config`](Self::apply_full_config).
+    pub fn update_config(&self, edit: impl FnOnce(&mut Config)) -> Result<ConfigUpdateOutcome> {
+        let mut next = self.configured_config();
+        edit(&mut next);
+        self.apply_full_config(next)
     }
 
     /// Apply typed settings to the running server.

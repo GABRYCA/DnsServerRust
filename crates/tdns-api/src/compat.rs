@@ -44,7 +44,7 @@ use tdns_core::{
         BlockingMode, ForwarderProtocol, RecursionMode, UpstreamEndpointConfig,
         parse_upstream_endpoint,
     },
-    control::{RuntimeSettingsUpdate, ServerControl},
+    control::ServerControl,
     dnssec::{DNSKEY_TTL, DnssecAlgorithm, Nsec3Params},
     stats::{
         DashboardData, DashboardRange, STATS_TOP_LIMIT, TopClient, TopStatsKind,
@@ -1785,7 +1785,9 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
     require_global(&principal, Section::Settings, Permissions::MODIFY)?;
     ensure_writable(state)?;
     let control = state.control();
-    let current = control.effective_config();
+    let current = control.configured_config();
+    let mut server = current.server.clone();
+    let mut zones = current.zones.clone();
     let mut recursion = current.recursion.clone();
     let mut cache = current.cache.clone();
     let mut blocklist = current.blocklist.clone();
@@ -1903,6 +1905,34 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
             "eDnsClientSubnetIPv6PrefixLength" => {
                 recursion.ecs_ipv6_prefix = parse_setting_number(raw, key)?;
             }
+            "eDnsClientSubnetIpv4Override" => {
+                let value = raw.trim();
+                recursion.ecs_ipv4_override = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse::<Ipv4Addr>().map_err(|_| {
+                        CompatError::error(format!("Invalid IPv4 ECS override '{value}'."))
+                    })?)
+                };
+            }
+            "eDnsClientSubnetIpv6Override" => {
+                let value = raw.trim();
+                recursion.ecs_ipv6_override = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse::<Ipv6Addr>().map_err(|_| {
+                        CompatError::error(format!("Invalid IPv6 ECS override '{value}'."))
+                    })?)
+                };
+            }
+            "blockListUpdateIntervalHours" => {
+                let hours: u64 = parse_setting_number(raw, key)?;
+                let secs = hours.saturating_mul(3600);
+                if secs != current.blocklist.refresh_interval_secs {
+                    restart_required.push("blockListUpdateIntervalHours".into());
+                }
+                blocklist.refresh_interval_secs = secs;
+            }
             "resolverRetries" => recursion.retries = parse_setting_number(raw, key)?,
             "resolverTimeout" => recursion.timeout_ms = parse_setting_number(raw, key)?,
             "serveStale" => cache.serve_stale = parse_setting_bool(raw, key)?,
@@ -1934,48 +1964,63 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
                 if raw.trim() != current.server.domain {
                     restart_required.push("dnsServerDomain".into());
                 }
+                server.domain = raw.trim().to_owned();
             }
             "defaultRecordTtl" => {
                 let value: u32 = parse_setting_number(raw, key)?;
                 if value != current.zones.default_ttl {
                     restart_required.push("defaultRecordTtl".into());
                 }
+                zones.default_ttl = value;
             }
             "defaultNsRecordTtl" | "defaultSoaRecordTtl" => {
                 let value: u32 = parse_setting_number(raw, key)?;
                 if value != current.zones.default_ttl {
                     restart_required.push(key.clone());
                 }
+                zones.default_ttl = value;
             }
-            "udpPayloadSize" => {
+            "udpPayloadSize" | "ednsUdpPayloadSize" => {
                 let value: u16 = parse_setting_number(raw, key)?;
                 if value != current.server.max_udp_payload {
                     restart_required.push("udpPayloadSize".into());
                 }
+                server.max_udp_payload = value;
             }
             "dnssecValidation" => {
                 let value = parse_setting_bool(raw, key)?;
                 if value != current.recursion.dnssec_validation {
                     restart_required.push("dnssecValidation".into());
                 }
+                recursion.dnssec_validation = value;
             }
             "qnameMinimization" => {
                 let value = parse_setting_bool(raw, key)?;
                 if value != current.recursion.qname_minimisation {
                     restart_required.push("qnameMinimization".into());
                 }
+                recursion.qname_minimisation = value;
             }
             "saveCache" => {
                 let value = parse_setting_bool(raw, key)?;
                 if value != current.cache.persist {
                     restart_required.push("saveCache".into());
                 }
+                cache.persist = value;
             }
             "cacheMaximumEntries" => {
                 let value: u64 = parse_setting_number(raw, key)?;
                 if value != current.cache.max_entries {
                     restart_required.push("cacheMaximumEntries".into());
                 }
+                cache.max_entries = value;
+            }
+            "cacheMaximumBytes" => {
+                let value: u64 = parse_setting_number(raw, key)?;
+                if value != current.cache.max_bytes {
+                    restart_required.push("cacheMaximumBytes".into());
+                }
+                cache.max_bytes = value;
             }
             other => {
                 return Err(CompatError::error(format!(
@@ -1985,15 +2030,17 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
         }
     }
 
-    control.apply_runtime_settings(&RuntimeSettingsUpdate {
-        recursion: Some(recursion),
-        cache: Some(cache),
-        blocklist: Some(blocklist),
-        ..RuntimeSettingsUpdate::default()
-    })?;
+    let mut next = current.clone();
+    next.server = server;
+    next.zones = zones;
+    next.recursion = recursion;
+    next.cache = cache;
+    next.blocklist = blocklist;
+    let outcome = control.apply_full_config(next)?;
     if enable_blocking_given {
         control.blocklist().clear_temporary_disable();
     }
+    let _ = outcome;
 
     let mut response = json!({});
     if !restart_required.is_empty() {
@@ -4859,8 +4906,16 @@ fn zone_options_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value
         "isCatalog": meta.is_catalog,
         "catalogZone": meta.catalog_zone,
         "xfrTsigKeys": meta.xfr_tsig_keys,
+        "zoneTransferTsigKeyNames": meta.xfr_tsig_keys,
         "updateAcl": meta.update_acl,
+        "dynamicUpdateNetworkACL": meta.update_acl,
         "updateTsigKeys": meta.update_tsig_keys,
+        "dynamicUpdateTsigKeyNames": meta.update_tsig_keys,
+        "notifyNameServers": meta
+            .notify_targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
         "queryAccess": "Allow",
         "queryAccessNetworkACL": [],
         "notifyFailed": false,
@@ -4927,7 +4982,18 @@ fn zone_options_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value
     for key in incoming.params.keys() {
         if !matches!(
             key.as_str(),
-            "token" | "zone" | "domain" | "disabled" | "notify"
+            "token"
+                | "zone"
+                | "domain"
+                | "disabled"
+                | "notify"
+                | "notifyNameServers"
+                | "xfrTsigKeyNames"
+                | "zoneTransferTsigKeyNames"
+                | "updateAcl"
+                | "dynamicUpdateNetworkAcl"
+                | "updateTsigKeys"
+                | "dynamicUpdateTsigKeyNames"
         ) {
             return Err(CompatError::error(format!(
                 "Unsupported zone option '{key}'."
@@ -4935,11 +5001,54 @@ fn zone_options_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value
         }
     }
     let control = state.control();
-    if incoming.has("notify") {
-        let notify = opt_bool(incoming, "notify", true)?;
-        control
-            .zones()
-            .update_meta(&name, |meta| meta.notify = notify)?;
+    let mut xfr_keys: Option<Vec<String>> = None;
+    if let Some(raw) = alt(incoming, &["xfrTsigKeyNames", "zoneTransferTsigKeyNames"]) {
+        xfr_keys = Some(split_setting_lines(raw));
+    }
+    let mut update_acl: Option<Vec<String>> = None;
+    if let Some(raw) = alt(incoming, &["updateAcl", "dynamicUpdateNetworkAcl"]) {
+        let entries = split_setting_words(raw);
+        tdns_core::acl::NetworkAcl::parse(&entries)?;
+        update_acl = Some(entries);
+    }
+    let mut update_tsig: Option<Vec<String>> = None;
+    if let Some(raw) = alt(incoming, &["updateTsigKeys", "dynamicUpdateTsigKeyNames"]) {
+        update_tsig = Some(split_setting_lines(raw));
+    }
+    let mut notify_targets: Option<Vec<SocketAddr>> = None;
+    if let Some(raw) = incoming.get("notifyNameServers") {
+        let entries = split_setting_words(raw).join(",");
+        notify_targets = if entries.is_empty() {
+            Some(Vec::new())
+        } else {
+            Some(parse_host_sockets(&entries, 53, "notify")?)
+        };
+    }
+    if xfr_keys.is_some()
+        || update_acl.is_some()
+        || update_tsig.is_some()
+        || notify_targets.is_some()
+        || incoming.has("notify")
+    {
+        control.zones().update_meta(&name, |meta| {
+            if let Some(keys) = xfr_keys {
+                meta.xfr_tsig_keys = keys;
+            }
+            if let Some(acl) = update_acl {
+                meta.update_acl = acl;
+            }
+            if let Some(keys) = update_tsig {
+                meta.update_tsig_keys = keys;
+            }
+            if let Some(targets) = notify_targets {
+                meta.notify_targets = targets;
+            }
+            if incoming.has("notify")
+                && let Ok(notify) = opt_bool(incoming, "notify", true)
+            {
+                meta.notify = notify;
+            }
+        })?;
     }
     if incoming.has("disabled") {
         let disabled = opt_bool(incoming, "disabled", false)?;

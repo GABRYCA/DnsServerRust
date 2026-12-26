@@ -36,7 +36,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     serve::ListenerExt,
 };
 use tdns_core::control::ServerControl;
@@ -146,7 +146,14 @@ pub fn router(state: ApiState) -> Router {
             "/api/apps/{name}/config",
             get(apps::get_config).put(apps::put_config),
         )
-        .route("/api/dhcp/scopes", get(dhcp::list_scopes))
+        .route(
+            "/api/dhcp/scopes",
+            get(dhcp::list_scopes).post(dhcp::upsert_scope),
+        )
+        .route(
+            "/api/dhcp/scopes/{name}",
+            put(dhcp::update_scope).delete(dhcp::delete_scope),
+        )
         .route("/api/dhcp/leases", get(dhcp::list_leases))
         .route("/api/dhcp/leases/release", post(dhcp::release_lease))
         .route(

@@ -477,6 +477,36 @@ impl Config {
         Ok(())
     }
 
+    /// Write this configuration to `path` atomically: the TOML document is
+    /// written to a temporary file in the same directory and then renamed
+    /// over the destination. The configuration is validated first so a bad
+    /// document is never written.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self)
+            .map_err(|err| Error::Config(format!("cannot serialize configuration: {err}")))?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                Error::Config(format!("cannot create {}: {err}", parent.display()))
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("tdns.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+        std::fs::write(&tmp, text)
+            .map_err(|err| Error::Config(format!("cannot write {}: {err}", tmp.display())))?;
+        std::fs::rename(&tmp, path).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            Error::Config(format!("cannot replace {}: {err}", path.display()))
+        })?;
+        Ok(())
+    }
+
     /// A copy of this configuration with every secret replaced by
     /// [`REDACTED`], for API responses and logs.
     pub fn redacted(&self) -> Config {
@@ -488,6 +518,9 @@ impl Config {
         };
         redact(&mut copy.api.ldap.bind_password);
         redact(&mut copy.api.sso.client_secret);
+        if let Some(password) = &mut copy.recursion.proxy.password {
+            redact(password);
+        }
         if let Some(secret) = &mut copy.server.cookie_secret {
             redact(secret);
         }

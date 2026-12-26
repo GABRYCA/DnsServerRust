@@ -10,8 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tdns_core::{
     auth::{Permissions, Principal, Section},
-    config::{BlocklistConfig, CacheConfig, Config, REDACTED, RecursionConfig, TsigKeyConfig},
-    control::RuntimeSettingsUpdate,
+    config::{Config, REDACTED},
     stats::StatsSnapshot,
 };
 
@@ -115,7 +114,7 @@ pub async fn settings(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Config>, ApiError> {
     require(&principal, Section::Settings, Permissions::VIEW)?;
-    Ok(Json(state.control().effective_config().redacted()))
+    Ok(Json(state.control().configured_config().redacted()))
 }
 
 /// Schema marker of the document returned by `GET /api/settings/backup`.
@@ -124,33 +123,20 @@ pub async fn settings(
 /// sections it omits to their defaults.
 const SETTINGS_BACKUP_SCHEMA: &str = "tdns-settings-backup-v1";
 
-/// A settings patch: every field is optional and `None` keeps the value in
-/// force. Unknown top-level keys are reported as requiring a restart instead
-/// of being rejected, so a client can PUT the document it got from
-/// `GET /api/settings` and learn which parts were not applied.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SettingsPatch {
-    recursion: Option<RecursionConfig>,
-    cache: Option<CacheConfig>,
-    blocklist: Option<BlocklistConfig>,
-    zones: Option<ZonesPatch>,
-    allow_axfr_from: Option<Vec<String>>,
-    allow_update_from: Option<Vec<String>>,
-    tsig_keys: Option<Vec<TsigKeyConfig>>,
-    #[serde(flatten)]
-    restart: std::collections::HashMap<String, Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct ZonesPatch {
-    allow_axfr_from: Option<Vec<String>>,
-    allow_update_from: Option<Vec<String>>,
-    tsig_keys: Option<Vec<TsigKeyConfig>>,
-    #[serde(flatten)]
-    restart: std::collections::HashMap<String, Value>,
-}
+/// Top-level configuration sections accepted by a settings patch.
+const SETTINGS_SECTIONS: [&str; 11] = [
+    "server",
+    "recursion",
+    "cache",
+    "zones",
+    "blocklist",
+    "api",
+    "logging",
+    "dhcp",
+    "transports",
+    "apps",
+    "cluster",
+];
 
 /// The document produced by `GET /api/settings/backup`.
 #[derive(Debug, Deserialize)]
@@ -167,6 +153,12 @@ fn preserve_secrets(config: &mut Config, current: &Config) {
     }
     if config.api.sso.client_secret.is_empty() || config.api.sso.client_secret == REDACTED {
         config.api.sso.client_secret = current.api.sso.client_secret.clone();
+    }
+    if matches!(
+        config.recursion.proxy.password.as_deref(),
+        Some("" | REDACTED)
+    ) {
+        config.recursion.proxy.password = current.recursion.proxy.password.clone();
     }
     if matches!(config.server.cookie_secret.as_deref(), Some("" | REDACTED)) {
         config.server.cookie_secret = current.server.cookie_secret.clone();
@@ -189,151 +181,104 @@ fn preserve_secrets(config: &mut Config, current: &Config) {
     }
 }
 
-/// Fields a running server cannot change, taken from a restored document.
-fn restart_required(restored: &Config, current: &Config) -> Vec<String> {
-    let mut out = Vec::new();
-    if restored.server != current.server {
-        out.push("server".to_owned());
+/// Recursively merge `patch` into `base`: objects merge key by key, every
+/// other value (scalars, arrays, null) replaces the base value. A patch with
+/// a partial section therefore keeps the fields it does not mention.
+fn merge_json(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (key, value) in patch_map {
+                match base_map.get_mut(key) {
+                    Some(existing) if existing.is_object() && value.is_object() => {
+                        merge_json(existing, value);
+                    }
+                    _ => {
+                        base_map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (base, _) => *base = patch.clone(),
     }
-    if restored.api != current.api {
-        out.push("api".to_owned());
-    }
-    if restored.logging != current.logging {
-        out.push("logging".to_owned());
-    }
-    if restored.dhcp != current.dhcp {
-        out.push("dhcp".to_owned());
-    }
-    if restored.transports != current.transports {
-        out.push("transports".to_owned());
-    }
-    if restored.apps != current.apps {
-        out.push("apps".to_owned());
-    }
-    if restored.cluster != current.cluster {
-        out.push("cluster".to_owned());
-    }
-    if restored.zones.dir != current.zones.dir
-        || restored.zones.auto_reload != current.zones.auto_reload
-        || restored.zones.default_ttl != current.zones.default_ttl
-    {
-        out.push("zones.dir/autoReload/defaultTtl".to_owned());
-    }
-    if restored.cache.max_entries != current.cache.max_entries
-        || restored.cache.max_bytes != current.cache.max_bytes
-    {
-        out.push("cache.maxEntries/maxBytes".to_owned());
-    }
-    if restored.cache.persist != current.cache.persist
-        || restored.cache.persist_file != current.cache.persist_file
-    {
-        out.push("cache.persist/persistFile".to_owned());
-    }
-    // The recursor owns these and keeps its startup values.
-    let (restored, current) = (&restored.recursion, &current.recursion);
-    if restored.root_hints != current.root_hints {
-        out.push("recursion.rootHints".to_owned());
-    }
-    if restored.dnssec_validation != current.dnssec_validation {
-        out.push("recursion.dnssecValidation".to_owned());
-    }
-    if restored.trust_anchors != current.trust_anchors {
-        out.push("recursion.trustAnchors".to_owned());
-    }
-    if restored.qname_minimisation != current.qname_minimisation {
-        out.push("recursion.qnameMinimisation".to_owned());
-    }
-    out
 }
 
-/// `POST /api/settings` - apply settings that work on a running server.
+/// Apply a JSON settings patch to the effective configuration and persist it.
 ///
-/// Accepts a patch (or a whole settings document): recursion/forwarders,
-/// AXFR and dynamic-update ACLs, TSIG keys, cache and block-list apply
-/// immediately and atomically — a rejected value changes nothing. Anything
-/// else is listed in `restartRequired`.
-pub async fn update_settings(
-    State(state): State<ApiState>,
-    Extension(principal): Extension<Principal>,
-    ApiJson(patch): ApiJson<SettingsPatch>,
-) -> Result<Json<Value>, ApiError> {
-    require(&principal, Section::Settings, Permissions::MODIFY)?;
-    let control = state.control();
-    let current = control.effective_config();
-
-    let mut tsig_keys = patch.tsig_keys.clone().or_else(|| {
-        patch
-            .zones
-            .as_ref()
-            .and_then(|zones| zones.tsig_keys.clone())
-    });
-    if let Some(keys) = &mut tsig_keys {
-        // A form round-trip sends the redaction placeholder back; keep the
-        // stored secret for names that still exist.
-        for key in keys.iter_mut() {
-            if (key.secret_base64.is_empty() || key.secret_base64 == REDACTED)
-                && let Some(existing) = current
-                    .zones
-                    .tsig_keys
-                    .iter()
-                    .find(|candidate| candidate.name.eq_ignore_ascii_case(&key.name))
-            {
-                key.secret_base64 = existing.secret_base64.clone();
+/// Known top-level sections are deep-merged into the current configuration;
+/// unknown top-level keys are reported in `restartRequired` instead of being
+/// rejected, so a client can send the document it got from `GET /api/settings`.
+/// Redacted or blank secrets keep their stored values. The whole document is
+/// validated before anything changes.
+fn apply_settings_patch(
+    control: &tdns_core::control::ServerControl,
+    patch: &Value,
+) -> Result<Value, ApiError> {
+    let current = control.configured_config();
+    let Value::Object(patch_map) = patch else {
+        return Err(ApiError::bad_request(
+            "settings patch must be a JSON object",
+        ));
+    };
+    let mut patch_map = patch_map.clone();
+    // Legacy top-level zone shorthands (`allow_axfr_from`, `allow_update_from`,
+    // `tsig_keys`) fold into the `zones` section.
+    let mut zone_aliases = serde_json::Map::new();
+    for alias in ["allow_axfr_from", "allow_update_from", "tsig_keys"] {
+        if let Some(value) = patch_map.remove(alias) {
+            zone_aliases.insert(alias.to_owned(), value);
+        }
+    }
+    if !zone_aliases.is_empty() {
+        match patch_map.get_mut("zones") {
+            Some(Value::Object(zones)) => zones.extend(zone_aliases),
+            _ => {
+                patch_map.insert("zones".to_owned(), Value::Object(zone_aliases));
             }
         }
     }
-
-    let update = RuntimeSettingsUpdate {
-        recursion: patch.recursion.clone(),
-        allow_axfr_from: patch.allow_axfr_from.clone().or_else(|| {
-            patch
-                .zones
-                .as_ref()
-                .and_then(|zones| zones.allow_axfr_from.clone())
-        }),
-        allow_update_from: patch.allow_update_from.clone().or_else(|| {
-            patch
-                .zones
-                .as_ref()
-                .and_then(|zones| zones.allow_update_from.clone())
-        }),
-        tsig_keys,
-        cache: patch.cache.clone(),
-        blocklist: patch.blocklist.clone(),
-    };
-    let changed = control.apply_runtime_settings(&update)?;
-
-    let mut restart: Vec<String> = patch.restart.keys().cloned().collect();
-    if let Some(zones) = &patch.zones {
-        restart.extend(zones.restart.keys().map(|key| format!("zones.{key}")));
+    let mut unknown = Vec::new();
+    let mut known = serde_json::Map::new();
+    for (key, value) in patch_map {
+        if SETTINGS_SECTIONS.contains(&key.as_str()) {
+            known.insert(key, value);
+        } else {
+            unknown.push(key);
+        }
     }
-    if let Some(recursion) = &patch.recursion {
-        restart.extend(
-            restart_required(
-                &Config {
-                    recursion: recursion.clone(),
-                    ..current.clone()
-                },
-                &current,
-            )
-            .into_iter()
-            .filter(|field| field.starts_with("recursion.")),
-        );
-    }
-    if let Some(cache) = &patch.cache
-        && (cache.persist != current.cache.persist
-            || cache.persist_file != current.cache.persist_file)
-    {
-        restart.push("cache.persist/persistFile".to_owned());
-    }
+    let mut merged = serde_json::to_value(&current)
+        .map_err(|err| ApiError::bad_request(format!("cannot serialize settings: {err}")))?;
+    merge_json(&mut merged, &Value::Object(known));
+    let mut next: Config = serde_json::from_value(merged)
+        .map_err(|err| ApiError::bad_request(format!("invalid settings: {err}")))?;
+    preserve_secrets(&mut next, &current);
+    let outcome = control.apply_full_config(next)?;
+    let mut restart = outcome.restart_required;
+    restart.extend(unknown);
     restart.sort();
     restart.dedup();
-
-    Ok(Json(json!({
+    Ok(json!({
         "status": "ok",
-        "changed": changed,
+        "changed": outcome.changed,
         "restartRequired": restart,
-    })))
+        "persisted": outcome.persisted,
+    }))
+}
+
+/// `POST /api/settings` - apply a settings patch (or a whole settings
+/// document).
+///
+/// Known sections are deep-merged into the effective configuration and
+/// validated atomically: a rejected value changes nothing. Live settings
+/// apply immediately; startup-only changes are reported in `restartRequired`
+/// and written to the configuration file (when the server was started with
+/// one) so they apply on the next restart.
+pub async fn update_settings(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(patch): ApiJson<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Settings, Permissions::MODIFY)?;
+    apply_settings_patch(state.control(), &patch).map(Json)
 }
 
 /// `GET /api/settings/backup` - the effective configuration as a downloadable
@@ -344,7 +289,7 @@ pub async fn settings_backup(
     Extension(principal): Extension<Principal>,
 ) -> Result<impl IntoResponse, ApiError> {
     require(&principal, Section::Settings, Permissions::VIEW)?;
-    let config = state.control().effective_config();
+    let config = state.control().configured_config();
     let body = json!({
         "schema": SETTINGS_BACKUP_SCHEMA,
         "version": env!("CARGO_PKG_VERSION"),
@@ -378,28 +323,18 @@ pub async fn settings_restore(
         )));
     }
     let control = state.control();
-    let current = control.effective_config();
+    let current = control.configured_config();
     let mut restored = backup.config;
     preserve_secrets(&mut restored, &current);
     // Run the same checks the server performs at startup, so a restored
     // document cannot install a configuration the server would refuse.
-    restored.validate()?;
-
-    let update = RuntimeSettingsUpdate {
-        recursion: Some(restored.recursion.clone()),
-        allow_axfr_from: Some(restored.zones.allow_axfr_from.clone()),
-        allow_update_from: Some(restored.zones.allow_update_from.clone()),
-        tsig_keys: Some(restored.zones.tsig_keys.clone()),
-        cache: Some(restored.cache.clone()),
-        blocklist: Some(restored.blocklist.clone()),
-    };
-    let changed = control.apply_runtime_settings(&update)?;
-    let restart = restart_required(&restored, &current);
+    let outcome = control.apply_full_config(restored)?;
 
     Ok(Json(json!({
         "status": "ok",
-        "changed": changed,
-        "restartRequired": restart,
+        "changed": outcome.changed,
+        "restartRequired": outcome.restart_required,
+        "persisted": outcome.persisted,
     })))
 }
 

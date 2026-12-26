@@ -8,6 +8,32 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Native settings API (`POST /api/settings`) now accepts a deep-merged JSON
+  patch of any configuration section, validates the whole document, applies
+  live settings at once, reports startup-only changes in `restartRequired` and
+  persists the configuration atomically to the file the server was started
+  with (`persisted`). `GET /api/settings` and backup now return the configured
+  base plus the runtime overlay with all secrets redacted (including the
+  outbound proxy password). Secrets sent back redacted or blank keep their
+  stored value, including proxy password, LDAP bind password, SSO client
+  secret and the cluster API token.
+- Compat `POST /api/settings/set` now persists startup-only fields instead of
+  dropping them, and accepts the ECS IPv4/IPv6 overrides, the block-list
+  update interval and cache maximum bytes.
+- DHCP scope management from the API: `POST /api/dhcp/scopes`, `PUT
+  /api/dhcp/scopes/{name}` and `DELETE /api/dhcp/scopes/{name}`; scope lists,
+  upserts, updates and deletes read and write the configured settings and
+  report `restartRequired` and `persisted`.
+- Compat zone options now cover `notifyNameServers`, `xfrTsigKeyNames`,
+  `updateAcl` and `updateTsigKeys` (with their upstream aliases) in both `get`
+  and `set`.
+- Web console: Settings General, Web Service, Optional Protocols, TSIG, Proxy
+  and Logging subtabs are editable and save to `tdns.toml`; the DHCP tab can
+  enable/disable DHCP and add, edit and delete scopes with every scope field;
+  Administration gains LDAP, SSO and Cluster subtabs (status, configuration,
+  Promote, Step Down, Update Primary); zone options expose update ACL/TSIG
+  keys, transfer TSIG keys and extra NOTIFY peers; DNSSEC signing lets you
+  pick algorithm, NSEC/NSEC3 proof, iterations, salt length and opt-out.
 - Web console Proxy & Forwarders: the forwarders box now accepts one entry
   per line with a plain IP, `ip:port`, hostname or URL scheme (`https://`,
   `tls://`, `doq://`, `tcp://`, `udp://`), an optional HTTPS path and an

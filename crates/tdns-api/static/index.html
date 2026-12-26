@@ -964,6 +964,12 @@
               <div id="zone-options-alert"></div>
               <label class="check"><input type="checkbox" id="zone-opt-notify"> Send NOTIFY after changes</label>
               <label class="check"><input type="checkbox" id="zone-opt-disabled"> Zone disabled</label>
+              <div class="settings-grid" style="margin-top:10px">
+                <div class="field field-full"><label for="zone-opt-update-acl">Dynamic Update Network ACL (one IP, CIDR or !entry per line; empty denies updates)</label><textarea id="zone-opt-update-acl" rows="2"></textarea></div>
+                <div class="field"><label for="zone-opt-update-tsig">Update TSIG Keys (one key name per line)</label><textarea id="zone-opt-update-tsig" rows="2"></textarea></div>
+                <div class="field"><label for="zone-opt-xfr-tsig">Zone Transfer TSIG Keys (one key name per line)</label><textarea id="zone-opt-xfr-tsig" rows="2"></textarea></div>
+                <div class="field field-full"><label for="zone-opt-notify-targets">Extra NOTIFY Peers (ip[:port], one per line)</label><textarea id="zone-opt-notify-targets" rows="2"></textarea></div>
+              </div>
               <p class="muted" id="zone-opt-kind"></p>
               <div class="btn-row">
                 <button type="button" class="primary" id="zone-opt-save">Save options</button>
@@ -973,10 +979,17 @@
               <h2>DNSSEC</h2>
               <div id="zone-dnssec-alert"></div>
               <p class="muted" id="zone-dnssec-status">&mdash;</p>
+              <div class="settings-grid">
+                <div class="field"><label for="zone-dnssec-algorithm">Algorithm</label><select id="zone-dnssec-algorithm"><option value="ed25519">Ed25519 (15)</option><option value="ecdsa-p256">ECDSA P-256 (13)</option><option value="ecdsa-p384">ECDSA P-384 (14)</option><option value="rsa-sha256">RSA SHA-256 (8)</option></select></div>
+                <div class="field"><label for="zone-dnssec-proof">Denial of Existence</label><select id="zone-dnssec-proof"><option value="nsec">NSEC</option><option value="nsec3">NSEC3</option></select></div>
+                <div class="field"><label for="zone-dnssec-iterations">NSEC3 Iterations (0-50)</label><input type="number" id="zone-dnssec-iterations" min="0" max="50" value="0"></div>
+                <div class="field"><label for="zone-dnssec-salt-length">NSEC3 Salt Length (bytes, 0-32)</label><input type="number" id="zone-dnssec-salt-length" min="0" max="32" value="0"></div>
+                <label class="check"><input type="checkbox" id="zone-dnssec-opt-out"> NSEC3 Opt-Out</label>
+              </div>
               <div class="btn-row">
-                <button type="button" id="zone-dnssec-sign">Sign (NSEC)</button>
-                <button type="button" id="zone-dnssec-nsec3">Sign (NSEC3)</button>
+                <button type="button" id="zone-dnssec-sign">Sign zone</button>
                 <button type="button" id="zone-dnssec-nsec">Convert to NSEC</button>
+                <button type="button" id="zone-dnssec-nsec3">Convert to NSEC3 (current algorithm)</button>
                 <button type="button" class="danger" id="zone-dnssec-unsigned">Unsign</button>
               </div>
               <div class="btn-row">
@@ -1184,6 +1197,16 @@
               <label class="check"><input type="checkbox" id="set-eDnsClientSubnet"> EDNS Client Subnet</label>
               <div class="field"><label for="set-eDnsClientSubnetIPv4PrefixLength">ECS IPv4 Prefix Length</label><input type="number" id="set-eDnsClientSubnetIPv4PrefixLength" min="0" max="32"></div>
               <div class="field"><label for="set-eDnsClientSubnetIPv6PrefixLength">ECS IPv6 Prefix Length</label><input type="number" id="set-eDnsClientSubnetIPv6PrefixLength" min="0" max="128"></div>
+              <div class="field"><label for="set-eDnsClientSubnetIpv4Override">ECS IPv4 Override (optional)</label><input id="set-eDnsClientSubnetIpv4Override" placeholder="192.0.2.0"></div>
+              <div class="field"><label for="set-eDnsClientSubnetIpv6Override">ECS IPv6 Override (optional)</label><input id="set-eDnsClientSubnetIpv6Override" placeholder="2001:db8::"></div>
+              <div class="field field-full"><label for="set-dnsServerLocalEndPoints">DNS Listen Endpoints (one address:port per line, restart)</label><textarea id="set-dnsServerLocalEndPoints" rows="2" placeholder="0.0.0.0:53&#10;[::]:53"></textarea></div>
+              <label class="check"><input type="checkbox" id="set-ednsCookiesEnabled"> EDNS Cookies (RFC 7873)</label>
+              <label class="check"><input type="checkbox" id="set-ednsPaddingEnabled"> EDNS Padding (RFC 7830)</label>
+              <div class="field"><label for="set-ednsPaddingBlockSize">EDNS Padding Block Size</label><input type="number" id="set-ednsPaddingBlockSize" min="64" max="4096"></div>
+              <label class="check"><input type="checkbox" id="set-qpmEnabled"> Enable QPM Rate Limiting</label>
+              <div class="field"><label for="set-qpmSampleMinutes">QPM Sampling Minutes</label><input type="number" id="set-qpmSampleMinutes" min="1" max="60"></div>
+              <div class="field field-full"><label for="set-qpmBypassList">QPM Bypass List (one IP or CIDR per line)</label><textarea id="set-qpmBypassList" rows="2"></textarea></div>
+              <div class="field"><label for="set-statsFile">Stats File (optional, restart)</label><input id="set-statsFile" placeholder="data/stats.json"></div>
             </div>
           </div>
 
@@ -1193,6 +1216,7 @@
               <div class="field"><label for="set-recursion">Recursion Mode</label><select id="set-recursion"><option value="Allow">Allow</option><option value="Deny">Deny</option><option value="AllowOnlyForPrivateNetworks">Allow Only For Private Networks</option><option value="UseSpecifiedNetworkAcl">Use Specified Network ACL</option></select></div>
             </div>
             <div class="field field-full" style="margin-top:12px"><label for="set-recursionNetworkACL">Recursion Network ACL (one IP, CIDR or range per line)</label><textarea id="set-recursionNetworkACL" rows="3"></textarea></div>
+            <label class="check"><input type="checkbox" id="set-preferIpv6"> Prefer IPv6 Upstream Addresses</label>
           </div>
 
           <div id="settings-proxy" class="sub-pane" hidden>
@@ -1203,8 +1227,13 @@
               <div class="field"><label for="set-resolverRetries">Resolver Retries</label><input type="number" id="set-resolverRetries" min="0" max="10"></div>
               <div class="field"><label for="set-resolverTimeout">Resolver Timeout (ms)</label><input type="number" id="set-resolverTimeout" min="100"></div>
             </div>
-            <p class="section-note" style="margin-top:14px">Outbound proxy for upstream traffic (configure in tdns.toml):</p>
-            <dl class="info-list" id="settings-proxy-info"></dl>
+            <p class="section-note" style="margin-top:14px">Outbound proxy for upstream traffic. Supported URL schemes: http://, https://, socks5://, socks5h://. Changes to the proxy take effect after a server restart.</p>
+            <div class="settings-grid">
+              <label class="check"><input type="checkbox" id="set-proxyEnabled"> Enable Outbound Proxy</label>
+              <div class="field"><label for="set-proxyUrl">Proxy URL</label><input id="set-proxyUrl" placeholder="socks5://127.0.0.1:1080"></div>
+              <div class="field"><label for="set-proxyUsername">Proxy Username (optional)</label><input id="set-proxyUsername" autocomplete="off"></div>
+              <div class="field"><label for="set-proxyPassword">Proxy Password (optional)</label><input type="password" id="set-proxyPassword" autocomplete="new-password"></div>
+            </div>
           </div>
 
           <div id="settings-cache" class="sub-pane" hidden>
@@ -1213,6 +1242,7 @@
               <label class="check"><input type="checkbox" id="set-enableCachePrefetch"> Enable Cache Prefetch</label>
               <label class="check"><input type="checkbox" id="set-saveCache"> Save Cache to Disk (restart)</label>
               <div class="field"><label for="set-cacheMaximumEntries">Maximum Cache Entries (restart)</label><input type="number" id="set-cacheMaximumEntries" min="1"></div>
+              <div class="field"><label for="set-cacheMaximumBytes">Maximum Cache Size in Bytes (restart)</label><input type="number" id="set-cacheMaximumBytes" min="0"></div>
               <div class="field"><label for="set-cacheMinimumRecordTtl">Minimum Record TTL (s)</label><input type="number" id="set-cacheMinimumRecordTtl" min="0"></div>
               <div class="field"><label for="set-cacheMaximumRecordTtl">Maximum Record TTL (s)</label><input type="number" id="set-cacheMaximumRecordTtl" min="0"></div>
               <div class="field"><label for="set-cacheNegativeRecordTtl">Negative Record TTL (s)</label><input type="number" id="set-cacheNegativeRecordTtl" min="0"></div>
@@ -1235,6 +1265,7 @@
               <div class="field field-full"><label for="set-blockListUrls">Block List URLs (one per line)</label><textarea id="set-blockListUrls" rows="3"></textarea></div>
               <div class="field field-full"><label for="set-blockListFilePaths">Block List File Paths (one per line)</label><textarea id="set-blockListFilePaths" rows="3"></textarea></div>
               <div class="field field-full"><label for="set-allowListDomains">Allow List Domains (one per line, never blocked)</label><textarea id="set-allowListDomains" rows="3"></textarea></div>
+              <div class="field"><label for="set-blockListUpdateIntervalHours">Block List Update Interval (hours, restart)</label><input type="number" id="set-blockListUpdateIntervalHours" min="0"></div>
             </div>
             <div class="btn-row" style="margin-top:12px">
               <input type="number" id="temp-disable-minutes" min="0" max="525600" value="5" style="width:110px" aria-label="Temporary disable minutes">
@@ -1245,23 +1276,51 @@
           </div>
 
           <div id="settings-webservice" class="sub-pane" hidden>
-            <p class="section-note">The web service and API listener are configured in tdns.toml. Current effective values:</p>
-            <dl class="info-list" id="settings-webservice-info"></dl>
+            <p class="section-note">Web console and API listener. Changes are written to tdns.toml and take effect after a server restart. LDAP and SSO are configured under Administration.</p>
+            <div class="settings-grid">
+              <label class="check"><input type="checkbox" id="set-apiEnabled"> Enable Web Service / API (restart)</label>
+              <div class="field"><label for="set-apiListen">Listen Address (ip:port, restart)</label><input id="set-apiListen" placeholder="127.0.0.1:5380"></div>
+              <div class="field"><label for="set-apiSessionTtl">Session Lifetime (s, restart)</label><input type="number" id="set-apiSessionTtl" min="1"></div>
+              <div class="field"><label for="set-apiAuthFile">Auth File (restart)</label><input id="set-apiAuthFile" placeholder="data/auth.json"></div>
+              <div class="field field-full"><label for="set-apiTrustedProxies">Trusted Reverse Proxies (one IP per line, restart)</label><textarea id="set-apiTrustedProxies" rows="2"></textarea></div>
+            </div>
+            <p class="section-note">TLS termination is done by a reverse proxy in front of the web service. LDAP/SSO settings are under Administration.</p>
           </div>
 
           <div id="settings-protocols" class="sub-pane" hidden>
-            <p class="section-note">Encrypted DNS transports are configured in tdns.toml. Current effective values:</p>
-            <dl class="info-list" id="settings-protocols-info"></dl>
+            <p class="section-note">Encrypted DNS transports (DoT, DoQ, DoH3). Changes are written to tdns.toml and take effect after a server restart; a PEM certificate and private key are required when any transport is enabled.</p>
+            <div class="settings-grid">
+              <label class="check"><input type="checkbox" id="set-dotEnabled"> Enable DNS-over-TLS (DoT)</label>
+              <div class="field"><label for="set-dotListen">DoT Listen Addresses (one per line)</label><textarea id="set-dotListen" rows="2"></textarea></div>
+              <label class="check"><input type="checkbox" id="set-doqEnabled"> Enable DNS-over-QUIC (DoQ)</label>
+              <div class="field"><label for="set-doqListen">DoQ Listen Addresses (one per line)</label><textarea id="set-doqListen" rows="2"></textarea></div>
+              <label class="check"><input type="checkbox" id="set-doh3Enabled"> Enable DNS-over-HTTPS/3 (DoH3)</label>
+              <div class="field"><label for="set-doh3Listen">DoH3 Listen Addresses (one per line)</label><textarea id="set-doh3Listen" rows="2"></textarea></div>
+              <div class="field"><label for="set-tlsCertificate">TLS Certificate (PEM path)</label><input id="set-tlsCertificate" placeholder="certs/server.crt"></div>
+              <div class="field"><label for="set-tlsPrivateKey">TLS Private Key (PEM path)</label><input id="set-tlsPrivateKey" placeholder="certs/server.key"></div>
+            </div>
           </div>
 
           <div id="settings-tsig" class="sub-pane" hidden>
-            <p class="section-note">TSIG keys are configured in tdns.toml under [zones].tsig_keys. Current key names:</p>
-            <ul id="settings-tsig-keys" class="zone-list"></ul>
+            <p class="section-note">TSIG keys used for zone transfers and dynamic updates. Leave the shared secret empty to keep the stored value. Secrets are never shown; stored secrets are redacted. Saved to tdns.toml.</p>
+            <div class="table-scroll">
+              <table class="data-table" aria-label="TSIG keys">
+                <thead><tr><th>Key Name</th><th>Shared Secret (base64)</th><th class="menu-col"><span class="visually-hidden">Remove</span></th></tr></thead>
+                <tbody id="tsig-rows"></tbody>
+              </table>
+            </div>
+            <div class="btn-row" style="margin-top:10px"><button type="button" id="tsig-add">Add TSIG key</button></div>
           </div>
 
           <div id="settings-logging" class="sub-pane" hidden>
-            <p class="section-note">Server logging is configured in tdns.toml under [logging]. Current effective values:</p>
-            <dl class="info-list" id="settings-logging-info"></dl>
+            <p class="section-note">Server logging. Changes are written to tdns.toml and take effect after a server restart.</p>
+            <div class="settings-grid">
+              <div class="field"><label for="set-loggingLevel">Log Level</label><select id="set-loggingLevel"><option value="error">error</option><option value="warn">warn</option><option value="info">info</option><option value="debug">debug</option><option value="trace">trace</option></select></div>
+              <div class="field"><label for="set-loggingFormat">Log Format</label><select id="set-loggingFormat"><option value="text">text</option><option value="json">json</option></select></div>
+              <label class="check"><input type="checkbox" id="set-loggingConsole"> Log to Console</label>
+              <label class="check"><input type="checkbox" id="set-loggingQueryLog"> Log All Queries</label>
+              <div class="field"><label for="set-loggingFile">Log File (optional)</label><input id="set-loggingFile" placeholder="data/tdns.log"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -1270,12 +1329,17 @@
         <div class="panel">
           <div class="panel-head">
             <h2>DHCP Scopes</h2>
-            <button id="dhcp-refresh" type="button">Refresh</button>
+            <div class="row">
+              <label class="check"><input type="checkbox" id="dhcp-enabled"> Enable DHCP server (restart)</label>
+              <button id="dhcp-add-scope" class="primary" type="button">Add Scope</button>
+              <button id="dhcp-refresh" type="button">Refresh</button>
+            </div>
           </div>
-          <p class="section-note">Scopes are configured in tdns.toml under [dhcp]. Current state: <span id="dhcp-status"></span></p>
+          <p class="section-note">Scopes are saved to tdns.toml; scope changes apply after a server restart. Current DHCP state: <span id="dhcp-status"></span></p>
+          <div id="dhcp-alert"></div>
           <div class="table-scroll">
             <table class="data-table" aria-label="DHCP scopes">
-              <thead><tr><th>Scope</th><th>Interface</th><th>Range</th><th>Subnet</th><th>Lease</th><th>Router</th><th>DNS</th><th>Status</th></tr></thead>
+              <thead><tr><th>Scope</th><th>Interface</th><th>Range</th><th>Subnet</th><th>Lease</th><th>Router</th><th>DNS</th><th>Status</th><th class="menu-col"><span class="visually-hidden">Actions</span></th></tr></thead>
               <tbody id="tableDhcpScopes"></tbody>
             </table>
           </div>
@@ -1302,6 +1366,9 @@
             <button type="button" class="tab" data-admintab="groups">Groups</button>
             <button type="button" class="tab" data-admintab="sessions">Sessions</button>
             <button type="button" class="tab" data-admintab="security">Security</button>
+            <button type="button" class="tab" data-admintab="ldap">LDAP</button>
+            <button type="button" class="tab" data-admintab="sso">SSO</button>
+            <button type="button" class="tab" data-admintab="cluster">Cluster</button>
           </div>
 
           <div id="admin-users" class="sub-pane">
@@ -1432,6 +1499,90 @@
                 <p class="warn">Copy this token now: it is shown only once and replaces any previous token.</p>
                 <code id="token-value"></code>
               </div>
+            </div>
+          </div>
+
+          <div id="admin-ldap" class="sub-pane" hidden>
+            <div class="panel">
+              <h2>LDAP Authentication</h2>
+              <p class="section-note">Saved to tdns.toml under [api.ldap]. Changes take effect after a server restart. Leave the bind password empty to keep the stored password.</p>
+              <div id="ldap-alert"></div>
+              <div class="settings-grid">
+                <label class="check"><input type="checkbox" id="ldap-enabled"> Enable LDAP Authentication</label>
+                <div class="field"><label for="ldap-server">LDAP Server</label><input id="ldap-server" placeholder="ldap.example.com"></div>
+                <div class="field"><label for="ldap-port">Port</label><input type="number" id="ldap-port" min="1" max="65535"></div>
+                <div class="field"><label for="ldap-ssl">Connection Security</label><select id="ldap-ssl"><option value="none">None (plain LDAP)</option><option value="starttls">StartTLS</option><option value="ldaps">LDAPS</option></select></div>
+                <label class="check"><input type="checkbox" id="ldap-ignore-cert"> Ignore Certificate Errors</label>
+                <div class="field"><label for="ldap-bind-username">Bind Username (DN)</label><input id="ldap-bind-username" autocomplete="off"></div>
+                <div class="field"><label for="ldap-bind-password">Bind Password</label><input type="password" id="ldap-bind-password" autocomplete="new-password"></div>
+                <div class="field"><label for="ldap-search-base">Search Base (DN)</label><input id="ldap-search-base" placeholder="DC=example,DC=com"></div>
+                <div class="field"><label for="ldap-user-filter">User Search Filter</label><input id="ldap-user-filter" placeholder="(sAMAccountName={0})"></div>
+                <div class="field"><label for="ldap-group-attribute">Group Attribute</label><input id="ldap-group-attribute" placeholder="memberOf"></div>
+                <div class="field"><label for="ldap-timeout">Timeout (ms)</label><input type="number" id="ldap-timeout" min="100"></div>
+                <label class="check"><input type="checkbox" id="ldap-allow-signup"> Allow New User Sign Up</label>
+                <label class="check"><input type="checkbox" id="ldap-signup-mapped"> Allow Sign Up Only For Mapped Users</label>
+                <div class="field field-full"><label for="ldap-group-map">Group Map (one remote=local pair per line)</label><textarea id="ldap-group-map" rows="3" placeholder="Domain Admins=Administrators"></textarea></div>
+              </div>
+              <button type="button" class="primary" id="ldap-save">Save LDAP settings</button>
+            </div>
+          </div>
+
+          <div id="admin-sso" class="sub-pane" hidden>
+            <div class="panel">
+              <h2>Single Sign-On (OpenID Connect)</h2>
+              <p class="section-note">Saved to tdns.toml under [api.sso]. Changes take effect after a server restart. Leave the client secret empty to keep the stored secret.</p>
+              <div id="sso-alert"></div>
+              <div class="settings-grid">
+                <label class="check"><input type="checkbox" id="sso-enabled"> Enable Single Sign-On (SSO)</label>
+                <div class="field"><label for="sso-authority">Authority (Issuer URL)</label><input id="sso-authority" placeholder="https://auth.example.com"></div>
+                <div class="field"><label for="sso-client-id">Client ID</label><input id="sso-client-id" autocomplete="off"></div>
+                <div class="field"><label for="sso-client-secret">Client Secret</label><input type="password" id="sso-client-secret" autocomplete="new-password"></div>
+                <div class="field"><label for="sso-metadata-address">Metadata Address (optional)</label><input id="sso-metadata-address" placeholder="https://auth.example.com/.well-known/openid-configuration"></div>
+                <div class="field"><label for="sso-scopes">Scopes (comma separated)</label><input id="sso-scopes" placeholder="openid, profile, email"></div>
+                <div class="field"><label for="sso-redirect-url">Redirect URL (optional)</label><input id="sso-redirect-url"></div>
+                <label class="check"><input type="checkbox" id="sso-allow-signup"> Allow New User Sign Up</label>
+                <label class="check"><input type="checkbox" id="sso-signup-mapped"> Allow Sign Up Only For Mapped Users</label>
+                <label class="check"><input type="checkbox" id="sso-managed-groups"> Managed Groups (replace local groups on each login)</label>
+                <div class="field field-full"><label for="sso-group-map">Group Map (one provider=local pair per line)</label><textarea id="sso-group-map" rows="3"></textarea></div>
+              </div>
+              <button type="button" class="primary" id="sso-save">Save SSO settings</button>
+            </div>
+          </div>
+
+          <div id="admin-cluster" class="sub-pane" hidden>
+            <div class="panel">
+              <h2>Cluster Status</h2>
+              <div id="cluster-alert"></div>
+              <dl class="info-list" id="cluster-status-info"></dl>
+              <div class="btn-row">
+                <button type="button" id="cluster-refresh">Refresh Status</button>
+                <button type="button" id="cluster-promote">Promote to Primary</button>
+                <button type="button" id="cluster-step-down">Step Down</button>
+                <button type="button" id="cluster-update-primary">Update Primary URL</button>
+              </div>
+              <p class="section-note">Promotion, step-down and primary changes apply immediately and are stored in the cluster state file.</p>
+            </div>
+            <div class="panel">
+              <h2>Cluster Configuration</h2>
+              <p class="section-note">Saved to tdns.toml under [cluster]. The role and enabled flag take effect after a server restart (the state file overrides the configured role).</p>
+              <div class="settings-grid">
+                <label class="check"><input type="checkbox" id="cluster-enabled"> Enable Clustering</label>
+                <div class="field"><label for="cluster-role">Role</label><select id="cluster-role"><option value="primary">Primary</option><option value="secondary">Secondary</option></select></div>
+                <div class="field"><label for="cluster-primary-url">Primary URL</label><input id="cluster-primary-url" placeholder="http://192.0.2.10:5380"></div>
+                <div class="field"><label for="cluster-self-url">Self URL</label><input id="cluster-self-url" placeholder="http://192.0.2.11:5380"></div>
+                <div class="field"><label for="cluster-domain">Cluster Domain</label><input id="cluster-domain" placeholder="cluster.example"></div>
+                <div class="field field-full"><label for="cluster-secondary-urls">Secondary URLs (one per line)</label><textarea id="cluster-secondary-urls" rows="2"></textarea></div>
+                <div class="field"><label for="cluster-poll-interval">Poll Interval (s)</label><input type="number" id="cluster-poll-interval" min="1"></div>
+                <div class="field"><label for="cluster-heartbeat-interval">Heartbeat Interval (s)</label><input type="number" id="cluster-heartbeat-interval" min="1"></div>
+                <div class="field"><label for="cluster-zone-sync">Zone Sync</label><select id="cluster-zone-sync"><option value="snapshot">Snapshot</option><option value="catalog">Catalog Zone</option></select></div>
+                <div class="field"><label for="cluster-catalog-zone">Catalog Zone (optional)</label><input id="cluster-catalog-zone"></div>
+                <div class="field"><label for="cluster-primary-dns">Primary DNS (ip:port)</label><input id="cluster-primary-dns" placeholder="192.0.2.10:53"></div>
+                <div class="field"><label for="cluster-transfer-tsig">Transfer TSIG Key Name</label><input id="cluster-transfer-tsig"></div>
+                <div class="field field-full"><label for="cluster-secondary-dns">Secondary DNS (one ip:port per line)</label><textarea id="cluster-secondary-dns" rows="2"></textarea></div>
+                <div class="field"><label for="cluster-api-token">Cluster API Token</label><input type="password" id="cluster-api-token" autocomplete="new-password"></div>
+                <label class="check"><input type="checkbox" id="cluster-secondary-read-only"> Read-Only Secondary</label>
+              </div>
+              <button type="button" class="primary" id="cluster-save">Save Cluster settings</button>
             </div>
           </div>
         </div>
@@ -1682,6 +1833,54 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="ghost" data-close-modal>Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="modalDhcpScope" class="modal-backdrop" hidden>
+  <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="lblDhcpScopeTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h4 class="modal-title" id="lblDhcpScopeTitle">DHCP Scope</h4>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="dhcp-scope-alert"></div>
+        <form id="dhcp-scope-form" autocomplete="off">
+          <div class="settings-grid">
+            <div class="field"><label for="dhcp-scope-name">Name</label><input id="dhcp-scope-name" required></div>
+            <div class="field"><label for="dhcp-scope-bind">Bind Address (ip:port)</label><input id="dhcp-scope-bind" placeholder="0.0.0.0:67" required></div>
+            <label class="check"><input type="checkbox" id="dhcp-scope-enabled" checked> Scope Enabled</label>
+            <div class="field"><label for="dhcp-scope-start">Starting Address</label><input id="dhcp-scope-start" placeholder="192.168.1.100" required></div>
+            <div class="field"><label for="dhcp-scope-end">Ending Address</label><input id="dhcp-scope-end" placeholder="192.168.1.200" required></div>
+            <div class="field"><label for="dhcp-scope-mask">Subnet Mask</label><input id="dhcp-scope-mask" placeholder="255.255.255.0" required></div>
+            <div class="field"><label for="dhcp-scope-lease">Lease Time (s)</label><input type="number" id="dhcp-scope-lease" min="60" value="86400"></div>
+            <div class="field"><label for="dhcp-scope-router">Router (option 3, optional)</label><input id="dhcp-scope-router" placeholder="192.168.1.1"></div>
+            <div class="field"><label for="dhcp-scope-dns">DNS Servers (option 6, comma separated)</label><input id="dhcp-scope-dns" placeholder="192.168.1.1"></div>
+            <div class="field"><label for="dhcp-scope-domain">Domain Name (option 15, optional)</label><input id="dhcp-scope-domain" placeholder="lan.example"></div>
+            <div class="field"><label for="dhcp-scope-server">Server Address (option 54, optional)</label><input id="dhcp-scope-server" placeholder="192.168.1.1"></div>
+            <div class="field"><label for="dhcp-scope-broadcast">Broadcast Address (option 28, optional)</label><input id="dhcp-scope-broadcast"></div>
+            <div class="field"><label for="dhcp-scope-ntp">NTP Servers (option 42, comma separated)</label><input id="dhcp-scope-ntp"></div>
+            <div class="field"><label for="dhcp-scope-wins">WINS Servers (option 44, comma separated)</label><input id="dhcp-scope-wins"></div>
+            <div class="field"><label for="dhcp-scope-netbios">NetBIOS Node Type (option 46)</label><select id="dhcp-scope-netbios"><option value="">None</option><option value="1">1 (B)</option><option value="2">2 (P)</option><option value="4">4 (M)</option><option value="8">8 (H)</option></select></div>
+            <div class="field"><label for="dhcp-scope-t1">Renewal Time T1 (s, optional)</label><input type="number" id="dhcp-scope-t1" min="1"></div>
+            <div class="field"><label for="dhcp-scope-t2">Rebinding Time T2 (s, optional)</label><input type="number" id="dhcp-scope-t2" min="1"></div>
+            <div class="field"><label for="dhcp-scope-boot">Boot File (option 67, optional)</label><input id="dhcp-scope-boot"></div>
+            <div class="field"><label for="dhcp-scope-dns-ttl">DNS Record TTL (s)</label><input type="number" id="dhcp-scope-dns-ttl" min="0" value="900"></div>
+            <div class="field"><label for="dhcp-scope-dns-zone">DNS Forward Zone (optional)</label><input id="dhcp-scope-dns-zone"></div>
+            <div class="field field-full"><label for="dhcp-scope-search-list">Domain Search List (option 119, comma separated)</label><input id="dhcp-scope-search-list"></div>
+            <div class="field field-full"><label for="dhcp-scope-exclusions">Excluded Addresses (comma separated)</label><input id="dhcp-scope-exclusions"></div>
+            <div class="field field-full"><label for="dhcp-scope-reservations">Reservations (one mac=ip per line)</label><textarea id="dhcp-scope-reservations" rows="2" placeholder="aa:bb:cc:dd:ee:ff=192.168.1.50"></textarea></div>
+            <div class="field field-full"><label for="dhcp-scope-static-routes">Static Routes (one destination/mask/router per line)</label><textarea id="dhcp-scope-static-routes" rows="2" placeholder="10.0.0.0/8/192.168.1.1"></textarea></div>
+            <label class="check"><input type="checkbox" id="dhcp-scope-only-reserved"> Allow Only Reserved Leases</label>
+            <label class="check"><input type="checkbox" id="dhcp-scope-dns-updates" checked> Publish DNS A/PTR Records for Leases</label>
+          </div>
+          <div class="modal-footer">
+            <button type="submit" class="primary" id="dhcp-scope-save">Save scope</button>
+            <button type="button" class="ghost" data-close-modal>Cancel</button>
+          </div>
+        </form>
       </div>
     </div>
   </div>
@@ -3539,6 +3738,10 @@
       if (selectedZone !== name || !token) return;
       $('zone-opt-notify').checked = !!options.notify;
       $('zone-opt-disabled').checked = !!options.disabled;
+      $('zone-opt-update-acl').value = (options.updateAcl || []).join('\n');
+      $('zone-opt-update-tsig').value = (options.updateTsigKeys || []).join('\n');
+      $('zone-opt-xfr-tsig').value = (options.xfrTsigKeys || options.zoneTransferTsigKeyNames || []).join('\n');
+      $('zone-opt-notify-targets').value = (options.notifyNameServers || []).join('\n');
       $('zone-opt-kind').textContent = 'Type: ' + (options.type || '') + ' \u00b7 DNSSEC: ' + (options.dnssecStatus || 'n/a');
       $('zone-enable').hidden = !options.disabled;
       $('zone-disable').hidden = !!options.disabled;
@@ -3562,10 +3765,18 @@
     if (!selectedZone) return;
     const zone = selectedZone;
     const base = '/api/zones/' + encodeURIComponent(zone) + '/dnssec';
+    const proof = $('zone-dnssec-proof').value;
+    const nsec3 = proof === 'nsec3';
+    const signBody = {
+      algorithm: $('zone-dnssec-algorithm').value,
+      nx_proof: proof,
+      iterations: Number($('zone-dnssec-iterations').value || 0),
+      salt_length: Number($('zone-dnssec-salt-length').value || 0),
+      opt_out: $('zone-dnssec-opt-out').checked,
+    };
     try {
-      if (action === 'sign') await api(base + '/sign', { method: 'POST', body: JSON.stringify({ nx_proof: 'nsec' }) });
-      else if (action === 'sign3') await api(base + '/sign', { method: 'POST', body: JSON.stringify({ nx_proof: 'nsec3' }) });
-      else if (action === 'nsec3') await api(base + '/nsec3', { method: 'POST', body: JSON.stringify({}) });
+      if (action === 'sign') await api(base + '/sign', { method: 'POST', body: JSON.stringify(signBody) });
+      else if (action === 'nsec3') await api(base + '/nsec3', { method: 'POST', body: JSON.stringify({ iterations: signBody.iterations, salt_length: signBody.salt_length, opt_out: signBody.opt_out }) });
       else if (action === 'nsec') await api(base + '/nsec', { method: 'POST', body: JSON.stringify({}) });
       else if (action === 'unsigned') {
         if (!confirm('Remove DNSSEC signing and delete the zone keys?')) return;
@@ -3613,7 +3824,7 @@
   $('zone-disable').addEventListener('click', () => zoneLifecycle('disable'));
   $('zone-resync').addEventListener('click', () => zoneLifecycle('resync'));
   $('zone-dnssec-sign').addEventListener('click', () => zoneDnssecAction('sign'));
-  $('zone-dnssec-nsec3').addEventListener('click', () => zoneDnssecAction('sign3'));
+  $('zone-dnssec-nsec3').addEventListener('click', () => zoneDnssecAction('nsec3'));
   $('zone-dnssec-nsec').addEventListener('click', () => zoneDnssecAction('nsec'));
   $('zone-dnssec-unsigned').addEventListener('click', () => zoneDnssecAction('unsigned'));
   $('zone-rollover-start').addEventListener('click', () => zoneDnssecAction('rollover-start'));
@@ -3629,6 +3840,10 @@
         zone,
         notify: String($('zone-opt-notify').checked),
         disabled: String($('zone-opt-disabled').checked),
+        updateAcl: $('zone-opt-update-acl').value,
+        updateTsigKeys: $('zone-opt-update-tsig').value,
+        xfrTsigKeyNames: $('zone-opt-xfr-tsig').value,
+        notifyNameServers: $('zone-opt-notify-targets').value,
       });
       showAlert('success', 'Saved!', 'Zone options updated.', $('zone-options-alert'));
       await selectZone(zone);
@@ -4043,61 +4258,134 @@
     }
   }
 
+  function splitLines(raw) {
+    return String(raw || '').split('\n').map((line) => line.trim()).filter(Boolean);
+  }
+  function parsePairs(raw) {
+    const map = {};
+    for (const line of splitLines(raw)) {
+      const index = line.indexOf('=');
+      if (index > 0) map[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+    }
+    return map;
+  }
+  function formatPairs(map) {
+    return Object.entries(map || {}).map(([key, value]) => key + '=' + value).join('\n');
+  }
+  function optionalText(id) {
+    const value = $(id).value.trim();
+    return value === '' ? null : value;
+  }
+  function optionalNumber(id) {
+    const value = $(id).value.trim();
+    return value === '' ? null : Number(value);
+  }
+  function formNumber(id) {
+    const value = $(id).value.trim();
+    return value === '' ? 0 : Number(value);
+  }
+  function setInputValue(id, value) {
+    const el = $(id);
+    if (el) el.value = value === undefined || value === null ? '' : String(value);
+  }
+  function setInputChecked(id, value) {
+    const el = $(id);
+    if (el) el.checked = !!value;
+  }
+  function addTsigRow(name, redactedSecret) {
+    const tbody = $('tsig-rows');
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    const nameInput = document.createElement('input');
+    nameInput.className = 'tsig-name';
+    nameInput.value = name || '';
+    nameInput.placeholder = 'xfr-key.';
+    tdName.append(nameInput);
+    const tdSecret = document.createElement('td');
+    const secretInput = document.createElement('input');
+    secretInput.className = 'tsig-secret';
+    secretInput.type = 'password';
+    secretInput.autocomplete = 'new-password';
+    secretInput.placeholder = redactedSecret ? 'stored secret (leave empty to keep)' : 'base64 secret';
+    secretInput.dataset.stored = redactedSecret ? 'keep' : '';
+    tdSecret.append(secretInput);
+    const tdMenu = document.createElement('td');
+    tdMenu.className = 'menu-col';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'ghost btn-small';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => tr.remove());
+    tdMenu.append(remove);
+    tr.append(tdName, tdSecret, tdMenu);
+    tbody.append(tr);
+  }
+  function collectTsigKeys() {
+    const keys = [];
+    for (const tr of $('tsig-rows').querySelectorAll('tr')) {
+      const name = tr.querySelector('.tsig-name').value.trim();
+      if (!name) continue;
+      const secretInput = tr.querySelector('.tsig-secret');
+      const secret = secretInput.value.trim() || (secretInput.dataset.stored === 'keep' ? '************' : '');
+      keys.push({ name, secret_base64: secret });
+    }
+    return keys;
+  }
   async function loadSettingsInfo() {
     try {
       const config = await api('/api/settings');
       if (!token || !config) return;
-      const apiCfg = config.api || {};
-      fillInfoList('settings-webservice-info', [
-        ['API Listener', apiCfg.listen],
-        ['Session TTL (s)', apiCfg.session_ttl_secs],
-        ['Trusted Proxies', (apiCfg.trusted_proxies || []).join(', ') || '(none)'],
-        ['Auth File', apiCfg.auth_file],
-        ['LDAP', apiCfg.ldap && apiCfg.ldap.enabled ? 'enabled' : 'disabled'],
-        ['SSO', apiCfg.sso && apiCfg.sso.enabled ? 'enabled' : 'disabled'],
-      ]);
-      const t = config.transports || {};
-      fillInfoList('settings-protocols-info', [
-        ['DoT', t.dot_enabled ? 'enabled on ' + (t.dot_listen || []).join(', ') : 'disabled'],
-        ['DoQ', t.doq_enabled ? 'enabled on ' + (t.doq_listen || []).join(', ') : 'disabled'],
-        ['DoH3', t.doh3_enabled ? 'enabled on ' + (t.doh3_listen || []).join(', ') : 'disabled'],
-        ['TLS Certificate', t.tls_certificate || '(not set)'],
-      ]);
+      const server = config.server || {};
       const recursion = config.recursion || {};
-      const proxy = recursion.proxy || {};
-      fillInfoList('settings-proxy-info', [
-        ['Proxy Enabled', proxy.enabled ? 'yes' : 'no'],
-        ['Proxy URL', proxy.url || '(not set)'],
-        ['Proxy Username', proxy.username || '(not set)'],
-        ['Structured Upstream Endpoints', ((recursion.upstream_endpoints || []).length) + ' configured'],
-      ]);
+      const cache = config.cache || {};
+      const blocklist = config.blocklist || {};
+      const apiCfg = config.api || {};
+      const t = config.transports || {};
       const log = config.logging || {};
-      fillInfoList('settings-logging-info', [
-        ['Level', log.level],
-        ['Format', typeof log.format === 'string' ? log.format : JSON.stringify(log.format || '')],
-        ['Console', log.console ? 'yes' : 'no'],
-        ['Log File', log.file || '(none)'],
-        ['Query Log', log.query_log ? 'enabled' : 'disabled'],
-      ]);
-    } catch (_) { /* read-only summaries are best effort */ }
-    try {
-      const names = await compatCall('/api/settings/getTsigKeyNames');
-      const list = $('settings-tsig-keys');
-      list.replaceChildren();
-      const keyNames = (names && names.tsigKeyNames) || [];
-      if (!keyNames.length) {
-        const item = document.createElement('li');
-        item.className = 'muted';
-        item.textContent = 'No TSIG keys configured.';
-        list.append(item);
-      } else {
-        for (const name of keyNames) {
-          const item = document.createElement('li');
-          item.textContent = name;
-          list.append(item);
-        }
+      const proxy = recursion.proxy || {};
+      setInputValue('set-dnsServerLocalEndPoints', (server.listen || []).join('\n'));
+      setInputValue('set-eDnsClientSubnetIpv4Override', recursion.ecs_ipv4_override || '');
+      setInputValue('set-eDnsClientSubnetIpv6Override', recursion.ecs_ipv6_override || '');
+      setInputChecked('set-ednsCookiesEnabled', server.edns_cookies_enabled);
+      setInputChecked('set-ednsPaddingEnabled', server.edns_padding_enabled);
+      setInputValue('set-ednsPaddingBlockSize', server.edns_padding_block_size);
+      setInputChecked('set-qpmEnabled', server.qpm_enabled);
+      setInputValue('set-qpmSampleMinutes', server.qpm_sample_minutes);
+      setInputValue('set-qpmBypassList', (server.qpm_bypass || []).join('\n'));
+      setInputValue('set-statsFile', server.stats_file || '');
+      setInputChecked('set-preferIpv6', recursion.prefer_ipv6);
+      setInputValue('set-cacheMaximumBytes', cache.max_bytes);
+      setInputValue('set-blockListUpdateIntervalHours', Math.round((blocklist.refresh_interval_secs || 0) / 3600));
+      setInputChecked('set-proxyEnabled', proxy.enabled);
+      setInputValue('set-proxyUrl', proxy.url || '');
+      setInputValue('set-proxyUsername', proxy.username || '');
+      setInputValue('set-proxyPassword', '');
+      setInputChecked('set-apiEnabled', apiCfg.enabled);
+      setInputValue('set-apiListen', apiCfg.listen || '');
+      setInputValue('set-apiSessionTtl', apiCfg.session_ttl_secs);
+      setInputValue('set-apiAuthFile', apiCfg.auth_file || '');
+      setInputValue('set-apiTrustedProxies', (apiCfg.trusted_proxies || []).join('\n'));
+      setInputChecked('set-dotEnabled', t.dot_enabled);
+      setInputValue('set-dotListen', (t.dot_listen || []).join('\n'));
+      setInputChecked('set-doqEnabled', t.doq_enabled);
+      setInputValue('set-doqListen', (t.doq_listen || []).join('\n'));
+      setInputChecked('set-doh3Enabled', t.doh3_enabled);
+      setInputValue('set-doh3Listen', (t.doh3_listen || []).join('\n'));
+      setInputValue('set-tlsCertificate', t.tls_certificate || '');
+      setInputValue('set-tlsPrivateKey', t.tls_private_key || '');
+      setInputValue('set-loggingLevel', log.level || 'info');
+      setInputValue('set-loggingFormat', typeof log.format === 'string' ? log.format : 'text');
+      setInputChecked('set-loggingConsole', log.console);
+      setInputChecked('set-loggingQueryLog', log.query_log);
+      setInputValue('set-loggingFile', log.file || '');
+      const tbody = $('tsig-rows');
+      tbody.replaceChildren();
+      for (const key of ((config.zones && config.zones.tsig_keys) || [])) {
+        addTsigRow(key.name, key.secret_base64 ? 'redacted' : '');
       }
-    } catch (_) { /* ignore */ }
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('settings-alert'));
+    }
   }
 
   async function loadSettings() {
@@ -4134,13 +4422,58 @@
       else if (type === 'lines') params[key] = el.value;
       else params[key] = el.value.trim();
     }
+    const patch = { server: {}, recursion: { proxy: {} }, cache: {}, blocklist: {}, zones: {}, api: {}, transports: {}, logging: {} };
+    patch.server.listen = splitLines($('set-dnsServerLocalEndPoints').value);
+    patch.server.edns_cookies_enabled = $('set-ednsCookiesEnabled').checked;
+    patch.server.edns_padding_enabled = $('set-ednsPaddingEnabled').checked;
+    patch.server.edns_padding_block_size = formNumber('set-ednsPaddingBlockSize');
+    patch.server.qpm_enabled = $('set-qpmEnabled').checked;
+    patch.server.qpm_sample_minutes = formNumber('set-qpmSampleMinutes');
+    patch.server.qpm_bypass = splitLines($('set-qpmBypassList').value);
+    patch.server.stats_file = optionalText('set-statsFile');
+    patch.recursion.ecs_ipv4_override = optionalText('set-eDnsClientSubnetIpv4Override');
+    patch.recursion.ecs_ipv6_override = optionalText('set-eDnsClientSubnetIpv6Override');
+    patch.recursion.prefer_ipv6 = $('set-preferIpv6').checked;
+    patch.recursion.proxy.enabled = $('set-proxyEnabled').checked;
+    patch.recursion.proxy.url = $('set-proxyUrl').value.trim();
+    patch.recursion.proxy.username = optionalText('set-proxyUsername');
+    const proxyPassword = $('set-proxyPassword').value.trim();
+    if (proxyPassword) patch.recursion.proxy.password = proxyPassword;
+    patch.cache.max_bytes = formNumber('set-cacheMaximumBytes');
+    patch.blocklist.refresh_interval_secs = formNumber('set-blockListUpdateIntervalHours') * 3600;
+    patch.zones.tsig_keys = collectTsigKeys();
+    patch.api.enabled = $('set-apiEnabled').checked;
+    patch.api.listen = $('set-apiListen').value.trim();
+    patch.api.session_ttl_secs = formNumber('set-apiSessionTtl');
+    patch.api.auth_file = $('set-apiAuthFile').value.trim();
+    patch.api.trusted_proxies = splitLines($('set-apiTrustedProxies').value);
+    patch.transports.dot_enabled = $('set-dotEnabled').checked;
+    patch.transports.dot_listen = splitLines($('set-dotListen').value);
+    patch.transports.doq_enabled = $('set-doqEnabled').checked;
+    patch.transports.doq_listen = splitLines($('set-doqListen').value);
+    patch.transports.doh3_enabled = $('set-doh3Enabled').checked;
+    patch.transports.doh3_listen = splitLines($('set-doh3Listen').value);
+    patch.transports.tls_certificate = optionalText('set-tlsCertificate');
+    patch.transports.tls_private_key = optionalText('set-tlsPrivateKey');
+    patch.logging.level = $('set-loggingLevel').value.trim();
+    patch.logging.format = $('set-loggingFormat').value;
+    patch.logging.console = $('set-loggingConsole').checked;
+    patch.logging.query_log = $('set-loggingQueryLog').checked;
+    patch.logging.file = optionalText('set-loggingFile');
     $('settings-alert').replaceChildren();
     try {
       const result = await compatPost('/api/settings/set', params);
       if (!token) return;
-      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      const nativeResult = await api('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
+      if (!token) return;
+      const restart = [];
+      for (const source of [result, nativeResult]) {
+        if (source && Array.isArray(source.restartRequired)) {
+          for (const item of source.restartRequired) if (!restart.includes(item)) restart.push(item);
+        }
+      }
       if (restart.length) {
-        showAlert('warning', 'Saved with restart required', 'Live settings saved. Restart the server to apply: ' + restart.join(', ') + '.', $('settings-alert'));
+        showAlert('warning', 'Saved with restart required', 'Settings saved to the configuration file. Restart the server to apply: ' + restart.join(', ') + '.', $('settings-alert'));
       } else {
         showAlert('success', 'Saved!', 'Settings saved and applied.', $('settings-alert'));
       }
@@ -4151,6 +4484,7 @@
       if (token) showAlert('error', 'Error!', error.message, $('settings-alert'));
     }
   });
+  $('tsig-add').addEventListener('click', () => addTsigRow('', ''));
   $('btnUpdateBlockListsNow').addEventListener('click', async () => {
     try {
       await compatPost('/api/settings/forceUpdateBlockLists', {});
@@ -4180,16 +4514,122 @@
   // DHCP tab
   // ---------------------------------------------------------------------
 
+  let currentDhcpScopes = [];
+  let dhcpEditingOriginal = null;
+
+  function openDhcpScopeModal(scope) {
+    const s = scope || {
+      enabled: true, bind: '0.0.0.0:67', lease_time_secs: 86400, dns_servers: [], ntp_servers: [],
+      wins_servers: [], domain_search_list: [], exclusions: [], reservations: {}, static_routes: [],
+      allow_only_reserved_leases: false, dns_updates: true, dns_ttl: 900,
+    };
+    dhcpEditingOriginal = scope ? scope.name : null;
+    $('lblDhcpScopeTitle').textContent = scope ? 'Edit DHCP Scope' : 'Add DHCP Scope';
+    $('dhcp-scope-alert').replaceChildren();
+    setInputValue('dhcp-scope-name', s.name || '');
+    setInputValue('dhcp-scope-bind', s.bind || '0.0.0.0:67');
+    setInputChecked('dhcp-scope-enabled', s.enabled);
+    setInputValue('dhcp-scope-start', s.starting_address || '');
+    setInputValue('dhcp-scope-end', s.ending_address || '');
+    setInputValue('dhcp-scope-mask', s.subnet_mask || '');
+    setInputValue('dhcp-scope-lease', s.lease_time_secs);
+    setInputValue('dhcp-scope-router', s.router || '');
+    setInputValue('dhcp-scope-dns', (s.dns_servers || []).join(', '));
+    setInputValue('dhcp-scope-domain', s.domain_name || '');
+    setInputValue('dhcp-scope-server', s.server_address || '');
+    setInputValue('dhcp-scope-broadcast', s.broadcast_address || '');
+    setInputValue('dhcp-scope-ntp', (s.ntp_servers || []).join(', '));
+    setInputValue('dhcp-scope-wins', (s.wins_servers || []).join(', '));
+    setInputValue('dhcp-scope-netbios', s.netbios_node_type == null ? '' : String(s.netbios_node_type));
+    setInputValue('dhcp-scope-t1', s.renewal_time_secs == null ? '' : s.renewal_time_secs);
+    setInputValue('dhcp-scope-t2', s.rebinding_time_secs == null ? '' : s.rebinding_time_secs);
+    setInputValue('dhcp-scope-boot', s.boot_file || '');
+    setInputValue('dhcp-scope-dns-ttl', s.dns_ttl);
+    setInputValue('dhcp-scope-dns-zone', s.dns_zone || '');
+    setInputValue('dhcp-scope-search-list', (s.domain_search_list || []).join(', '));
+    setInputValue('dhcp-scope-exclusions', (s.exclusions || []).join(', '));
+    setInputValue('dhcp-scope-reservations', Object.entries(s.reservations || {}).map(([mac, ip]) => mac + '=' + ip).join('\n'));
+    setInputValue('dhcp-scope-static-routes', (s.static_routes || []).map((route) => route.destination + '/' + route.subnet_mask + '/' + route.router).join('\n'));
+    setInputChecked('dhcp-scope-only-reserved', s.allow_only_reserved_leases);
+    setInputChecked('dhcp-scope-dns-updates', s.dns_updates);
+    openModal('modalDhcpScope', '#dhcp-scope-name');
+  }
+
+  function dhcpScopeFromForm() {
+    const text = (id) => $(id).value.trim();
+    const opt = (id) => { const value = text(id); return value === '' ? null : value; };
+    const csv = (id) => text(id).split(',').map((item) => item.trim()).filter(Boolean);
+    const reservations = {};
+    for (const line of text('dhcp-scope-reservations').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const index = trimmed.indexOf('=');
+      if (index < 1) throw new Error('Reservation must be in mac=ip form: ' + trimmed);
+      reservations[trimmed.slice(0, index).trim().toLowerCase()] = trimmed.slice(index + 1).trim();
+    }
+    const staticRoutes = [];
+    for (const line of text('dhcp-scope-static-routes').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split('/').map((item) => item.trim()).filter(Boolean);
+      if (parts.length !== 3) throw new Error('Static route must be destination/subnet-mask/router: ' + trimmed);
+      staticRoutes.push({ destination: parts[0], subnet_mask: parts[1], router: parts[2] });
+    }
+    const netbios = text('dhcp-scope-netbios');
+    return {
+      name: text('dhcp-scope-name'),
+      enabled: $('dhcp-scope-enabled').checked,
+      bind: text('dhcp-scope-bind'),
+      starting_address: text('dhcp-scope-start'),
+      ending_address: text('dhcp-scope-end'),
+      subnet_mask: text('dhcp-scope-mask'),
+      lease_time_secs: formNumber('dhcp-scope-lease'),
+      domain_name: opt('dhcp-scope-domain'),
+      dns_servers: csv('dhcp-scope-dns'),
+      router: opt('dhcp-scope-router'),
+      server_address: opt('dhcp-scope-server'),
+      broadcast_address: opt('dhcp-scope-broadcast'),
+      ntp_servers: csv('dhcp-scope-ntp'),
+      wins_servers: csv('dhcp-scope-wins'),
+      netbios_node_type: netbios === '' ? null : Number(netbios),
+      renewal_time_secs: optionalNumber('dhcp-scope-t1'),
+      rebinding_time_secs: optionalNumber('dhcp-scope-t2'),
+      boot_file: opt('dhcp-scope-boot'),
+      domain_search_list: csv('dhcp-scope-search-list'),
+      exclusions: csv('dhcp-scope-exclusions'),
+      reservations,
+      static_routes: staticRoutes,
+      allow_only_reserved_leases: $('dhcp-scope-only-reserved').checked,
+      dns_updates: $('dhcp-scope-dns-updates').checked,
+      dns_ttl: formNumber('dhcp-scope-dns-ttl'),
+      dns_zone: opt('dhcp-scope-dns-zone'),
+    };
+  }
+
+  async function deleteDhcpScope(name) {
+    if (!confirm('Delete DHCP scope ' + name + '?')) return;
+    try {
+      const result = await api('/api/dhcp/scopes/' + encodeURIComponent(name), { method: 'DELETE' });
+      if (!token) return;
+      showAlert('success', 'Deleted!', (result && result.restartRequired && result.restartRequired.length) ? 'Scope deleted. Restart the server to apply.' : 'Scope deleted.', $('dhcp-alert'));
+      await loadDhcp();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('dhcp-alert'));
+    }
+  }
+
   async function loadDhcp() {
     if (!token) return;
     try {
       const data = await api('/api/dhcp/scopes');
       if (!token) return;
       $('dhcp-status').textContent = data && data.enabled ? 'enabled' : 'disabled';
+      setInputChecked('dhcp-enabled', data && data.enabled);
       const scopes = (data && data.scopes) || [];
+      currentDhcpScopes = scopes;
       const tbody = $('tableDhcpScopes');
       if (!scopes.length) {
-        renderEmptyRow(tbody, 8);
+        renderEmptyRow(tbody, 9);
       } else {
         tbody.replaceChildren();
         for (const scope of scopes) {
@@ -4202,6 +4642,23 @@
           tr.append(tdText(scope.router || ''));
           tr.append(tdText((scope.dns_servers || []).join(', ')));
           tr.append(tdText(scope.enabled ? 'enabled' : 'disabled'));
+          const tdMenu = document.createElement('td');
+          tdMenu.className = 'menu-col';
+          const actions = document.createElement('div');
+          actions.className = 'row';
+          const edit = document.createElement('button');
+          edit.type = 'button';
+          edit.className = 'ghost btn-small';
+          edit.textContent = 'Edit';
+          edit.addEventListener('click', () => openDhcpScopeModal(scope));
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'danger btn-small';
+          del.textContent = 'Delete';
+          del.addEventListener('click', () => deleteDhcpScope(scope.name));
+          actions.append(edit, del);
+          tdMenu.append(actions);
+          tr.append(tdMenu);
           tbody.append(tr);
         }
       }
@@ -4242,6 +4699,38 @@
   }
 
   $('dhcp-refresh').addEventListener('click', () => loadDhcp());
+  $('dhcp-add-scope').addEventListener('click', () => openDhcpScopeModal(null));
+  $('dhcp-enabled').addEventListener('change', async () => {
+    try {
+      const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ dhcp: { enabled: $('dhcp-enabled').checked } }) });
+      if (!token) return;
+      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'DHCP setting saved. Restart the server to apply.' : 'DHCP setting saved.', $('dhcp-alert'));
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('dhcp-alert'));
+      $('dhcp-enabled').checked = !$('dhcp-enabled').checked;
+    }
+  });
+  $('dhcp-scope-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    $('dhcp-scope-alert').replaceChildren();
+    try {
+      const scope = dhcpScopeFromForm();
+      if (!scope.name) throw new Error('Enter a scope name.');
+      const result = await api('/api/dhcp/scopes', { method: 'POST', body: JSON.stringify(scope) });
+      if (!token) return;
+      if (dhcpEditingOriginal && dhcpEditingOriginal !== scope.name) {
+        await api('/api/dhcp/scopes/' + encodeURIComponent(dhcpEditingOriginal), { method: 'DELETE' });
+        if (!token) return;
+      }
+      closeModal('modalDhcpScope');
+      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'Scope saved. Restart the server to apply DHCP changes.' : 'Scope saved.', $('dhcp-alert'));
+      await loadDhcp();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('dhcp-scope-alert'));
+    }
+  });
 
   // ---------------------------------------------------------------------
   // Administration tab
@@ -4549,12 +5038,229 @@
     }
   });
 
+  function fillLdapForm(ldap) {
+    const cfg = ldap || {};
+    setInputChecked('ldap-enabled', cfg.enabled);
+    setInputValue('ldap-server', cfg.server || '');
+    setInputValue('ldap-port', cfg.port);
+    setInputValue('ldap-ssl', cfg.ssl || 'none');
+    setInputChecked('ldap-ignore-cert', cfg.ignore_certificate_errors);
+    setInputValue('ldap-bind-username', cfg.bind_username || '');
+    setInputValue('ldap-bind-password', '');
+    setInputValue('ldap-search-base', cfg.search_base || '');
+    setInputValue('ldap-user-filter', cfg.user_search_filter || '');
+    setInputValue('ldap-group-attribute', cfg.group_attribute || '');
+    setInputValue('ldap-timeout', cfg.timeout_ms);
+    setInputChecked('ldap-allow-signup', cfg.allow_signup);
+    setInputChecked('ldap-signup-mapped', cfg.allow_signup_only_for_mapped_users);
+    setInputValue('ldap-group-map', formatPairs(cfg.group_map));
+  }
+  function fillSsoForm(sso) {
+    const cfg = sso || {};
+    setInputChecked('sso-enabled', cfg.enabled);
+    setInputValue('sso-authority', cfg.authority || '');
+    setInputValue('sso-client-id', cfg.client_id || '');
+    setInputValue('sso-client-secret', '');
+    setInputValue('sso-metadata-address', cfg.metadata_address || '');
+    setInputValue('sso-scopes', (cfg.scopes || []).join(', '));
+    setInputValue('sso-redirect-url', cfg.redirect_url || '');
+    setInputChecked('sso-allow-signup', cfg.allow_signup);
+    setInputChecked('sso-signup-mapped', cfg.allow_signup_only_for_mapped_users);
+    setInputChecked('sso-managed-groups', cfg.managed_groups);
+    setInputValue('sso-group-map', formatPairs(cfg.group_map));
+  }
+  function fillClusterForm(cluster) {
+    const cfg = cluster || {};
+    setInputChecked('cluster-enabled', cfg.enabled);
+    setInputValue('cluster-role', cfg.role || 'primary');
+    setInputValue('cluster-primary-url', cfg.primary_url || '');
+    setInputValue('cluster-self-url', cfg.self_url || '');
+    setInputValue('cluster-domain', cfg.cluster_domain || '');
+    setInputValue('cluster-secondary-urls', (cfg.secondary_urls || []).join('\n'));
+    setInputValue('cluster-poll-interval', cfg.poll_interval_secs);
+    setInputValue('cluster-heartbeat-interval', cfg.heartbeat_interval_secs);
+    setInputValue('cluster-zone-sync', cfg.zone_sync || 'snapshot');
+    setInputValue('cluster-catalog-zone', cfg.catalog_zone || '');
+    setInputValue('cluster-primary-dns', cfg.primary_dns || '');
+    setInputValue('cluster-secondary-dns', (cfg.secondary_dns || []).join('\n'));
+    setInputValue('cluster-transfer-tsig', cfg.transfer_tsig_key || '');
+    setInputValue('cluster-api-token', '');
+    setInputChecked('cluster-secondary-read-only', cfg.secondary_read_only);
+  }
+  async function loadLdapAndSso() {
+    try {
+      const config = await api('/api/settings');
+      if (!token || !config) return;
+      const apiCfg = config.api || {};
+      fillLdapForm(apiCfg.ldap);
+      fillSsoForm(apiCfg.sso);
+      fillClusterForm(config.cluster);
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('ldap-alert'));
+    }
+  }
+  async function loadClusterStatus() {
+    const list = $('cluster-status-info');
+    const alertBox = $('cluster-alert');
+    try {
+      const status = await api('/api/cluster/status');
+      if (!token || !status) return;
+      alertBox.replaceChildren();
+      fillInfoList('cluster-status-info', [
+        ['Role', status.role],
+        ['Primary URL', status.primary_url || '(none)'],
+        ['Cluster Domain', status.cluster_domain || '(none)'],
+        ['Self URL', status.self_url || '(none)'],
+        ['Last Sync', status.last_sync_unix ? new Date(status.last_sync_unix * 1000).toLocaleString() : 'never'],
+        ['Last Error', status.last_error || '(none)'],
+        ['Generation', status.generation],
+      ]);
+    } catch (error) {
+      if (!token) return;
+      list.replaceChildren();
+      const dt = document.createElement('dt');
+      dt.textContent = 'Status';
+      const dd = document.createElement('dd');
+      dd.textContent = error.message;
+      list.append(dt, dd);
+    }
+  }
   async function loadAdmin() {
     if (!token) return;
-    await Promise.all([loadUsers(), loadGroups(), loadSessions(), loadSecurityStatus()]);
+    await Promise.all([loadUsers(), loadGroups(), loadSessions(), loadSecurityStatus(), loadLdapAndSso(), loadClusterStatus()]);
   }
 
   $('admin-refresh').addEventListener('click', () => loadAdmin());
+
+  $('ldap-save').addEventListener('click', async () => {
+    $('ldap-alert').replaceChildren();
+    try {
+      const ldap = {
+        enabled: $('ldap-enabled').checked,
+        server: $('ldap-server').value.trim(),
+        port: formNumber('ldap-port'),
+        ssl: $('ldap-ssl').value,
+        ignore_certificate_errors: $('ldap-ignore-cert').checked,
+        bind_username: $('ldap-bind-username').value.trim(),
+        search_base: $('ldap-search-base').value.trim(),
+        user_search_filter: $('ldap-user-filter').value.trim(),
+        group_attribute: $('ldap-group-attribute').value.trim(),
+        allow_signup: $('ldap-allow-signup').checked,
+        allow_signup_only_for_mapped_users: $('ldap-signup-mapped').checked,
+        group_map: parsePairs($('ldap-group-map').value),
+        timeout_ms: formNumber('ldap-timeout'),
+      };
+      const password = $('ldap-bind-password').value.trim();
+      if (password) ldap.bind_password = password;
+      const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ api: { ldap } }) });
+      if (!token) return;
+      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'LDAP settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'LDAP settings saved.', $('ldap-alert'));
+      await loadLdapAndSso();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('ldap-alert'));
+    }
+  });
+
+  $('sso-save').addEventListener('click', async () => {
+    $('sso-alert').replaceChildren();
+    try {
+      const sso = {
+        enabled: $('sso-enabled').checked,
+        authority: $('sso-authority').value.trim(),
+        client_id: $('sso-client-id').value.trim(),
+        metadata_address: $('sso-metadata-address').value.trim(),
+        scopes: splitList($('sso-scopes').value),
+        redirect_url: $('sso-redirect-url').value.trim(),
+        allow_signup: $('sso-allow-signup').checked,
+        allow_signup_only_for_mapped_users: $('sso-signup-mapped').checked,
+        managed_groups: $('sso-managed-groups').checked,
+        group_map: parsePairs($('sso-group-map').value),
+      };
+      const secret = $('sso-client-secret').value.trim();
+      if (secret) sso.client_secret = secret;
+      const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ api: { sso } }) });
+      if (!token) return;
+      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'SSO settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'SSO settings saved.', $('sso-alert'));
+      await loadLdapAndSso();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('sso-alert'));
+    }
+  });
+
+  $('cluster-save').addEventListener('click', async () => {
+    $('cluster-alert').replaceChildren();
+    try {
+      const cluster = {
+        enabled: $('cluster-enabled').checked,
+        role: $('cluster-role').value,
+        primary_url: optionalText('cluster-primary-url'),
+        self_url: optionalText('cluster-self-url'),
+        cluster_domain: optionalText('cluster-domain'),
+        secondary_urls: splitLines($('cluster-secondary-urls').value),
+        poll_interval_secs: formNumber('cluster-poll-interval'),
+        heartbeat_interval_secs: formNumber('cluster-heartbeat-interval'),
+        zone_sync: $('cluster-zone-sync').value,
+        catalog_zone: optionalText('cluster-catalog-zone'),
+        primary_dns: optionalText('cluster-primary-dns'),
+        secondary_dns: splitLines($('cluster-secondary-dns').value),
+        transfer_tsig_key: optionalText('cluster-transfer-tsig'),
+        secondary_read_only: $('cluster-secondary-read-only').checked,
+      };
+      const tokenValue = $('cluster-api-token').value.trim();
+      if (tokenValue) cluster.api_token = tokenValue;
+      const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ cluster }) });
+      if (!token) return;
+      const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
+      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'Cluster settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'Cluster settings saved.', $('cluster-alert'));
+      await loadLdapAndSso();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('cluster-alert'));
+    }
+  });
+  $('cluster-refresh').addEventListener('click', () => loadClusterStatus());
+  $('cluster-promote').addEventListener('click', async () => {
+    if (!confirm('Promote this node to cluster primary?')) return;
+    $('cluster-alert').replaceChildren();
+    try {
+      await api('/api/cluster/promote', { method: 'POST', body: JSON.stringify({}) });
+      if (!token) return;
+      showAlert('success', 'Promoted!', 'This node is now the cluster primary.', $('cluster-alert'));
+      await loadClusterStatus();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('cluster-alert'));
+    }
+  });
+  $('cluster-step-down').addEventListener('click', async () => {
+    const primaryUrl = window.prompt('New primary API URL (the primary that should take over):', $('cluster-primary-url').value.trim());
+    if (primaryUrl === null) return;
+    $('cluster-alert').replaceChildren();
+    try {
+      await api('/api/cluster/stepDown', { method: 'POST', body: JSON.stringify({ primary_url: primaryUrl.trim() }) });
+      if (!token) return;
+      showAlert('success', 'Step Down!', 'This node stepped down; restart or reload to configure it as a secondary.', $('cluster-alert'));
+      await loadClusterStatus();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('cluster-alert'));
+    }
+  });
+  $('cluster-update-primary').addEventListener('click', async () => {
+    const primaryUrl = $('cluster-primary-url').value.trim();
+    if (!primaryUrl) {
+      showAlert('warning', 'Missing!', 'Enter the Primary URL in Cluster Configuration first.', $('cluster-alert'));
+      return;
+    }
+    $('cluster-alert').replaceChildren();
+    try {
+      await api('/api/cluster/updatePrimary', { method: 'POST', body: JSON.stringify({ primary_url: primaryUrl }) });
+      if (!token) return;
+      showAlert('success', 'Updated!', 'Primary URL updated; sync triggered.', $('cluster-alert'));
+      await loadClusterStatus();
+    } catch (error) {
+      if (token) showAlert('error', 'Error!', error.message, $('cluster-alert'));
+    }
+  });
 
   // ---------------------------------------------------------------------
   // About tab and sub-tab wiring
@@ -4593,10 +5299,11 @@
   document.querySelectorAll('[data-admintab]').forEach((button) => {
     button.addEventListener('click', () => {
       document.querySelectorAll('[data-admintab]').forEach((b) => b.classList.toggle('active', b === button));
-      for (const pane of ['users', 'groups', 'sessions', 'security']) {
+      for (const pane of ['users', 'groups', 'sessions', 'security', 'ldap', 'sso', 'cluster']) {
         const el = $('admin-' + pane);
         if (el) el.hidden = pane !== button.dataset.admintab;
       }
+      if (button.dataset.admintab === 'cluster') loadClusterStatus();
     });
   });
   $('theme-toggle').addEventListener('click', () => {
