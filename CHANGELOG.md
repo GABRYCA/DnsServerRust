@@ -6,6 +6,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Docker image build: the Dockerfile now cross-compiles `linux/arm64` on the
+  build host (`$BUILDPLATFORM`) with the GNU `aarch64-linux-gnu` toolchain
+  instead of running Cargo under QEMU emulation. The runtime stage copies the
+  CA trust store from the build stage instead of running `apt-get` under QEMU.
+  A multi-arch build dropped from about 38 minutes to about 2.5 minutes with a
+  warm layer cache. CMake is no longer installed in the builder because
+  `aws-lc-sys` uses its `cc` builder (`AWS_LC_SYS_CMAKE_BUILDER=0`). The
+  Release workflow no longer sets up QEMU for the Docker jobs.
+
 ## [0.6.2] - 2026-12-26
 
 ### Changed

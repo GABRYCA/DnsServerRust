@@ -2,9 +2,10 @@
 
 # TechnitiumDNSRust (tdns) container image.
 #
-# Multi-arch: linux/amd64 and linux/arm64. Buildx builds each platform on that
-# platform (QEMU emulation when the host differs), so no cross toolchain is
-# required:
+# Multi-arch: linux/amd64 and linux/arm64. Both platforms are cross-compiled on
+# the build host ($BUILDPLATFORM) with the matching GNU toolchain, so arm64 is
+# not emulated under QEMU (emulation made the release build about ten times
+# slower):
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 -t tdns .
 #
@@ -14,15 +15,37 @@
 # `--sysctl net.ipv4.ip_unprivileged_port_start=0`, or make tdns listen on a
 # high port and map it (TDNS_LISTEN=0.0.0.0:5353 with -p 53:5353/udp).
 
-FROM rust:1.100-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS builder
+ARG TARGETARCH
 
 WORKDIR /src
 
-# aws-lc-rs (rustls' default crypto provider) builds AWS-LC with CMake.
+# Target triple per architecture, cross toolchain when the target differs from
+# the build host, and ca-certificates (copied into the runtime image so the
+# arm64 runtime stage needs no emulated apt-get).
+#
+# aws-lc-sys uses its `cc` builder by default (no CMake, Go or Perl needed);
+# AWS_LC_SYS_CMAKE_BUILDER=0 pins that. It only needs the target C/C++ compiler.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends cmake; \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends ca-certificates; \
+    host="$(dpkg --print-architecture)"; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-gnu; triple_us=x86_64_unknown_linux_gnu; upper=X86_64_UNKNOWN_LINUX_GNU; cross=x86_64-linux-gnu ;; \
+      arm64) triple=aarch64-unknown-linux-gnu; triple_us=aarch64_unknown_linux_gnu; upper=AARCH64_UNKNOWN_LINUX_GNU; cross=aarch64-linux-gnu ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$TARGETARCH" != "$host" ]; then \
+      apt-get install -y --no-install-recommends "gcc-${cross}" "g++-${cross}"; \
+      printf 'export CC_%s=%s-gcc\nexport CXX_%s=%s-g++\nexport AR_%s=%s-ar\nexport CARGO_TARGET_%s_LINKER=%s-gcc\n' \
+        "$triple_us" "$cross" "$triple_us" "$cross" "$triple_us" "$cross" "$upper" "$cross" \
+        > /src/.cross-env; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*; \
+    rustup target add "$triple"; \
+    echo "$triple" > /src/.rust-target
+
+ENV AWS_LC_SYS_CMAKE_BUILDER=0
 
 # 1) Manifests and lockfile first: this layer stays cached until a Cargo.toml
 #    or Cargo.lock changes. rust-toolchain.toml is deliberately not copied;
@@ -43,6 +66,7 @@ COPY xtask/Cargo.toml xtask/
 # 2) Dummy sources so the workspace resolves and the whole dependency graph
 #    compiles before the real code is copied in.
 RUN set -eux; \
+    if [ -f /src/.cross-env ]; then . /src/.cross-env; fi; \
     mkdir -p crates/tdns/src crates/tdns-api/src crates/tdns-app-abi/src crates/tdns-app-autoptr/src crates/tdns-app-example/src crates/tdns-app-nodata/src crates/tdns-app-whatismydns/src crates/tdns-app-wildip/src crates/tdns-core/src crates/tdns-proto/src xtask/src; \
     mkdir -p crates/tdns-core/benches; \
     echo 'fn main() {}' > crates/tdns/src/main.rs; \
@@ -57,7 +81,8 @@ RUN set -eux; \
     : > crates/tdns-app-wildip/src/lib.rs; \
     : > crates/tdns-core/src/lib.rs; \
     : > crates/tdns-proto/src/lib.rs; \
-    cargo build --locked --release -p tdns --bin tdns
+    triple=$(cat /src/.rust-target); \
+    cargo build --locked --release --target "$triple" -p tdns --bin tdns
 
 # 3) Real sources. Only this layer is rebuilt for normal code changes.
 #    COPY can preserve older mtimes, so touch the sources to make sure Cargo
@@ -65,10 +90,12 @@ RUN set -eux; \
 COPY crates ./crates
 
 RUN set -eux; \
+    if [ -f /src/.cross-env ]; then . /src/.cross-env; fi; \
     find crates -name '*.rs' -exec touch {} +; \
-    cargo build --locked --release -p tdns --bin tdns; \
+    triple=$(cat /src/.rust-target); \
+    cargo build --locked --release --target "$triple" -p tdns --bin tdns; \
     mkdir -p /out; \
-    cp target/release/tdns /out/tdns
+    cp "target/$triple/release/tdns" /out/tdns
 
 # Binary export stage used by the release workflow:
 #   docker buildx build --platform linux/arm64 --target binary --output type=local,dest=out .
@@ -92,11 +119,10 @@ LABEL org.opencontainers.image.title="tdns" \
       org.opencontainers.image.revision="${REVISION}"
 
 # ca-certificates is needed for HTTPS block lists and DNS-over-TLS/HTTPS
-# upstreams.
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates; \
-    rm -rf /var/lib/apt/lists/*
+# upstreams. The trust store is architecture independent, so it is copied from
+# the build stage instead of running apt-get in the target-arch runtime stage
+# (avoids QEMU emulation for arm64).
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 RUN set -eux; \
     groupadd --system --gid 10001 tdns; \
