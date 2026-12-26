@@ -125,6 +125,7 @@ fn service_help_lists_lifecycle_commands() {
         .stdout(predicate::str::contains("status"));
 }
 
+#[cfg(windows)]
 #[test]
 fn service_install_requires_a_configuration_file() {
     tdns()
@@ -132,6 +133,16 @@ fn service_install_requires_a_configuration_file() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("--config"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn service_install_is_windows_only() {
+    tdns()
+        .args(["service", "install", "--name", "tdns-test-zzz"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only available on Windows"));
 }
 
 #[cfg(windows)]

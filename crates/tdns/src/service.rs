@@ -7,7 +7,9 @@
 //! management is Windows-only (systemd/Docker are the supported
 //! supervisors there).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 #[cfg(any(windows, test))]
 use anyhow::Context;
@@ -188,12 +190,6 @@ pub fn run_action(_action: ServiceAction, _config: Option<&Path>) -> Result<()> 
 #[cfg(windows)]
 pub fn run_dispatcher(name: String, config: Option<PathBuf>) -> Result<()> {
     platform::run_dispatcher(name, config)
-}
-
-/// Entry point for `tdns service run` (only reachable on Windows).
-#[cfg(not(windows))]
-pub fn run_dispatcher(_name: String, _config: Option<PathBuf>) -> Result<()> {
-    bail!("Windows service management is only available on Windows")
 }
 
 #[cfg(windows)]
