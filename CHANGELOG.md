@@ -6,6 +6,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Docker image build: the dependency-cache layer now copies the manifests and
+  creates placeholder sources for every workspace member (`tdns-app-autoptr`,
+  `tdns-app-nodata`, `tdns-app-whatismydns`, `tdns-app-wildip`), so the
+  workspace resolves.
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

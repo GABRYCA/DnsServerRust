@@ -31,7 +31,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/tdns/Cargo.toml crates/tdns/
 COPY crates/tdns-api/Cargo.toml crates/tdns-api/
 COPY crates/tdns-app-abi/Cargo.toml crates/tdns-app-abi/
+COPY crates/tdns-app-autoptr/Cargo.toml crates/tdns-app-autoptr/
 COPY crates/tdns-app-example/Cargo.toml crates/tdns-app-example/
+COPY crates/tdns-app-nodata/Cargo.toml crates/tdns-app-nodata/
+COPY crates/tdns-app-whatismydns/Cargo.toml crates/tdns-app-whatismydns/
+COPY crates/tdns-app-wildip/Cargo.toml crates/tdns-app-wildip/
 COPY crates/tdns-core/Cargo.toml crates/tdns-core/
 COPY crates/tdns-proto/Cargo.toml crates/tdns-proto/
 COPY xtask/Cargo.toml xtask/
@@ -39,14 +43,18 @@ COPY xtask/Cargo.toml xtask/
 # 2) Dummy sources so the workspace resolves and the whole dependency graph
 #    compiles before the real code is copied in.
 RUN set -eux; \
-    mkdir -p crates/tdns/src crates/tdns-api/src crates/tdns-app-abi/src crates/tdns-app-example/src crates/tdns-core/src crates/tdns-proto/src xtask/src; \
+    mkdir -p crates/tdns/src crates/tdns-api/src crates/tdns-app-abi/src crates/tdns-app-autoptr/src crates/tdns-app-example/src crates/tdns-app-nodata/src crates/tdns-app-whatismydns/src crates/tdns-app-wildip/src crates/tdns-core/src crates/tdns-proto/src xtask/src; \
     mkdir -p crates/tdns-core/benches; \
     echo 'fn main() {}' > crates/tdns/src/main.rs; \
     echo 'fn main() {}' > xtask/src/main.rs; \
     echo 'fn main() {}' > crates/tdns-core/benches/hot_paths.rs; \
     : > crates/tdns-api/src/lib.rs; \
     : > crates/tdns-app-abi/src/lib.rs; \
+    : > crates/tdns-app-autoptr/src/lib.rs; \
     : > crates/tdns-app-example/src/lib.rs; \
+    : > crates/tdns-app-nodata/src/lib.rs; \
+    : > crates/tdns-app-whatismydns/src/lib.rs; \
+    : > crates/tdns-app-wildip/src/lib.rs; \
     : > crates/tdns-core/src/lib.rs; \
     : > crates/tdns-proto/src/lib.rs; \
     cargo build --locked --release -p tdns --bin tdns
