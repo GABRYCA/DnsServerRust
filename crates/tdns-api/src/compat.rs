@@ -40,7 +40,10 @@ use tdns_core::{
         record::{APP_RECORD_TYPE, AppRecordData, is_app_type},
     },
     auth::{Permissions, Principal, Section, UserType, UserView},
-    config::{BlockingMode, RecursionMode},
+    config::{
+        BlockingMode, ForwarderProtocol, RecursionMode, UpstreamEndpointConfig,
+        parse_upstream_endpoint,
+    },
     control::{RuntimeSettingsUpdate, ServerControl},
     dnssec::{DNSKEY_TTL, DnssecAlgorithm, Nsec3Params},
     stats::{
@@ -1645,7 +1648,23 @@ fn settings_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
             RecursionMode::UseSpecifiedNetworkAcl => "UseSpecifiedNetworkAcl",
         },
         "recursionNetworkACL": config.recursion.network_acl,
-        "forwarders": config.recursion.forwarders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "forwarders": if !config.recursion.upstream_endpoints.is_empty() {
+            config
+                .recursion
+                .upstream_endpoints
+                .iter()
+                .map(UpstreamEndpointConfig::to_endpoint_string)
+                .collect::<Vec<_>>()
+        } else {
+            config.recursion.forwarders.iter().map(ToString::to_string).collect::<Vec<_>>()
+        },
+        "forwarderProtocol": match config.recursion.forwarder_protocol {
+            ForwarderProtocol::Udp => "Udp",
+            ForwarderProtocol::Tcp => "Tcp",
+            ForwarderProtocol::Tls => "Tls",
+            ForwarderProtocol::Https => "Https",
+            ForwarderProtocol::Doq => "Doq",
+        },
         "randomizeName": config.recursion.randomize_name,
         "qnameMinimization": config.recursion.qname_minimisation,
         "eDnsClientSubnet": config.recursion.ecs_enabled,
@@ -1710,6 +1729,49 @@ fn split_setting_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Split forwarder lines, keeping the `host (pinned-ip)` form intact. A line
+/// without parentheses may also hold comma-separated entries.
+fn split_forwarder_entries(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains('(') {
+            out.push(line.to_owned());
+        } else {
+            for item in line.split(',') {
+                let item = item.trim();
+                if !item.is_empty() {
+                    out.push(item.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse a plain `ip` or `ip:port` forwarder entry. Returns `None` for a
+/// scheme URL, hostname or pinned-IP entry (handled as a structured endpoint).
+fn parse_plain_forwarder(item: &str, default_port: u16) -> Result<Option<SocketAddr>, CompatError> {
+    if item.contains('(') || item.contains("://") {
+        return Ok(None);
+    }
+    if let Ok(socket) = item.parse::<SocketAddr>() {
+        if socket.port() == 0 {
+            return Err(CompatError::error(format!(
+                "Invalid forwarder address '{item}': port must not be zero."
+            )));
+        }
+        return Ok(Some(socket));
+    }
+    if let Ok(ip) = item.parse::<IpAddr>() {
+        return Ok(Some(SocketAddr::new(ip, default_port)));
+    }
+    Ok(None)
+}
+
 fn split_setting_words(raw: &str) -> Vec<String> {
     raw.split(|c: char| c.is_whitespace() || c == ',')
         .map(str::trim)
@@ -1729,6 +1791,19 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
     let mut blocklist = current.blocklist.clone();
     let mut enable_blocking_given = false;
     let mut restart_required: Vec<String> = Vec::new();
+
+    // The protocol applies to forwarder entries without a scheme, so read it
+    // first: the form field order must not matter.
+    if let Some((_, raw)) = incoming
+        .params
+        .iter()
+        .find(|(key, _)| key.as_str() == "forwarderProtocol")
+    {
+        recursion.forwarder_protocol = raw
+            .trim()
+            .parse::<ForwarderProtocol>()
+            .map_err(CompatError::error)?;
+    }
 
     for (key, raw) in &incoming.params {
         match key.as_str() {
@@ -1779,28 +1854,46 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
                     .map_err(CompatError::error)?;
             }
             "recursionNetworkACL" => recursion.network_acl = split_setting_words(raw),
+            "forwarderProtocol" => {}
             "forwarders" => {
-                let mut addresses = Vec::new();
-                for item in split_setting_words(raw) {
-                    let address = if let Ok(socket) = item.parse::<SocketAddr>() {
-                        socket
-                    } else if let Ok(ip) = item.parse::<IpAddr>() {
-                        SocketAddr::new(ip, 53)
-                    } else {
-                        return Err(CompatError::error(format!(
-                            "Invalid forwarder address '{item}': expected an IP address or ip:port."
-                        )));
-                    };
-                    if address.port() == 0 {
-                        return Err(CompatError::error(format!(
-                            "Invalid forwarder address '{item}': port must not be zero."
-                        )));
+                let items = split_forwarder_entries(raw);
+                if items.is_empty() {
+                    recursion.forwarders.clear();
+                    recursion.upstream_endpoints.clear();
+                } else {
+                    let default_port = recursion.forwarder_protocol.default_port();
+                    let mut plain = Vec::new();
+                    let mut all_plain = recursion.forwarder_protocol != ForwarderProtocol::Doq;
+                    if all_plain {
+                        for item in &items {
+                            match parse_plain_forwarder(item, default_port)? {
+                                Some(address) => {
+                                    if !plain.contains(&address) {
+                                        plain.push(address);
+                                    }
+                                }
+                                None => {
+                                    all_plain = false;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    if !addresses.contains(&address) {
-                        addresses.push(address);
+                    if all_plain {
+                        recursion.forwarders = plain;
+                        recursion.upstream_endpoints.clear();
+                    } else {
+                        let mut endpoints = Vec::new();
+                        for item in &items {
+                            endpoints.push(
+                                parse_upstream_endpoint(item, recursion.forwarder_protocol)
+                                    .map_err(|error| CompatError::error(error.to_string()))?,
+                            );
+                        }
+                        recursion.upstream_endpoints = endpoints;
+                        recursion.forwarders.clear();
                     }
                 }
-                recursion.forwarders = addresses;
             }
             "randomizeName" => recursion.randomize_name = parse_setting_bool(raw, key)?,
             "eDnsClientSubnet" => recursion.ecs_enabled = parse_setting_bool(raw, key)?,

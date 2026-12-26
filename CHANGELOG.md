@@ -8,6 +8,16 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Web console Proxy & Forwarders: the forwarders box now accepts one entry
+  per line with a plain IP, `ip:port`, hostname or URL scheme (`https://`,
+  `tls://`, `doq://`, `tcp://`, `udp://`), an optional HTTPS path and an
+  optional pinned IP in parentheses (for example
+  `https://dns.quad9.net/dns-query (149.112.112.10)`). A new Forwarder
+  Protocol selector sets the protocol for entries without a scheme. The
+  settings API (`/api/settings/get` and `/api/settings/set`) returns and
+  accepts the same syntax plus `forwarderProtocol`, so a console round-trip
+  keeps per-endpoint protocols and pinned addresses. DoH3 (`h3://`) upstreams
+  are rejected with a clear error.
 - `scripts/uninstall.sh` removes an installed `tdns`: it stops and disables the
   systemd unit, deletes the binary, the unit file, `/etc/tdns` (configuration,
   auth state, zones), `/var/log/tdns` and the `tdns` user and group.
@@ -15,6 +25,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `tdns-core` upstream endpoint parsing also accepts `doq://`, `quic://`,
+  `tcp://` and `udp://` scheme prefixes, and endpoints format back to the
+  same string syntax.
 - `scripts/install.sh` checks port 53 after installing and warns, with the
   `systemd-resolved` fix, when another process already listens there.
 - `docs/OPERATIONS.md`: the port 53 troubleshooting section now gives the exact

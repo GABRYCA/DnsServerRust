@@ -729,6 +729,52 @@ pub struct UpstreamEndpointConfig {
     pub sni: Option<String>,
 }
 
+impl UpstreamEndpointConfig {
+    /// Format the endpoint in the same string syntax that
+    /// [`parse_upstream_endpoint`] accepts: `[scheme://]host[:port][/path]
+    /// [(pinned-ip)]`. Used by the settings API so a WebUI round-trip keeps
+    /// the per-endpoint protocol and pinned address.
+    pub fn to_endpoint_string(&self) -> String {
+        let mut out = String::new();
+        match self.protocol {
+            ForwarderProtocol::Udp => out.push_str("udp://"),
+            ForwarderProtocol::Tcp => out.push_str("tcp://"),
+            ForwarderProtocol::Tls => out.push_str("tls://"),
+            ForwarderProtocol::Https => out.push_str("https://"),
+            ForwarderProtocol::Doq => out.push_str("doq://"),
+        }
+        let host = self.host.as_str();
+        if host.contains(':') && !host.starts_with('[') {
+            out.push('[');
+            out.push_str(host);
+            out.push(']');
+        } else {
+            out.push_str(host);
+        }
+        if let Some(port) = self.port {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        if self.protocol == ForwarderProtocol::Https
+            && let Some(path) = &self.path
+        {
+            out.push_str(path);
+        }
+        if let Some(ip) = self.ip {
+            out.push_str(" (");
+            if ip.is_ipv6() {
+                out.push('[');
+                out.push_str(&ip.to_string());
+                out.push(']');
+            } else {
+                out.push_str(&ip.to_string());
+            }
+            out.push(')');
+        }
+        out
+    }
+}
+
 impl Default for UpstreamEndpointConfig {
     fn default() -> Self {
         Self {
@@ -749,7 +795,7 @@ impl Default for UpstreamEndpointConfig {
 /// `default_protocol`. IPv6 literals must be bracketed when a port is
 /// present. Plain `http://` is rejected: encrypted forwarding never
 /// downgrades to plaintext.
-pub(crate) fn parse_upstream_endpoint(
+pub fn parse_upstream_endpoint(
     value: &str,
     default_protocol: ForwarderProtocol,
 ) -> Result<UpstreamEndpointConfig> {
@@ -780,6 +826,19 @@ pub(crate) fn parse_upstream_endpoint(
         (ForwarderProtocol::Tls, r)
     } else if let Some(r) = rest.strip_prefix("dot://") {
         (ForwarderProtocol::Tls, r)
+    } else if let Some(r) = rest.strip_prefix("doq://") {
+        (ForwarderProtocol::Doq, r)
+    } else if let Some(r) = rest.strip_prefix("quic://") {
+        (ForwarderProtocol::Doq, r)
+    } else if let Some(r) = rest.strip_prefix("tcp://") {
+        (ForwarderProtocol::Tcp, r)
+    } else if let Some(r) = rest.strip_prefix("udp://") {
+        (ForwarderProtocol::Udp, r)
+    } else if rest.starts_with("h3://") || rest.starts_with("http3://") {
+        return Err(err(
+            "DoH3 (h3://) upstreams are not supported; use https:// for DoH or doq:// for DoQ"
+                .into(),
+        ));
     } else if rest.starts_with("http://") {
         return Err(err(
             "plain http:// is not allowed; use https:// for DNS-over-HTTPS".into(),

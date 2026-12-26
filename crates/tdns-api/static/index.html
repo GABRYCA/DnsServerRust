@@ -1196,9 +1196,10 @@
           </div>
 
           <div id="settings-proxy" class="sub-pane" hidden>
-            <p class="section-note">Forwarders used when recursion receives no answer from the root servers. Leave empty to recurse from root hints.</p>
-            <div class="field field-full"><label for="set-forwarders">Forwarders (one IP or ip:port per line)</label><textarea id="set-forwarders" rows="3"></textarea></div>
+            <p class="section-note">Forwarders used when recursion receives no answer from the root servers. Leave empty to recurse from root hints. Enter one entry per line: an IP, hostname or URL with an optional pinned IP in parentheses. Examples: <code>9.9.9.9</code>, <code>https://dns.quad9.net/dns-query (149.112.112.10)</code>, <code>tls://cloudflare-dns.com (1.1.1.1)</code>, <code>doq://dns.adguard-dns.com (94.140.15.15)</code>. Supported schemes: <code>https://</code>, <code>tls://</code>, <code>doq://</code>, <code>tcp://</code>. DoH3 (<code>h3://</code>) upstreams are not supported.</p>
+            <div class="field field-full"><label for="set-forwarders">Forwarders (one IP, hostname or URL per line, optional pinned IP in parentheses)</label><textarea id="set-forwarders" rows="4" placeholder="9.9.9.9&#10;https://dns.quad9.net/dns-query (149.112.112.10)&#10;tls://cloudflare-dns.com (1.1.1.1)&#10;doq://dns.adguard-dns.com (94.140.15.15)"></textarea></div>
             <div class="settings-grid" style="margin-top:12px">
+              <div class="field"><label for="set-forwarderProtocol">Forwarder Protocol (entries without a scheme)</label><select id="set-forwarderProtocol"><option value="Udp">UDP</option><option value="Tcp">TCP</option><option value="Tls">DNS-over-TLS</option><option value="Https">DNS-over-HTTPS</option><option value="Doq">DNS-over-QUIC</option></select></div>
               <div class="field"><label for="set-resolverRetries">Resolver Retries</label><input type="number" id="set-resolverRetries" min="0" max="10"></div>
               <div class="field"><label for="set-resolverTimeout">Resolver Timeout (ms)</label><input type="number" id="set-resolverTimeout" min="100"></div>
             </div>
@@ -4002,6 +4003,7 @@
     ['set-eDnsClientSubnetIPv6PrefixLength', 'eDnsClientSubnetIPv6PrefixLength', 'number'],
     ['set-recursion', 'recursion', 'select'],
     ['set-recursionNetworkACL', 'recursionNetworkACL', 'lines'],
+    ['set-forwarderProtocol', 'forwarderProtocol', 'select'],
     ['set-forwarders', 'forwarders', 'lines'],
     ['set-resolverRetries', 'resolverRetries', 'number'],
     ['set-resolverTimeout', 'resolverTimeout', 'number'],

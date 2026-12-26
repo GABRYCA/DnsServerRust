@@ -14,7 +14,7 @@ use tdns_api::{ApiState, router};
 use tdns_core::{
     auth::AuthService,
     cache::CacheKey,
-    config::{ClusterConfig, ClusterRole, Config, RecursionMode},
+    config::{ClusterConfig, ClusterRole, Config, ForwarderProtocol, RecursionMode},
     control::ServerControl,
     dnssec_validate::SecurityStatus,
     stats::QuerySource,
@@ -1690,6 +1690,91 @@ async fn settings_set_reports_live_and_restart_fields() {
         .await;
     assert_eq!(names["status"], "ok", "{names}");
     assert!(names["response"]["tsigKeyNames"].is_array());
+}
+
+#[tokio::test]
+async fn settings_forwarders_accept_urls_hostnames_and_pinned_ips() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    let list = "https://dns10.quad9.net/dns-query (149.112.112.10)\n\
+                doq://dns.quad9.net (149.112.112.10)\n\
+                tls://cloudflare-dns.com (1.1.1.1)\n\
+                dns.adguard-dns.com (94.140.15.15)";
+    // `forwarders` comes before `forwarderProtocol` on purpose: the protocol
+    // applies to the scheme-less entry regardless of field order.
+    let (_, saved) = server
+        .post_form_json(
+            "/api/settings/set",
+            &[
+                ("token", &token),
+                ("forwarders", list),
+                ("forwarderProtocol", "Https"),
+            ],
+        )
+        .await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+    let config = server.control.effective_config();
+    assert!(config.recursion.forwarders.is_empty());
+    assert_eq!(
+        config.recursion.forwarder_protocol,
+        ForwarderProtocol::Https
+    );
+    let endpoints = &config.recursion.upstream_endpoints;
+    assert_eq!(endpoints.len(), 4);
+    assert_eq!(endpoints[0].protocol, ForwarderProtocol::Https);
+    assert_eq!(endpoints[0].host, "dns10.quad9.net");
+    assert_eq!(endpoints[0].path.as_deref(), Some("/dns-query"));
+    assert_eq!(
+        endpoints[0].ip.map(|ip| ip.to_string()).as_deref(),
+        Some("149.112.112.10")
+    );
+    assert_eq!(endpoints[1].protocol, ForwarderProtocol::Doq);
+    assert_eq!(endpoints[2].protocol, ForwarderProtocol::Tls);
+    assert_eq!(endpoints[3].protocol, ForwarderProtocol::Https);
+
+    let (_, after) = server
+        .get_json(&format!("/api/settings/get?token={token}"))
+        .await;
+    assert_eq!(after["response"]["forwarderProtocol"], "Https");
+    assert_eq!(
+        after["response"]["forwarders"],
+        json!([
+            "https://dns10.quad9.net/dns-query (149.112.112.10)",
+            "doq://dns.quad9.net (149.112.112.10)",
+            "tls://cloudflare-dns.com (1.1.1.1)",
+            "https://dns.adguard-dns.com (94.140.15.15)",
+        ])
+    );
+
+    // DoH3 upstreams are rejected and leave the current list untouched.
+    let (_, bad) = server
+        .post_form_json(
+            "/api/settings/set",
+            &[
+                ("token", &token),
+                (
+                    "forwarders",
+                    "h3://dns.quad9.net/dns-query (149.112.112.10)",
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(bad["status"], "error", "{bad}");
+    assert!(
+        bad["errorMessage"]
+            .as_str()
+            .expect("errorMessage")
+            .contains("h3://")
+    );
+    assert_eq!(
+        server
+            .control
+            .effective_config()
+            .recursion
+            .upstream_endpoints
+            .len(),
+        4
+    );
 }
 
 #[tokio::test]

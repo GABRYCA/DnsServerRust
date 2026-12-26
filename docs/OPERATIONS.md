@@ -92,6 +92,11 @@ forwarder_protocol = "udp"           # udp | tcp | tls | https (httpsJson coerce
 # exclusive with `forwarders`): each entry pins its own protocol, host and
 # optional dial IP; the port defaults to 53/853/443 per protocol and the
 # DoH path to /dns-query. SNI/certificate checks always use the host.
+# The WebUI Proxy & Forwarders page writes the same model from a list of
+# endpoint strings (one per line), for example:
+#   https://dns.quad9.net/dns-query (9.9.9.9)
+#   tls://cloudflare-dns.com (1.1.1.1)
+#   doq://dns.adguard-dns.com (94.140.15.15)
 # upstream_endpoints = [
 #   { protocol = "tls",   host = "cloudflare-dns.com", ip = "1.1.1.1" },
 #   { protocol = "https", host = "dns.quad9.net",      ip = "9.9.9.9" },
