@@ -35,3 +35,4 @@ lcov.info
 # Temporary files
 *.tmp
 *.swp
+/AGENTS.md
