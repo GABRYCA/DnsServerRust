@@ -8,6 +8,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compatibility API additions for Technitium 15.6.2 parity:
+  `/api/zones/records/add` now supports `CAA`, `DS`, `SSHFP`, `TLSA`,
+  `NAPTR` and `ANAME` records, TXT `characterStringsBase64` and `splitText`,
+  and the `ptr`/`createPtrZone` auto-PTR options (deleting an A/AAAA record
+  also removes the matching PTR); new `/api/zones/records/update`,
+  `/api/zones/import`, `/api/zones/clone`, `/api/zones/convert`,
+  `/api/zones/dnssec/sign`, `/api/zones/dnssec/unsign`,
+  `/api/zones/dnssec/viewDS`, `/api/zones/dnssec/properties/get`,
+  `/api/zones/dnssec/properties/convertToNSEC`,
+  `/api/zones/dnssec/properties/convertToNSEC3` and
+  `/api/zones/dnssec/properties/updateNSEC3Params` routes. Core gained
+  `ZoneStore::import_records` and `ZoneStore::dnssec_ds_records`.
 - Web console dashboard parity with Technitium 15.6.2: the console now has
   the upstream 12-tab layout (Dashboard, Zones, Cache, Allowed, Blocked, Apps,
   DNS Client, Settings, DHCP, Administration, Logs, About) plus a light/dark

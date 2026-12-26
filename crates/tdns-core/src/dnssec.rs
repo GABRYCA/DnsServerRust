@@ -659,6 +659,24 @@ pub struct ZskRollover {
     pub switched: bool,
 }
 
+/// One digest of a DNSKEY (DS record digest).
+#[derive(Debug, Clone, Serialize)]
+pub struct DnssecDigest {
+    pub digest_type: String,
+    pub digest_type_number: u8,
+    pub digest: String,
+}
+
+/// DS information of one KSK (compat `/api/zones/dnssec/viewDS`).
+#[derive(Debug, Clone, Serialize)]
+pub struct DnssecDsRecord {
+    pub key_tag: u16,
+    pub algorithm: String,
+    pub algorithm_number: u8,
+    pub public_key: String,
+    pub digests: Vec<DnssecDigest>,
+}
+
 /// Public view of a zone's rollover state.
 #[derive(Debug, Clone, Serialize)]
 pub struct RolloverStatus {

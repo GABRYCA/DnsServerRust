@@ -1827,3 +1827,477 @@ async fn zone_options_get_set_and_admin_sessions() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn compat_extended_record_types_txt_options_update_and_ptr() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    create_zone(&server, &token, "example.com").await;
+
+    // CAA
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "example.com"),
+            ("type", "CAA"),
+            ("flags", "0"),
+            ("tag", "issue"),
+            ("value", "letsencrypt.org"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(added["response"]["addedRecord"]["rData"]["tag"], "issue");
+    assert_eq!(
+        added["response"]["addedRecord"]["rData"]["value"],
+        "letsencrypt.org"
+    );
+
+    // DS
+    let digest = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "child.example.com"),
+            ("type", "DS"),
+            ("keyTag", "12345"),
+            ("algorithm", "ECDSAP256SHA256"),
+            ("digestType", "2"),
+            ("digest", digest),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let rdata = &added["response"]["addedRecord"]["rData"];
+    assert_eq!(rdata["keyTag"], 12345);
+    assert_eq!(rdata["algorithm"], "ECDSAP256SHA256");
+    assert_eq!(rdata["algorithmNumber"], 13);
+    assert_eq!(rdata["digestType"], "SHA256");
+    assert_eq!(rdata["digest"], digest);
+
+    // SSHFP
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "host.example.com"),
+            ("type", "SSHFP"),
+            ("sshfpAlgorithm", "2"),
+            ("sshfpFingerprintType", "1"),
+            ("sshfpFingerprint", "aabb"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let rdata = &added["response"]["addedRecord"]["rData"];
+    assert_eq!(rdata["algorithm"], "DSA");
+    assert_eq!(rdata["fingerprintType"], "SHA1");
+    assert_eq!(rdata["fingerprint"], "AABB");
+
+    // TLSA
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "_443._tcp.example.com"),
+            ("type", "TLSA"),
+            ("tlsaCertificateUsage", "3"),
+            ("tlsaSelector", "1"),
+            ("tlsaMatchingType", "1"),
+            ("tlsaCertificateAssociationData", "0011"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let rdata = &added["response"]["addedRecord"]["rData"];
+    assert_eq!(rdata["certificateUsage"], "DANE-EE");
+    assert_eq!(rdata["selector"], "SPKI");
+    assert_eq!(rdata["matchingType"], "SHA2-256");
+    assert_eq!(rdata["certificateAssociationData"], "0011");
+
+    // NAPTR
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "example.com"),
+            ("type", "NAPTR"),
+            ("naptrOrder", "100"),
+            ("naptrPreference", "10"),
+            ("naptrFlags", "S"),
+            ("naptrServices", "SIP+D2U"),
+            ("naptrRegexp", ""),
+            ("naptrReplacement", "sip.example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let rdata = &added["response"]["addedRecord"]["rData"];
+    assert_eq!(rdata["order"], 100);
+    assert_eq!(rdata["preference"], 10);
+    assert_eq!(rdata["flags"], "S");
+    assert_eq!(rdata["services"], "SIP+D2U");
+    assert_eq!(rdata["replacement"], "sip.example.com");
+
+    // ANAME
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "apex-alias.example.com"),
+            ("type", "ANAME"),
+            ("aname", "target.example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(
+        added["response"]["addedRecord"]["rData"]["aname"],
+        "target.example.com"
+    );
+
+    // TXT with repeated characterStringsBase64 values.
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "b64.example.com"),
+            ("type", "TXT"),
+            ("characterStringsBase64", "aGVsbG8="),
+            ("characterStringsBase64", "d29ybGQ="),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let rdata = &added["response"]["addedRecord"]["rData"];
+    assert_eq!(rdata["text"], "helloworld");
+    assert_eq!(rdata["characterStrings"], json!(["hello", "world"]));
+    assert_eq!(
+        rdata["characterStringsBase64"],
+        json!(["aGVsbG8=", "d29ybGQ="])
+    );
+
+    // TXT splitText separates character-strings on newlines.
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "split.example.com"),
+            ("type", "TXT"),
+            ("text", "one\ntwo"),
+            ("splitText", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let rdata = &added["response"]["addedRecord"]["rData"];
+    assert_eq!(rdata["characterStrings"], json!(["one", "two"]));
+
+    // A record with ptr=true needs a reverse zone.
+    let failed = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "host.example.com"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.10"),
+            ("ptr", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(failed["status"], "error");
+    assert!(
+        failed["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("No reverse zone available")
+    );
+
+    // createPtrZone creates the /24 reverse zone and the PTR record.
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "host.example.com"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.10"),
+            ("ptr", "true"),
+            ("createPtrZone", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let (_, zones) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    let names: Vec<&str> = zones["response"]["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| zone["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"2.0.192.in-addr.arpa"), "{names:?}");
+    let (_, ptr) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=10.2.0.192.in-addr.arpa&zone=2.0.192.in-addr.arpa&token={token}"
+        ))
+        .await;
+    let records = ptr["response"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["type"], "PTR");
+    assert_eq!(records[0]["rData"]["ptrName"], "host.example.com");
+
+    // records/update changes an A record target and TTL.
+    let updated = server
+        .post_form_json(
+            "/api/zones/records/update",
+            &[
+                ("domain", "host.example.com"),
+                ("type", "A"),
+                ("ipAddress", "192.0.2.10"),
+                ("newIpAddress", "192.0.2.55"),
+                ("ttl", "600"),
+                ("token", &token),
+            ],
+        )
+        .await
+        .1;
+    assert_eq!(updated["status"], "ok", "{updated}");
+    assert_eq!(
+        updated["response"]["updatedRecord"]["rData"]["ipAddress"],
+        "192.0.2.55"
+    );
+    assert_eq!(updated["response"]["updatedRecord"]["ttl"], 600);
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=host.example.com&zone=example.com&token={token}"
+        ))
+        .await;
+    let records: Vec<&Value> = got["response"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == "A")
+        .collect();
+    assert_eq!(records.len(), 1, "{got}");
+    assert_eq!(records[0]["rData"]["ipAddress"], "192.0.2.55");
+
+    // Delete a typed record by its rdata.
+    let deleted = add_record_delete(
+        &server,
+        &token,
+        &[
+            ("domain", "example.com"),
+            ("type", "CAA"),
+            ("flags", "0"),
+            ("tag", "issue"),
+            ("value", "letsencrypt.org"),
+        ],
+    )
+    .await;
+    assert_eq!(deleted["status"], "ok", "{deleted}");
+}
+
+#[tokio::test]
+async fn compat_zone_import_clone_convert_and_dnssec() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    create_zone(&server, &token, "example.com").await;
+
+    // Form import of record lines into an existing zone.
+    let imported = server
+        .post_form_json(
+            "/api/zones/import",
+            &[
+                ("zone", "example.com"),
+                (
+                    "records",
+                    "imp IN A 192.0.2.5\nmail IN MX 10 mail.example.com.",
+                ),
+                ("token", &token),
+            ],
+        )
+        .await
+        .1;
+    assert_eq!(imported["status"], "ok", "{imported}");
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=imp.example.com&zone=example.com&token={token}"
+        ))
+        .await;
+    let records = got["response"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["rData"]["ipAddress"], "192.0.2.5");
+
+    // text/plain body import.
+    let request = with_peer(
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/zones/import?zone=example.com&token={token}"))
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("plain IN TXT \"from-body\"\n"))
+            .expect("request"),
+    );
+    let (status, _, body) = server.send(request).await;
+    assert_eq!(status, StatusCode::OK);
+    let value = body_json(&body);
+    assert_eq!(value["status"], "ok", "{value}");
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=plain.example.com&zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(got["response"]["records"][0]["rData"]["text"], "from-body");
+
+    // Clone a zone.
+    create_zone(&server, &token, "template.example").await;
+    let added = add_record(
+        &server,
+        &token,
+        &[
+            ("domain", "www.template.example"),
+            ("type", "A"),
+            ("ipAddress", "192.0.2.7"),
+        ],
+    )
+    .await;
+    assert_eq!(added["status"], "ok", "{added}");
+    let cloned = server
+        .get_json(&format!(
+            "/api/zones/clone?zone=clone.example&sourceZone=template.example&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(cloned["status"], "ok", "{cloned}");
+    let (_, got) = server
+        .get_json(&format!(
+            "/api/zones/records/get?domain=www.clone.example&zone=clone.example&token={token}"
+        ))
+        .await;
+    assert_eq!(
+        got["response"]["records"][0]["rData"]["ipAddress"],
+        "192.0.2.7"
+    );
+
+    // Convert the clone to a secondary zone.
+    let converted = server
+        .get_json(&format!(
+            "/api/zones/convert?zone=clone.example&type=Secondary&primaryNameServerAddresses=192.0.2.53&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(converted["status"], "ok", "{converted}");
+    let (_, options) = server
+        .get_json(&format!(
+            "/api/zones/options/get?zone=clone.example&token={token}"
+        ))
+        .await;
+    assert_eq!(options["response"]["type"], "Secondary");
+    assert_eq!(
+        options["response"]["primaryNameServerAddresses"],
+        json!(["192.0.2.53:53"])
+    );
+
+    // DNSSEC sign with NSEC3, inspect properties and DS, convert and unsign.
+    let signed = server
+        .get_json(&format!(
+            "/api/zones/dnssec/sign?zone=example.com&algorithm=ECDSA&curve=P256&nxProof=NSEC3&iterations=0&saltLength=0&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(signed["status"], "ok", "{signed}");
+    let (_, properties) = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/get?zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(properties["response"]["dnssecStatus"], "SignedWithNSEC3");
+    assert_eq!(properties["response"]["dnsKeyTtl"], 3600);
+    let keys = properties["response"]["dnssecPrivateKeys"]
+        .as_array()
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(
+        keys.iter()
+            .any(|key| key["keyType"] == "KeySigningKey" && key["algorithm"] == "ECDSAP256SHA256")
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key["keyType"] == "ZoneSigningKey" && key["state"] == "Active")
+    );
+
+    let (_, ds) = server
+        .get_json(&format!(
+            "/api/zones/dnssec/viewDS?zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(ds["response"]["dnssecStatus"], "SignedWithNSEC3");
+    let ds_records = ds["response"]["dsRecords"].as_array().unwrap();
+    assert_eq!(ds_records.len(), 1);
+    assert_eq!(ds_records[0]["algorithm"], "ECDSAP256SHA256");
+    let digests = ds_records[0]["digests"].as_array().unwrap();
+    assert!(
+        digests
+            .iter()
+            .any(|digest| digest["digestType"] == "SHA256")
+    );
+    assert!(
+        digests
+            .iter()
+            .any(|digest| digest["digestType"] == "SHA384")
+    );
+    assert!(ds_records[0]["publicKey"].as_str().unwrap().len() > 20);
+
+    let converted_nsec = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/convertToNSEC?zone=example.com&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(converted_nsec["status"], "ok", "{converted_nsec}");
+    let (_, properties) = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/get?zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(properties["response"]["dnssecStatus"], "SignedWithNSEC");
+
+    let updated = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/updateNSEC3Params?zone=example.com&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(updated["status"], "error");
+
+    let converted_nsec3 = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/convertToNSEC3?zone=example.com&iterations=1&saltLength=4&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(converted_nsec3["status"], "ok", "{converted_nsec3}");
+    let (_, properties) = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/get?zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(properties["response"]["dnssecStatus"], "SignedWithNSEC3");
+
+    let unsigned = server
+        .get_json(&format!(
+            "/api/zones/dnssec/unsign?zone=example.com&token={token}"
+        ))
+        .await
+        .1;
+    assert_eq!(unsigned["status"], "ok", "{unsigned}");
+    let (_, properties) = server
+        .get_json(&format!(
+            "/api/zones/dnssec/properties/get?zone=example.com&token={token}"
+        ))
+        .await;
+    assert_eq!(properties["response"]["dnssecStatus"], "Unsigned");
+    assert!(properties["response"]["dnssecPrivateKeys"].is_null());
+}

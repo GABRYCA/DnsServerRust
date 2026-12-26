@@ -1593,6 +1593,16 @@ impl Zone {
     where
         F: FnOnce(&mut ZoneData) -> Result<bool>,
     {
+        self.mutate_inner(change, true)
+    }
+
+    /// Like [`mutate`](Self::mutate), but `bump_serial` controls whether the
+    /// SOA serial is incremented after the change. Import can set the serial
+    /// from the imported SOA instead.
+    fn mutate_inner<F>(&self, change: F, bump_serial: bool) -> Result<()>
+    where
+        F: FnOnce(&mut ZoneData) -> Result<bool>,
+    {
         let _guard = self
             .write_lock
             .lock()
@@ -1611,10 +1621,10 @@ impl Zone {
             next.validate(&self.origin)?;
         }
         let from_serial = current.serial;
-        let to_serial = if next.soa.is_some() {
+        let to_serial = if bump_serial && next.soa.is_some() {
             next.bump_serial(&self.origin)?
         } else {
-            current.serial
+            next.serial
         };
         self.save(&next)?;
         // Only recorded once the new data is safely on disk.
@@ -2856,6 +2866,118 @@ impl ZoneStore {
         Ok(records.len())
     }
 
+    /// Import records into an existing zone (the compatibility API's
+    /// `/api/zones/import`).
+    ///
+    /// `overwrite` replaces the imported RRsets; `overwrite_zone` clears every
+    /// record first (the apex SOA and NS are kept when the import supplies
+    /// none); `overwrite_soa_serial` keeps the imported SOA serial instead of
+    /// bumping the current one.
+    pub fn import_records(
+        &self,
+        zone: &Name,
+        records: &[Record],
+        overwrite: bool,
+        overwrite_zone: bool,
+        overwrite_soa_serial: bool,
+    ) -> Result<usize> {
+        let _admin = self
+            .admin_lock
+            .lock()
+            .map_err(|_| Error::zone("zone admin lock poisoned"))?;
+        let zone = self
+            .find_zone(zone)
+            .ok_or_else(|| Error::zone(format!("zone {zone} not found")))?;
+        let origin = zone.origin.clone();
+        for record in records {
+            if !record.name.is_subdomain_of(&origin) {
+                return Err(Error::zone(format!(
+                    "record owner {} is outside zone {origin}",
+                    record.name
+                )));
+            }
+        }
+        if zone.is_signed()
+            && records
+                .iter()
+                .any(|record| is_app_type(record.record_type()))
+        {
+            return Err(Error::zone(format!(
+                "cannot import an APP record into DNSSEC signed zone {origin}"
+            )));
+        }
+        if records.is_empty() && !overwrite_zone {
+            return Ok(0);
+        }
+        let imported_soa = records
+            .iter()
+            .find(|record| {
+                record.record_type() == RecordType::SOA && record.name.canonical() == origin
+            })
+            .cloned();
+        let imported_serial = imported_soa.as_ref().and_then(|record| match &record.data {
+            RData::SOA(soa) => Some(soa.serial),
+            _ => None,
+        });
+        zone.mutate_inner(
+            |data| {
+                let current_serial = data.serial;
+                if overwrite_zone {
+                    let keep_soa = if imported_soa.is_some() {
+                        None
+                    } else {
+                        data.rrset(&origin, RecordType::SOA)
+                            .and_then(|set| set.first().cloned())
+                    };
+                    let keep_ns = if records.iter().any(|record| {
+                        record.record_type() == RecordType::NS && record.name.canonical() == origin
+                    }) {
+                        Vec::new()
+                    } else {
+                        data.rrset(&origin, RecordType::NS)
+                            .map(<[Record]>::to_vec)
+                            .unwrap_or_default()
+                    };
+                    data.records.clear();
+                    data.soa = None;
+                    if let Some(soa) = keep_soa {
+                        data.insert(soa);
+                    }
+                    for ns in keep_ns {
+                        data.insert(ns);
+                    }
+                }
+                for record in records {
+                    let owner = record.name.canonical();
+                    let record_type = record.record_type();
+                    let is_apex_soa = record_type == RecordType::SOA && owner == origin;
+                    if (is_apex_soa || overwrite)
+                        && let Some(types) = data.records.get_mut(&owner)
+                    {
+                        types.remove(&record_type);
+                    }
+                    if is_apex_soa && !overwrite_soa_serial {
+                        // Keep the current serial; mutate() bumps it below.
+                        if let RData::SOA(soa) = &record.data {
+                            let mut soa = soa.clone();
+                            soa.serial = current_serial;
+                            data.insert(Record::from_rdata(
+                                record.name.clone(),
+                                record.ttl,
+                                RData::SOA(soa),
+                            ));
+                            continue;
+                        }
+                    }
+                    data.insert(record.clone());
+                }
+                Ok(true)
+            },
+            !overwrite_soa_serial || imported_serial.is_none(),
+        )?;
+        Ok(records.len())
+    }
+
     pub fn remove_record(&self, zone: &Name, record: &Record) -> Result<bool> {
         Ok(self.remove_records(zone, std::slice::from_ref(record))? > 0)
     }
@@ -3170,6 +3292,54 @@ impl ZoneStore {
             Some(overlay) => overlay.status(),
             None => DnssecStatus::unsigned(),
         })
+    }
+
+    /// DS digests of the KSK DNSKEY records of a signed zone (compat
+    /// `/api/zones/dnssec/viewDS`).
+    pub fn dnssec_ds_records(&self, origin: &Name) -> Result<Vec<crate::dnssec::DnssecDsRecord>> {
+        use hickory_proto::dnssec::PublicKey as _;
+        let origin = origin.canonical();
+        let Some(answer) = self.query(&origin, RecordType::DNSKEY, true) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for record in &answer.answers {
+            if let RData::DNSSEC(DNSSECRData::DNSKEY(key)) = &record.data
+                && key.is_key_signing_key()
+            {
+                let proto_error = |error: hickory_proto::ProtoError| {
+                    Error::zone(format!("DNSSEC error: {error}"))
+                };
+                let key_tag = key.calculate_key_tag().map_err(proto_error)?;
+                let algorithm = key.public_key().algorithm();
+                let algorithm_number: u8 = algorithm.into();
+                let public_key = {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .encode(key.public_key().public_bytes())
+                };
+                let mut digests = Vec::new();
+                for (name, number, digest_type) in [
+                    ("SHA256", 2u8, hickory_proto::dnssec::DigestType::SHA256),
+                    ("SHA384", 4u8, hickory_proto::dnssec::DigestType::SHA384),
+                ] {
+                    let digest = key.to_digest(&origin, digest_type).map_err(proto_error)?;
+                    digests.push(crate::dnssec::DnssecDigest {
+                        digest_type: name.to_owned(),
+                        digest_type_number: number,
+                        digest: hex::encode_upper(digest.as_ref()),
+                    });
+                }
+                out.push(crate::dnssec::DnssecDsRecord {
+                    key_tag,
+                    algorithm: algorithm.to_string(),
+                    algorithm_number,
+                    public_key,
+                    digests,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Current ZSK rollover state of `origin`, if one is in progress.

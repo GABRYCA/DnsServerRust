@@ -21,7 +21,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -42,6 +42,7 @@ use tdns_core::{
     auth::{Permissions, Principal, Section, UserType, UserView},
     config::{BlockingMode, RecursionMode},
     control::{RuntimeSettingsUpdate, ServerControl},
+    dnssec::{DNSKEY_TTL, DnssecAlgorithm, Nsec3Params},
     stats::{
         DashboardData, DashboardRange, STATS_TOP_LIMIT, TopClient, TopStatsKind,
         normalize_client_ip,
@@ -49,7 +50,7 @@ use tdns_core::{
     zone::{FwdProtocol, FwdTarget, Zone, ZoneCreateOptions, ZoneInfo, ZoneKind},
 };
 use tdns_proto::{
-    dns::{Name, RData, Record, RecordType},
+    dns::{DNSSECRData, Name, RData, Record, RecordType},
     name::NameExt,
     record as rr,
 };
@@ -109,8 +110,40 @@ pub(crate) fn routes() -> Router<ApiState> {
         .route("/api/zones/disable", get(zones_disable).post(zones_disable))
         .route("/api/zones/resync", get(zones_resync).post(zones_resync))
         .route("/api/zones/export", get(zones_export).post(zones_export))
+        .route("/api/zones/import", get(zones_import).post(zones_import))
+        .route("/api/zones/clone", get(zones_clone).post(zones_clone))
+        .route("/api/zones/convert", get(zones_convert).post(zones_convert))
+        .route("/api/zones/dnssec/sign", get(dnssec_sign).post(dnssec_sign))
+        .route(
+            "/api/zones/dnssec/unsign",
+            get(dnssec_unsign).post(dnssec_unsign),
+        )
+        .route(
+            "/api/zones/dnssec/viewDS",
+            get(dnssec_view_ds).post(dnssec_view_ds),
+        )
+        .route(
+            "/api/zones/dnssec/properties/get",
+            get(dnssec_properties_get).post(dnssec_properties_get),
+        )
+        .route(
+            "/api/zones/dnssec/properties/convertToNSEC",
+            get(dnssec_convert_to_nsec).post(dnssec_convert_to_nsec),
+        )
+        .route(
+            "/api/zones/dnssec/properties/convertToNSEC3",
+            get(dnssec_convert_to_nsec3).post(dnssec_convert_to_nsec3),
+        )
+        .route(
+            "/api/zones/dnssec/properties/updateNSEC3Params",
+            get(dnssec_update_nsec3_params).post(dnssec_update_nsec3_params),
+        )
         .route("/api/zones/records/get", get(records_get).post(records_get))
         .route("/api/zones/records/add", get(records_add).post(records_add))
+        .route(
+            "/api/zones/records/update",
+            get(records_update).post(records_update),
+        )
         .route(
             "/api/zones/records/delete",
             get(records_delete).post(records_delete),
@@ -215,8 +248,19 @@ pub(crate) fn handles_read_only(request: &axum::extract::Request) -> bool {
             | "/api/zones/disable"
             | "/api/zones/resync"
             | "/api/zones/export"
+            | "/api/zones/import"
+            | "/api/zones/clone"
+            | "/api/zones/convert"
+            | "/api/zones/dnssec/sign"
+            | "/api/zones/dnssec/unsign"
+            | "/api/zones/dnssec/viewDS"
+            | "/api/zones/dnssec/properties/get"
+            | "/api/zones/dnssec/properties/convertToNSEC"
+            | "/api/zones/dnssec/properties/convertToNSEC3"
+            | "/api/zones/dnssec/properties/updateNSEC3Params"
             | "/api/zones/records/get"
             | "/api/zones/records/add"
+            | "/api/zones/records/update"
             | "/api/zones/records/delete"
             | "/api/apps/list"
             | "/api/apps/config/get"
@@ -254,6 +298,11 @@ struct Incoming {
     headers: HeaderMap,
     client: IpAddr,
     params: HashMap<String, String>,
+    /// Every parameter occurrence, in order, for repeated keys such as
+    /// `characterStringsBase64`.
+    all_params: Vec<(String, String)>,
+    /// Raw request body for `text/plain` requests (zone import).
+    body_text: Option<String>,
     is_form: bool,
 }
 
@@ -264,6 +313,15 @@ impl Incoming {
 
     fn has(&self, key: &str) -> bool {
         self.params.contains_key(key)
+    }
+
+    /// All values supplied for `key`, in order.
+    fn all_values(&self, key: &str) -> Vec<&str> {
+        self.all_params
+            .iter()
+            .filter(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 
     fn token(&self) -> Option<&str> {
@@ -292,18 +350,44 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 async fn parse_incoming(state: &ApiState, request: Request) -> Result<Incoming, Response> {
     let (parts, body) = request.into_parts();
     let mut params = HashMap::new();
+    let mut all_params = Vec::new();
+    let push = |key: String,
+                value: String,
+                params: &mut HashMap<String, String>,
+                all: &mut Vec<(String, String)>| {
+        params.insert(key.clone(), value.clone());
+        all.push((key, value));
+    };
     if let Some(query) = parts.uri.query() {
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-            params.insert(key.into_owned(), value.into_owned());
+            push(
+                key.into_owned(),
+                value.into_owned(),
+                &mut params,
+                &mut all_params,
+            );
         }
     }
-    let is_form = parts
+    let content_type = parts
         .headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(';').next().unwrap_or("").trim())
-        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/x-www-form-urlencoded"));
-    if parts.method != Method::GET && is_form {
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
+    let is_form = content_type
+        .as_deref()
+        .is_some_and(|mime| mime == "application/x-www-form-urlencoded");
+    let is_text_plain = content_type
+        .as_deref()
+        .is_some_and(|mime| mime == "text/plain");
+    let mut body_text = None;
+    if parts.method != Method::GET && (is_form || is_text_plain) {
         let bytes = axum::body::to_bytes(body, MAX_FORM_BODY)
             .await
             .map_err(|_| {
@@ -314,8 +398,17 @@ async fn parse_incoming(state: &ApiState, request: Request) -> Result<Incoming, 
                     StatusCode::PAYLOAD_TOO_LARGE,
                 )
             })?;
-        for (key, value) in form_urlencoded::parse(&bytes) {
-            params.insert(key.into_owned(), value.into_owned());
+        if is_form {
+            for (key, value) in form_urlencoded::parse(&bytes) {
+                push(
+                    key.into_owned(),
+                    value.into_owned(),
+                    &mut params,
+                    &mut all_params,
+                );
+            }
+        } else {
+            body_text = Some(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
     let client = client_ip(&parts, state.control().config());
@@ -324,6 +417,8 @@ async fn parse_incoming(state: &ApiState, request: Request) -> Result<Incoming, 
         headers: parts.headers,
         client,
         params,
+        all_params,
+        body_text,
         is_form,
     })
 }
@@ -2252,6 +2347,52 @@ fn record_json(record: &Record) -> Value {
             "port": srv.port,
             "target": name_text(&srv.target),
         }),
+        RData::ANAME(target) => json!({"aname": name_text(&target.0)}),
+        RData::CAA(caa) => json!({
+            "flags": caa.flags(),
+            "tag": caa.tag,
+            "value": String::from_utf8_lossy(&caa.value),
+        }),
+        RData::NAPTR(naptr) => json!({
+            "order": naptr.order,
+            "preference": naptr.preference,
+            "flags": String::from_utf8_lossy(&naptr.flags),
+            "services": String::from_utf8_lossy(&naptr.services),
+            "regexp": String::from_utf8_lossy(&naptr.regexp),
+            "replacement": name_text(&naptr.replacement),
+        }),
+        RData::SSHFP(sshfp) => {
+            let algorithm = u8::from(sshfp.algorithm);
+            let fingerprint_type = u8::from(sshfp.fingerprint_type);
+            json!({
+                "algorithm": sshfp_algorithm_name(algorithm),
+                "fingerprintType": sshfp_fingerprint_name(fingerprint_type),
+                "fingerprint": hex::encode_upper(&sshfp.fingerprint),
+            })
+        }
+        RData::TLSA(tlsa) => {
+            let usage = u8::from(tlsa.cert_usage);
+            let selector = u8::from(tlsa.selector);
+            let matching = u8::from(tlsa.matching);
+            json!({
+                "certificateUsage": tlsa_usage_name(usage),
+                "selector": tlsa_selector_name(selector),
+                "matchingType": tlsa_matching_name(matching),
+                "certificateAssociationData": hex::encode_upper(&tlsa.cert_data),
+            })
+        }
+        RData::DNSSEC(DNSSECRData::DS(ds)) => {
+            let algorithm_number: u8 = ds.algorithm().into();
+            let digest_type_number: u8 = ds.digest_type().into();
+            json!({
+                "keyTag": ds.key_tag(),
+                "algorithm": ds.algorithm().to_string(),
+                "algorithmNumber": algorithm_number,
+                "digestType": ds_digest_name(digest_type_number),
+                "digestTypeNumber": digest_type_number,
+                "digest": hex::encode_upper(ds.digest()),
+            })
+        }
         RData::TXT(txt) => {
             let chunks: Vec<&[u8]> = txt.txt_data.iter().map(|chunk| chunk.as_ref()).collect();
             let text: String = chunks
@@ -2594,37 +2735,16 @@ fn validate_transfer_protocol(incoming: &Incoming) -> Result<(), CompatError> {
     }
 }
 
-async fn zones_create(State(state): State<ApiState>, request: Request) -> Response {
-    let incoming = match parse_incoming(&state, request).await {
-        Ok(incoming) => incoming,
-        Err(response) => return response,
-    };
-    match zones_create_inner(&state, &incoming) {
-        Ok(value) => wrapped_ok(&state, value),
-        Err(error) => compat_error_response(&state, error),
-    }
-}
-
-fn zones_create_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
-    let principal = authenticate(state, incoming)?;
-    ensure_writable(state)?;
-    require_global(&principal, Section::Zones, Permissions::MODIFY)?;
-    let zone_value = alt(incoming, &["zone", "domain"])
-        .ok_or_else(|| CompatError::error("Parameter 'zone' missing."))?;
-    let zone_name = parse_zone_input(zone_value)?;
-    let zone_text = name_text(&zone_name);
-    if state.control().zones().find_zone(&zone_name).is_some() {
-        return Err(CompatError::error(format!(
-            "Zone already exists: {zone_text}"
-        )));
-    }
+/// Parse `type` and the type-specific parameters (`primaryNameServerAddresses`,
+/// `forwarder`, `protocol`, `tsigKeyName`) shared by create and convert.
+fn parse_zone_kind(state: &ApiState, incoming: &Incoming) -> Result<ZoneKind, CompatError> {
     let type_input = incoming
         .get("type")
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("Primary");
-    let kind = match type_input.to_ascii_lowercase().as_str() {
-        "primary" => ZoneKind::Primary,
+    match type_input.to_ascii_lowercase().as_str() {
+        "primary" => Ok(ZoneKind::Primary),
         "secondary" => {
             validate_transfer_protocol(incoming)?;
             let addresses = required(incoming, "primaryNameServerAddresses")?;
@@ -2642,10 +2762,10 @@ fn zones_create_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
                 }
                 None => None,
             };
-            ZoneKind::Secondary {
+            Ok(ZoneKind::Secondary {
                 primaries,
                 tsig_key,
-            }
+            })
         }
         "stub" => {
             if incoming
@@ -2658,9 +2778,9 @@ fn zones_create_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
                 ));
             }
             let addresses = required(incoming, "primaryNameServerAddresses")?;
-            ZoneKind::Stub {
+            Ok(ZoneKind::Stub {
                 primaries: parse_host_sockets(addresses, 53, "primaryNameServerAddresses")?,
-            }
+            })
         }
         "forwarder" => {
             let forwarder = required(incoming, "forwarder")?;
@@ -2695,14 +2815,39 @@ fn zones_create_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
                     sni: None,
                 })
                 .collect();
-            ZoneKind::Forwarder { targets }
+            Ok(ZoneKind::Forwarder { targets })
         }
-        other => {
-            return Err(CompatError::error(format!(
-                "Zone type not supported: {other}"
-            )));
-        }
+        other => Err(CompatError::error(format!(
+            "Zone type not supported: {other}"
+        ))),
+    }
+}
+
+async fn zones_create(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
     };
+    match zones_create_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn zones_create_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    require_global(&principal, Section::Zones, Permissions::MODIFY)?;
+    let zone_value = alt(incoming, &["zone", "domain"])
+        .ok_or_else(|| CompatError::error("Parameter 'zone' missing."))?;
+    let zone_name = parse_zone_input(zone_value)?;
+    let zone_text = name_text(&zone_name);
+    if state.control().zones().find_zone(&zone_name).is_some() {
+        return Err(CompatError::error(format!(
+            "Zone already exists: {zone_text}"
+        )));
+    }
+    let kind = parse_zone_kind(state, incoming)?;
     let refreshable = matches!(&kind, ZoneKind::Secondary { .. } | ZoneKind::Stub { .. });
     let options = ZoneCreateOptions {
         kind,
@@ -2937,6 +3082,358 @@ async fn zones_export(State(state): State<ApiState>, request: Request) -> Respon
 // Zone records
 // ---------------------------------------------------------------------------
 
+const DS_ALGORITHMS: &[(&str, u8)] = &[
+    ("RSAMD5", 1),
+    ("DSA", 3),
+    ("RSASHA1", 5),
+    ("RSASHA1-NSEC3-SHA1", 7),
+    ("RSASHA256", 8),
+    ("RSASHA512", 10),
+    ("ECDSAP256SHA256", 13),
+    ("ECDSAP384SHA384", 14),
+    ("ED25519", 15),
+    ("ED448", 16),
+];
+
+const DS_DIGEST_TYPES: &[(&str, u8)] = &[
+    ("SHA1", 1),
+    ("SHA-1", 1),
+    ("SHA256", 2),
+    ("SHA-256", 2),
+    ("GOST", 3),
+    ("SHA384", 4),
+    ("SHA-384", 4),
+];
+
+const SSHFP_ALGORITHMS: &[(&str, u8)] = &[
+    ("RESERVED", 0),
+    ("RSA", 1),
+    ("DSA", 2),
+    ("ECDSA", 3),
+    ("ED25519", 4),
+    ("ED448", 6),
+];
+
+const SSHFP_FINGERPRINT_TYPES: &[(&str, u8)] = &[
+    ("RESERVED", 0),
+    ("SHA1", 1),
+    ("SHA-1", 1),
+    ("SHA256", 2),
+    ("SHA-256", 2),
+];
+
+const TLSA_USAGES: &[(&str, u8)] = &[
+    ("PKIX-TA", 0),
+    ("PKIX-EE", 1),
+    ("DANE-TA", 2),
+    ("DANE-EE", 3),
+    ("PRIVATE", 255),
+];
+
+const TLSA_SELECTORS: &[(&str, u8)] = &[("FULL", 0), ("CERT", 0), ("SPKI", 1), ("PRIVATE", 255)];
+
+const TLSA_MATCHING_TYPES: &[(&str, u8)] = &[
+    ("FULL", 0),
+    ("SHA2-256", 1),
+    ("SHA256", 1),
+    ("SHA2-512", 2),
+    ("SHA512", 2),
+    ("PRIVATE", 255),
+];
+
+fn parse_u8_field(incoming: &Incoming, key: &str) -> Result<u8, CompatError> {
+    let raw = required(incoming, key)?.trim();
+    raw.parse::<u8>()
+        .map_err(|_| CompatError::error(format!("Invalid value for '{key}': {raw}")))
+}
+
+fn parse_u8_named(value: &str, names: &[(&str, u8)], field: &str) -> Result<u8, CompatError> {
+    let trimmed = value.trim();
+    if let Ok(number) = trimmed.parse::<u8>() {
+        return Ok(number);
+    }
+    let normalized = trimmed.to_ascii_uppercase().replace('_', "-");
+    names
+        .iter()
+        .find(|(name, _)| *name == normalized)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| CompatError::error(format!("Invalid value for '{field}': {value:?}")))
+}
+
+fn parse_hex_field(value: &str, field: &str) -> Result<Vec<u8>, CompatError> {
+    let cleaned: String = value.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let cleaned = cleaned.strip_prefix("0x").unwrap_or(&cleaned);
+    hex::decode(cleaned)
+        .map_err(|_| CompatError::error(format!("Invalid hex value for '{field}'.")))
+}
+
+fn sshfp_algorithm_name(value: u8) -> String {
+    match value {
+        0 => "Reserved".to_owned(),
+        1 => "RSA".to_owned(),
+        2 => "DSA".to_owned(),
+        3 => "ECDSA".to_owned(),
+        4 => "ED25519".to_owned(),
+        6 => "ED448".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn sshfp_fingerprint_name(value: u8) -> String {
+    match value {
+        0 => "Reserved".to_owned(),
+        1 => "SHA1".to_owned(),
+        2 => "SHA256".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn tlsa_usage_name(value: u8) -> String {
+    match value {
+        0 => "PKIX-TA".to_owned(),
+        1 => "PKIX-EE".to_owned(),
+        2 => "DANE-TA".to_owned(),
+        3 => "DANE-EE".to_owned(),
+        255 => "PRIVATE".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn tlsa_selector_name(value: u8) -> String {
+    match value {
+        0 => "Cert".to_owned(),
+        1 => "SPKI".to_owned(),
+        255 => "PrivSel".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn tlsa_matching_name(value: u8) -> String {
+    match value {
+        0 => "FULL".to_owned(),
+        1 => "SHA2-256".to_owned(),
+        2 => "SHA2-512".to_owned(),
+        255 => "PRIVATE".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn ds_digest_name(value: u8) -> String {
+    match value {
+        1 => "SHA1".to_owned(),
+        2 => "SHA256".to_owned(),
+        3 => "GOST".to_owned(),
+        4 => "SHA384".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn build_txt(
+    owner: &Name,
+    ttl: u32,
+    base64_values: &[&str],
+    text: Option<&str>,
+    split_text: bool,
+) -> Result<Record, CompatError> {
+    if !base64_values.is_empty() {
+        let mut chunks = Vec::new();
+        for raw in base64_values {
+            for item in raw.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(item)
+                    .map_err(|_| {
+                        CompatError::error("Invalid base64 value in 'characterStringsBase64'.")
+                    })?;
+                if decoded.len() > 255 {
+                    return Err(CompatError::error(
+                        "A TXT character-string cannot exceed 255 bytes.",
+                    ));
+                }
+                chunks.push(decoded);
+            }
+        }
+        if chunks.is_empty() {
+            chunks.push(Vec::new());
+        }
+        return rr::txt_chunks(owner.clone(), ttl, chunks)
+            .map_err(|error| CompatError::error(error.to_string()));
+    }
+    let text = text.ok_or_else(|| CompatError::error("Parameter 'text' missing."))?;
+    if !split_text {
+        return Ok(rr::txt(owner.clone(), ttl, text.to_owned()));
+    }
+    let chunks = split_character_strings(text)?;
+    rr::txt_chunks(owner.clone(), ttl, chunks)
+        .map_err(|error| CompatError::error(error.to_string()))
+}
+
+fn split_character_strings(text: &str) -> Result<Vec<Vec<u8>>, CompatError> {
+    let mut chunks = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let decoded = unescape_dns_text(line);
+        if decoded.len() > 255 {
+            return Err(CompatError::error(
+                "A TXT character-string cannot exceed 255 bytes.",
+            ));
+        }
+        chunks.push(decoded);
+    }
+    if chunks.is_empty() {
+        chunks.push(Vec::new());
+    }
+    Ok(chunks)
+}
+
+fn unescape_dns_text(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 1 < bytes.len() {
+            match bytes[index + 1] {
+                b'n' => {
+                    out.push(b'\n');
+                    index += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    index += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    index += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    index += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    index += 2;
+                }
+                digit
+                    if digit.is_ascii_digit()
+                        && index + 3 < bytes.len()
+                        && bytes[index + 2].is_ascii_digit()
+                        && bytes[index + 3].is_ascii_digit() =>
+                {
+                    let value = u16::from(bytes[index + 1] - b'0') * 100
+                        + u16::from(bytes[index + 2] - b'0') * 10
+                        + u16::from(bytes[index + 3] - b'0');
+                    out.push((value & 0xff) as u8);
+                    index += 4;
+                }
+                other => {
+                    out.push(other);
+                    index += 2;
+                }
+            }
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Full reverse-domain name of an address at the given prefix length
+/// (`/32` or `/24` for IPv4, `/128` or `/64` for IPv6).
+fn reverse_fqdn(address: IpAddr, prefix: u8) -> Result<Name, CompatError> {
+    match address {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let count = usize::from(prefix.min(32).div_ceil(8)).min(4);
+            let labels: Vec<String> = octets[..count].iter().rev().map(u8::to_string).collect();
+            parse_dns_name(&format!("{}.in-addr.arpa", labels.join(".")))
+        }
+        IpAddr::V6(v6) => {
+            let count = usize::from(prefix.min(128).div_ceil(4)).min(32);
+            let mut nibbles = Vec::with_capacity(32);
+            for octet in v6.octets() {
+                nibbles.push(format!("{:x}", octet >> 4));
+                nibbles.push(format!("{:x}", octet & 0x0f));
+            }
+            nibbles.truncate(count);
+            nibbles.reverse();
+            parse_dns_name(&format!("{}.ip6.arpa", nibbles.join(".")))
+        }
+    }
+}
+
+/// Create (or find) the reverse zone for `address` and add a PTR record for
+/// `domain` when the request asked for one (`ptr` and `createPtrZone`).
+fn add_ptr_record(
+    state: &ApiState,
+    principal: &Principal,
+    domain: &Name,
+    address: IpAddr,
+    ttl: u32,
+    create_ptr_zone: bool,
+) -> Result<(), CompatError> {
+    let exact = reverse_fqdn(address, if address.is_ipv4() { 32 } else { 128 })?;
+    let zones = state.control().zones();
+    let mut zone_name = match zones.find_kind_zone(&exact) {
+        Some((zone, _)) => zone.info().name,
+        None => {
+            if !create_ptr_zone {
+                return Err(CompatError::error(
+                    "No reverse zone available to add PTR record.",
+                ));
+            }
+            let zone_prefix = if address.is_ipv4() { 24 } else { 64 };
+            let zone_name = reverse_fqdn(address, zone_prefix)?;
+            let zone_text = name_text(&zone_name);
+            if !principal.can(Section::Zones, Permissions::MODIFY, Some(&zone_text)) {
+                return Err(CompatError::error(
+                    "Cannot create reverse zone to add PTR record: access was denied.",
+                ));
+            }
+            zones
+                .create_with_options(&zone_name, ZoneCreateOptions::default())
+                .map_err(|error| {
+                    CompatError::error(format!(
+                        "Failed to create reverse zone to add PTR record: {zone_text}: {error}"
+                    ))
+                })?;
+            zone_name
+        }
+    };
+    let zone_text = name_text(&zone_name);
+    if !principal.can(Section::Zones, Permissions::MODIFY, Some(&zone_text)) {
+        return Err(CompatError::error(
+            "Cannot update reverse zone to add PTR record: access was denied.",
+        ));
+    }
+    let Some((zone, kind)) = zones.find_kind_zone(&zone_name) else {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    };
+    zone_name = zone.info().name;
+    if !matches!(kind, ZoneKind::Primary | ZoneKind::Forwarder { .. }) {
+        return Err(CompatError::error(format!(
+            "Reverse zone '{zone_text}' is not a primary or forwarder zone."
+        )));
+    }
+    let record = rr::ptr(exact, ttl, domain.clone());
+    let existing = zones.records(&zone_name)?;
+    if !existing
+        .iter()
+        .any(|candidate| candidate.name == record.name && candidate.data == record.data)
+    {
+        zones.add_records(&zone_name, std::slice::from_ref(&record))?;
+    }
+    Ok(())
+}
+
 fn build_record(
     incoming: &Incoming,
     owner: &Name,
@@ -2994,18 +3491,13 @@ fn build_record(
             (rr::mx(owner.clone(), ttl, preference, exchange), false)
         }
         RecordType::TXT => {
-            if incoming.has("characterStringsBase64") {
-                return Err(CompatError::error(
-                    "characterStringsBase64 is not supported by the compatibility API.",
-                ));
-            }
-            if opt_bool(incoming, "splitText", false)? {
-                return Err(CompatError::error(
-                    "splitText is not supported by the compatibility API.",
-                ));
-            }
-            let text = required_alt(incoming, &["text", "value"], "text")?;
-            (rr::txt(owner.clone(), ttl, text.to_owned()), false)
+            let base64_values = incoming.all_values("characterStringsBase64");
+            let text = alt(incoming, &["text", "value"]);
+            let split_text = opt_bool(incoming, "splitText", false)?;
+            (
+                build_txt(owner, ttl, &base64_values, text, split_text)?,
+                false,
+            )
         }
         RecordType::SRV => {
             let priority = required_u16(incoming, "priority")?;
@@ -3014,6 +3506,112 @@ fn build_record(
             let target = parse_dns_name(required_alt(incoming, &["target", "value"], "target")?)?;
             (
                 rr::srv(owner.clone(), ttl, priority, weight, port, target),
+                false,
+            )
+        }
+        RecordType::ANAME => {
+            let target = parse_dns_name(required_alt(incoming, &["aname", "value"], "aname")?)?;
+            (rr::aname(owner.clone(), ttl, target), false)
+        }
+        RecordType::CAA => {
+            let flags = parse_u8_field(incoming, "flags")?;
+            let tag = required(incoming, "tag")?.trim();
+            if tag.is_empty() || !tag.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                return Err(CompatError::error(format!("Invalid CAA tag: {tag:?}")));
+            }
+            let value = required(incoming, "value")?;
+            (
+                rr::caa(owner.clone(), ttl, flags, tag, value)
+                    .map_err(|error| CompatError::error(error.to_string()))?,
+                false,
+            )
+        }
+        RecordType::DS => {
+            let key_tag = required_u16(incoming, "keyTag")?;
+            let algorithm =
+                parse_u8_named(required(incoming, "algorithm")?, DS_ALGORITHMS, "algorithm")?;
+            let digest_type = parse_u8_named(
+                required(incoming, "digestType")?,
+                DS_DIGEST_TYPES,
+                "digestType",
+            )?;
+            let digest = parse_hex_field(
+                required_alt(incoming, &["digest", "value"], "digest")?,
+                "digest",
+            )?;
+            (
+                rr::ds(owner.clone(), ttl, key_tag, algorithm, digest_type, digest),
+                false,
+            )
+        }
+        RecordType::SSHFP => {
+            let algorithm = parse_u8_named(
+                required(incoming, "sshfpAlgorithm")?,
+                SSHFP_ALGORITHMS,
+                "sshfpAlgorithm",
+            )?;
+            let fingerprint_type = parse_u8_named(
+                required(incoming, "sshfpFingerprintType")?,
+                SSHFP_FINGERPRINT_TYPES,
+                "sshfpFingerprintType",
+            )?;
+            let fingerprint =
+                parse_hex_field(required(incoming, "sshfpFingerprint")?, "sshfpFingerprint")?;
+            (
+                rr::sshfp(owner.clone(), ttl, algorithm, fingerprint_type, fingerprint),
+                false,
+            )
+        }
+        RecordType::TLSA => {
+            let cert_usage = parse_u8_named(
+                required(incoming, "tlsaCertificateUsage")?,
+                TLSA_USAGES,
+                "tlsaCertificateUsage",
+            )?;
+            let selector = parse_u8_named(
+                required(incoming, "tlsaSelector")?,
+                TLSA_SELECTORS,
+                "tlsaSelector",
+            )?;
+            let matching = parse_u8_named(
+                required(incoming, "tlsaMatchingType")?,
+                TLSA_MATCHING_TYPES,
+                "tlsaMatchingType",
+            )?;
+            let data = parse_hex_field(
+                required(incoming, "tlsaCertificateAssociationData")?,
+                "tlsaCertificateAssociationData",
+            )?;
+            (
+                rr::tlsa(owner.clone(), ttl, cert_usage, selector, matching, data),
+                false,
+            )
+        }
+        RecordType::NAPTR => {
+            let order = required_u16(incoming, "naptrOrder")?;
+            let preference = required_u16(incoming, "naptrPreference")?;
+            let flags = incoming.get("naptrFlags").unwrap_or("");
+            let services = incoming.get("naptrServices").unwrap_or("");
+            let regexp = incoming.get("naptrRegexp").unwrap_or("");
+            let replacement = match incoming
+                .get("naptrReplacement")
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != ".")
+            {
+                Some(value) => parse_dns_name(value)?,
+                None => Name::root(),
+            };
+            (
+                rr::naptr(
+                    owner.clone(),
+                    ttl,
+                    order,
+                    preference,
+                    flags.as_bytes(),
+                    services.as_bytes(),
+                    regexp.as_bytes(),
+                    replacement,
+                ),
                 false,
             )
         }
@@ -3111,11 +3709,6 @@ fn records_add_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Com
     let (zone_name, _zone) = resolve_zone(state.control(), incoming, &domain)?;
     let zone_text = name_text(&zone_name);
     require_zone(&principal, &zone_text, Permissions::MODIFY)?;
-    if opt_bool(incoming, "ptr", false)? {
-        return Err(CompatError::error(
-            "ptr parameter is not supported by the compatibility API.",
-        ));
-    }
     let record_type = parse_record_type(required(incoming, "type")?)?;
     let ttl = match incoming.get("ttl") {
         Some(value) => parse_ttl_value(value)?,
@@ -3124,6 +3717,17 @@ fn records_add_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Com
     let overwrite = opt_bool(incoming, "overwrite", false)?;
     let (record, force_overwrite) =
         build_record(incoming, &domain, ttl, record_type, Some(incoming.client))?;
+    if opt_bool(incoming, "ptr", false)? {
+        let address = match &record.data {
+            RData::A(address) => Some(IpAddr::V4(address.0)),
+            RData::AAAA(address) => Some(IpAddr::V6(address.0)),
+            _ => None,
+        };
+        if let Some(address) = address {
+            let create_ptr_zone = opt_bool(incoming, "createPtrZone", false)?;
+            add_ptr_record(state, &principal, &domain, address, ttl, create_ptr_zone)?;
+        }
+    }
     let zones = state.control().zones();
     let existing = zones.records(&zone_name)?;
     if !overwrite {
@@ -3216,7 +3820,411 @@ fn records_delete_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, 
             "Cannot delete record: no such record exists.",
         ));
     }
+    // Deleting an A/AAAA record also removes a matching PTR record from the
+    // reverse zone, as upstream does.
+    let address = match &record.data {
+        RData::A(address) => Some(IpAddr::V4(address.0)),
+        RData::AAAA(address) => Some(IpAddr::V6(address.0)),
+        _ => None,
+    };
+    if let Some(address) = address
+        && let Ok(ptr_name) = reverse_fqdn(address, if address.is_ipv4() { 32 } else { 128 })
+        && let Some((reverse_zone, kind)) = zones.find_kind_zone(&ptr_name)
+        && matches!(kind, ZoneKind::Primary | ZoneKind::Forwarder { .. })
+    {
+        let reverse_name = reverse_zone.info().name;
+        if principal.can(
+            Section::Zones,
+            Permissions::DELETE,
+            Some(&name_text(&reverse_name)),
+        ) {
+            let ptr_records: Vec<Record> = zones
+                .records(&reverse_name)?
+                .into_iter()
+                .filter(|candidate| {
+                    candidate.name.canonical() == ptr_name.canonical()
+                        && matches!(&candidate.data, RData::PTR(target) if target.0.canonical() == domain.canonical())
+                })
+                .collect();
+            if !ptr_records.is_empty() {
+                zones.remove_records(&reverse_name, &ptr_records)?;
+            }
+        }
+    }
     Ok(json!({}))
+}
+
+// ---------------------------------------------------------------------------
+// Record update
+// ---------------------------------------------------------------------------
+
+fn pick<'a>(
+    incoming: &'a Incoming,
+    new_keys: &[&str],
+    old_keys: &[&str],
+    new: bool,
+) -> Option<&'a str> {
+    if new && let Some(value) = new_keys.iter().find_map(|key| incoming.get(key)) {
+        return Some(value);
+    }
+    old_keys.iter().find_map(|key| incoming.get(key))
+}
+
+fn pick_required<'a>(
+    incoming: &'a Incoming,
+    new_keys: &[&str],
+    old_keys: &[&str],
+    new: bool,
+    label: &str,
+) -> Result<&'a str, CompatError> {
+    pick(incoming, new_keys, old_keys, new)
+        .ok_or_else(|| CompatError::error(format!("Parameter '{label}' missing.")))
+}
+
+/// Build the old (when `new == false`) or new revision of a record for
+/// `/api/zones/records/update`.
+fn build_update_record(
+    incoming: &Incoming,
+    owner: &Name,
+    ttl: u32,
+    record_type: RecordType,
+    new: bool,
+) -> Result<Record, CompatError> {
+    let u16_field = |new_keys: &[&str], old_key: &str, label: &str| -> Result<u16, CompatError> {
+        let raw = pick_required(incoming, new_keys, &[old_key], new, label)?;
+        raw.trim()
+            .parse::<u16>()
+            .map_err(|_| CompatError::error(format!("Invalid value for '{label}': {raw}")))
+    };
+    let u8_field = |new_keys: &[&str], old_key: &str, label: &str| -> Result<u8, CompatError> {
+        let raw = pick_required(incoming, new_keys, &[old_key], new, label)?;
+        raw.trim()
+            .parse::<u8>()
+            .map_err(|_| CompatError::error(format!("Invalid value for '{label}': {raw}")))
+    };
+    let named_u8 = |new_keys: &[&str], old_key: &str, names: &[(&str, u8)], label: &str| {
+        let raw = pick_required(incoming, new_keys, &[old_key], new, label)?;
+        parse_u8_named(raw, names, label)
+    };
+    let record = match record_type {
+        RecordType::A => {
+            let value = pick_required(
+                incoming,
+                &["newIpAddress", "newValue"],
+                &["ipAddress", "value"],
+                new,
+                "ipAddress",
+            )?;
+            rr::a(owner.clone(), ttl, parse_ipv4(value, None)?)
+        }
+        RecordType::AAAA => {
+            let value = pick_required(
+                incoming,
+                &["newIpAddress", "newValue"],
+                &["ipAddress", "value"],
+                new,
+                "ipAddress",
+            )?;
+            rr::aaaa(owner.clone(), ttl, parse_ipv6(value, None)?)
+        }
+        RecordType::NS => {
+            let value = pick_required(
+                incoming,
+                &["newNameServer", "newValue"],
+                &["nameServer", "value"],
+                new,
+                "nameServer",
+            )?;
+            rr::ns(owner.clone(), ttl, parse_dns_name(value)?)
+        }
+        RecordType::CNAME => {
+            let value = pick_required(
+                incoming,
+                &["newCname", "newValue"],
+                &["cname", "value"],
+                new,
+                "cname",
+            )?;
+            let target = parse_dns_name(value)?;
+            if target.canonical() == owner.canonical() {
+                return Err(CompatError::error(
+                    "CNAME domain name cannot be same as that of the record name.",
+                ));
+            }
+            rr::cname(owner.clone(), ttl, target)
+        }
+        RecordType::PTR => {
+            let value = pick_required(
+                incoming,
+                &["newPtrName", "newValue"],
+                &["ptrName", "value"],
+                new,
+                "ptrName",
+            )?;
+            rr::ptr(owner.clone(), ttl, parse_dns_name(value)?)
+        }
+        RecordType::MX => {
+            let preference = u16_field(&["newPreference"], "preference", "preference")?;
+            let exchange = pick_required(
+                incoming,
+                &["newExchange", "newValue"],
+                &["exchange", "value"],
+                new,
+                "exchange",
+            )?;
+            rr::mx(owner.clone(), ttl, preference, parse_dns_name(exchange)?)
+        }
+        RecordType::TXT => {
+            if new {
+                let base64_values: Vec<&str> = incoming.all_values("newCharacterStringsBase64");
+                let text = alt(incoming, &["newText", "newValue"])
+                    .or_else(|| alt(incoming, &["text", "value"]));
+                let split = match incoming.get("newSplitText") {
+                    Some(value) => value.eq_ignore_ascii_case("true"),
+                    None => opt_bool(incoming, "splitText", false)?,
+                };
+                build_txt(owner, ttl, &base64_values, text, split)?
+            } else {
+                let base64_values = incoming.all_values("characterStringsBase64");
+                let text = alt(incoming, &["text", "value"]);
+                let split = opt_bool(incoming, "splitText", false)?;
+                build_txt(owner, ttl, &base64_values, text, split)?
+            }
+        }
+        RecordType::SRV => {
+            let priority = u16_field(&["newPriority"], "priority", "priority")?;
+            let weight = u16_field(&["newWeight"], "weight", "weight")?;
+            let port = u16_field(&["newPort"], "port", "port")?;
+            let target = pick_required(
+                incoming,
+                &["newTarget", "newValue"],
+                &["target", "value"],
+                new,
+                "target",
+            )?;
+            rr::srv(
+                owner.clone(),
+                ttl,
+                priority,
+                weight,
+                port,
+                parse_dns_name(target)?,
+            )
+        }
+        RecordType::ANAME => {
+            let value = pick_required(
+                incoming,
+                &["newAname", "newValue"],
+                &["aname", "value"],
+                new,
+                "aname",
+            )?;
+            rr::aname(owner.clone(), ttl, parse_dns_name(value)?)
+        }
+        RecordType::CAA => {
+            let flags = u8_field(&["newFlags"], "flags", "flags")?;
+            let tag = pick_required(incoming, &["newTag"], &["tag"], new, "tag")?;
+            let value = pick_required(incoming, &["newValue"], &["value"], new, "value")?;
+            rr::caa(owner.clone(), ttl, flags, tag.trim(), value)
+                .map_err(|error| CompatError::error(error.to_string()))?
+        }
+        RecordType::DS => {
+            let key_tag = u16_field(&["newKeyTag"], "keyTag", "keyTag")?;
+            let algorithm = named_u8(&["newAlgorithm"], "algorithm", DS_ALGORITHMS, "algorithm")?;
+            let digest_type = named_u8(
+                &["newDigestType"],
+                "digestType",
+                DS_DIGEST_TYPES,
+                "digestType",
+            )?;
+            let digest = pick_required(
+                incoming,
+                &["newDigest", "newValue"],
+                &["digest", "value"],
+                new,
+                "digest",
+            )?;
+            rr::ds(
+                owner.clone(),
+                ttl,
+                key_tag,
+                algorithm,
+                digest_type,
+                parse_hex_field(digest, "digest")?,
+            )
+        }
+        RecordType::SSHFP => {
+            let algorithm = named_u8(
+                &["newSshfpAlgorithm"],
+                "sshfpAlgorithm",
+                SSHFP_ALGORITHMS,
+                "sshfpAlgorithm",
+            )?;
+            let fingerprint_type = named_u8(
+                &["newSshfpFingerprintType"],
+                "sshfpFingerprintType",
+                SSHFP_FINGERPRINT_TYPES,
+                "sshfpFingerprintType",
+            )?;
+            let fingerprint = pick_required(
+                incoming,
+                &["newSshfpFingerprint"],
+                &["sshfpFingerprint"],
+                new,
+                "sshfpFingerprint",
+            )?;
+            rr::sshfp(
+                owner.clone(),
+                ttl,
+                algorithm,
+                fingerprint_type,
+                parse_hex_field(fingerprint, "sshfpFingerprint")?,
+            )
+        }
+        RecordType::TLSA => {
+            let usage = named_u8(
+                &["newTlsaCertificateUsage"],
+                "tlsaCertificateUsage",
+                TLSA_USAGES,
+                "tlsaCertificateUsage",
+            )?;
+            let selector = named_u8(
+                &["newTlsaSelector"],
+                "tlsaSelector",
+                TLSA_SELECTORS,
+                "tlsaSelector",
+            )?;
+            let matching = named_u8(
+                &["newTlsaMatchingType"],
+                "tlsaMatchingType",
+                TLSA_MATCHING_TYPES,
+                "tlsaMatchingType",
+            )?;
+            let data = pick_required(
+                incoming,
+                &["newTlsaCertificateAssociationData"],
+                &["tlsaCertificateAssociationData"],
+                new,
+                "tlsaCertificateAssociationData",
+            )?;
+            rr::tlsa(
+                owner.clone(),
+                ttl,
+                usage,
+                selector,
+                matching,
+                parse_hex_field(data, "tlsaCertificateAssociationData")?,
+            )
+        }
+        RecordType::NAPTR => {
+            let order = u16_field(&["naptrNewOrder"], "naptrOrder", "naptrOrder")?;
+            let preference = u16_field(
+                &["naptrNewPreference"],
+                "naptrPreference",
+                "naptrPreference",
+            )?;
+            let flags = pick(incoming, &["naptrNewFlags"], &["naptrFlags"], new).unwrap_or("");
+            let services =
+                pick(incoming, &["naptrNewServices"], &["naptrServices"], new).unwrap_or("");
+            let regexp = pick(incoming, &["naptrNewRegexp"], &["naptrRegexp"], new).unwrap_or("");
+            let replacement = pick(
+                incoming,
+                &["naptrNewReplacement"],
+                &["naptrReplacement"],
+                new,
+            )
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != ".");
+            let replacement = match replacement {
+                Some(value) => parse_dns_name(value)?,
+                None => Name::root(),
+            };
+            rr::naptr(
+                owner.clone(),
+                ttl,
+                order,
+                preference,
+                flags.as_bytes(),
+                services.as_bytes(),
+                regexp.as_bytes(),
+                replacement,
+            )
+        }
+        other => {
+            return Err(CompatError::error(format!(
+                "Record type '{}' is not supported by the compatibility API.",
+                record_type_mnemonic(other)
+            )));
+        }
+    };
+    Ok(record)
+}
+
+async fn records_update(State(state): State<ApiState>, request: Request) -> Response {
+    let incoming = match parse_incoming(&state, request).await {
+        Ok(incoming) => incoming,
+        Err(response) => return response,
+    };
+    match records_update_inner(&state, &incoming) {
+        Ok(value) => wrapped_ok(&state, value),
+        Err(error) => compat_error_response(&state, error),
+    }
+}
+
+fn records_update_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    let domain = parse_dns_name(required(incoming, "domain")?)?;
+    let (zone_name, _zone) = resolve_zone(state.control(), incoming, &domain)?;
+    let zone_text = name_text(&zone_name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let new_domain = match incoming
+        .get("newDomain")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => parse_dns_name(value)?,
+        None => domain.clone(),
+    };
+    if !new_domain.is_subdomain_of(&zone_name) {
+        return Err(CompatError::error(
+            "New domain name must be in the same zone.",
+        ));
+    }
+    let record_type = parse_record_type(required(incoming, "type")?)?;
+    let ttl = match incoming.get("ttl") {
+        Some(value) => parse_ttl_value(value)?,
+        None => state.control().config().zones.default_ttl,
+    };
+    let old_record = build_update_record(incoming, &domain, 0, record_type, false)?;
+    let new_record = build_update_record(incoming, &new_domain, ttl, record_type, true)?;
+    let zones = state.control().zones();
+    let existing = zones.records(&zone_name)?;
+    let found = existing.iter().any(|candidate| {
+        candidate.name.canonical() == domain.canonical()
+            && candidate.record_type() == record_type
+            && candidate.data == old_record.data
+    });
+    if !found {
+        return Err(CompatError::error(
+            "Cannot update record: no such record exists.",
+        ));
+    }
+    zones.remove_records(&zone_name, std::slice::from_ref(&old_record))?;
+    let matching: Vec<Record> = existing
+        .iter()
+        .filter(|candidate| {
+            candidate.name.canonical() == new_domain.canonical()
+                && candidate.record_type() == record_type
+                && candidate.data != old_record.data
+        })
+        .cloned()
+        .collect();
+    if record_type == RecordType::CNAME && !matching.is_empty() {
+        zones.remove_records(&zone_name, &matching)?;
+    }
+    zones.add_records(&zone_name, std::slice::from_ref(&new_record))?;
+    Ok(json!({ "updatedRecord": record_json(&new_record) }))
 }
 
 // ---------------------------------------------------------------------------
@@ -3849,6 +4857,480 @@ fn zone_options_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value
 
 async fn zone_options_set(State(state): State<ApiState>, request: Request) -> Response {
     compat_json(state, request, zone_options_set_inner).await
+}
+
+fn zones_import_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    require_global(&principal, Section::Zones, Permissions::MODIFY)?;
+    let zone_raw = alt(incoming, &["zone", "domain"])
+        .ok_or_else(|| CompatError::error("Parameter 'zone' missing."))?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let zone_file = incoming
+        .body_text
+        .clone()
+        .or_else(|| incoming.get("records").map(str::to_owned))
+        .ok_or_else(|| CompatError::error("The zone file to import is missing."))?;
+    let records = tdns_core::zone::parse_records(&name, &zone_file)?;
+    let overwrite = opt_bool(incoming, "overwrite", true)?;
+    let overwrite_zone = opt_bool(incoming, "overwriteZone", false)?;
+    let overwrite_soa_serial = opt_bool(incoming, "overwriteSoaSerial", false)?;
+    zones.import_records(
+        &name,
+        &records,
+        overwrite,
+        overwrite_zone,
+        overwrite_soa_serial,
+    )?;
+    Ok(json!({}))
+}
+
+async fn zones_import(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, zones_import_inner).await
+}
+
+fn zones_clone_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    require_global(&principal, Section::Zones, Permissions::MODIFY)?;
+    let zone_raw = required(incoming, "zone")?;
+    let source_raw = required(incoming, "sourceZone")?;
+    let target = parse_dns_name(zone_raw)?;
+    let source = parse_dns_name(source_raw)?;
+    let source_text = name_text(&source);
+    let target_text = name_text(&target);
+    if state.control().zones().find_zone(&source).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {source_text}"
+        )));
+    }
+    require_zone(&principal, &source_text, Permissions::VIEW)?;
+    require_zone(&principal, &target_text, Permissions::MODIFY)?;
+    state.control().zones().clone_zone(&source, &target)?;
+    state.control().trigger_zone_refresh(&target);
+    Ok(json!({}))
+}
+
+async fn zones_clone(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, zones_clone_inner).await
+}
+
+fn zones_convert_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    require_global(&principal, Section::Zones, Permissions::DELETE)?;
+    let zone_raw = alt(incoming, &["zone", "domain"])
+        .ok_or_else(|| CompatError::error("Parameter 'zone' missing."))?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    if state.control().zones().find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    require_zone(&principal, &zone_text, Permissions::DELETE)?;
+    let kind = parse_zone_kind(state, incoming)?;
+    state.control().zones().convert(&name, kind, true)?;
+    state.control().trigger_zone_refresh(&name);
+    Ok(json!({}))
+}
+
+async fn zones_convert(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, zones_convert_inner).await
+}
+
+// ---------------------------------------------------------------------------
+// DNSSEC management
+// ---------------------------------------------------------------------------
+
+fn dnssec_status_name(status: &tdns_core::dnssec::DnssecStatus) -> &'static str {
+    if status.status == "unsigned" {
+        "Unsigned"
+    } else if status.nsec3.is_some() {
+        "SignedWithNSEC3"
+    } else {
+        "SignedWithNSEC"
+    }
+}
+
+fn algorithm_api_name(algorithm: DnssecAlgorithm) -> &'static str {
+    match algorithm {
+        DnssecAlgorithm::Ed25519 => "ED25519",
+        DnssecAlgorithm::EcdsaP256 => "ECDSAP256SHA256",
+        DnssecAlgorithm::EcdsaP384 => "ECDSAP384SHA384",
+        DnssecAlgorithm::RsaSha256 => "RSASHA256",
+    }
+}
+
+fn parse_sign_algorithm(incoming: &Incoming) -> Result<DnssecAlgorithm, CompatError> {
+    let raw = required(incoming, "algorithm")?.trim();
+    if let Some(algorithm) = DnssecAlgorithm::parse(raw) {
+        return Ok(algorithm);
+    }
+    let upper = raw.to_ascii_uppercase();
+    let curve = incoming
+        .get("curve")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    match upper.as_str() {
+        "EDDSA" => match curve.as_str() {
+            "ED25519" => Ok(DnssecAlgorithm::Ed25519),
+            other => Err(CompatError::error(format!(
+                "EdDSA curve is not supported: {other}"
+            ))),
+        },
+        "ECDSA" => match curve.as_str() {
+            "P256" => Ok(DnssecAlgorithm::EcdsaP256),
+            "P384" => Ok(DnssecAlgorithm::EcdsaP384),
+            other => Err(CompatError::error(format!(
+                "ECDSA curve is not supported: {other}"
+            ))),
+        },
+        "RSA" => {
+            let hash = incoming
+                .get("hashAlgorithm")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            match hash.as_str() {
+                "SHA256" => Ok(DnssecAlgorithm::RsaSha256),
+                other => Err(CompatError::error(format!(
+                    "RSA hash algorithm is not supported: {other}"
+                ))),
+            }
+        }
+        other => Err(CompatError::error(format!(
+            "Algorithm is not supported: {other}"
+        ))),
+    }
+}
+
+fn parse_nsec3_params(incoming: &Incoming) -> Result<Nsec3Params, CompatError> {
+    let iterations = match incoming.get("iterations") {
+        Some(value) => value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| CompatError::error("Invalid value for 'iterations'."))?,
+        None => 0,
+    };
+    let salt_length = match incoming.get("saltLength") {
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| CompatError::error("Invalid value for 'saltLength'."))?,
+        None => 0,
+    };
+    Nsec3Params::random(iterations, salt_length, false)
+        .map_err(|error| CompatError::error(error.to_string()))
+}
+
+fn dnssec_sign_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let algorithm = parse_sign_algorithm(incoming)?;
+    let nx_proof = incoming
+        .get("nxProof")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("NSEC");
+    let proof = match nx_proof.to_ascii_uppercase().as_str() {
+        "NSEC" => None,
+        "NSEC3" => Some(parse_nsec3_params(incoming)?),
+        other => {
+            return Err(CompatError::error(format!(
+                "Non-existence proof type is not supported: {other}"
+            )));
+        }
+    };
+    zones.sign_zone_with_proof(&name, algorithm, proof)?;
+    Ok(json!({}))
+}
+
+async fn dnssec_sign(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_sign_inner).await
+}
+
+fn dnssec_unsign_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    zones.unsigned_zone(&name)?;
+    Ok(json!({}))
+}
+
+async fn dnssec_unsign(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_unsign_inner).await
+}
+
+fn dnssec_view_ds_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::VIEW)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let status = zones.dnssec_status(&name)?;
+    if status.status == "unsigned" {
+        return Err(CompatError::error("The zone must be signed with DNSSEC."));
+    }
+    let ds_records = zones.dnssec_ds_records(&name)?;
+    let disabled = zones.zone_meta(&name).is_some_and(|meta| meta.disabled);
+    let ds_json: Vec<Value> = ds_records
+        .iter()
+        .map(|record| {
+            json!({
+                "keyTag": record.key_tag,
+                "dnsKeyState": "Active",
+                "algorithm": record.algorithm,
+                "algorithmNumber": record.algorithm_number,
+                "publicKey": record.public_key,
+                "digests": record.digests.iter().map(|digest| json!({
+                    "digestType": digest.digest_type,
+                    "digestTypeNumber": digest.digest_type_number,
+                    "digest": digest.digest,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "name": zone_text,
+        "type": "Primary",
+        "internal": false,
+        "disabled": disabled,
+        "dnssecStatus": dnssec_status_name(&status),
+        "dsRecords": ds_json,
+    }))
+}
+
+async fn dnssec_view_ds(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_view_ds_inner).await
+}
+
+fn dnssec_properties_get_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::VIEW)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let status = zones.dnssec_status(&name)?;
+    let disabled = zones.zone_meta(&name).is_some_and(|meta| meta.disabled);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let mut keys: Vec<Value> = Vec::new();
+    if let Some(algorithm) = status.algorithm {
+        let algorithm_name = algorithm_api_name(algorithm);
+        if let Some(key_tag) = status.ksk_keytag {
+            keys.push(json!({
+                "keyTag": key_tag,
+                "keyType": "KeySigningKey",
+                "algorithm": algorithm_name,
+                "state": "Active",
+                "stateChangedOn": iso_utc(now),
+                "stateReadyBy": iso_utc(now),
+                "isRetiring": false,
+                "rolloverDays": 0,
+            }));
+        }
+        if let Some(zsk_keytag) = status.zsk_keytag {
+            match &status.rollover {
+                Some(rollover) if rollover.phase == "signing" => {
+                    keys.push(json!({
+                        "keyTag": zsk_keytag,
+                        "keyType": "ZoneSigningKey",
+                        "algorithm": algorithm_name,
+                        "state": "Retiring",
+                        "stateChangedOn": iso_utc(rollover.started_unix),
+                        "isRetiring": true,
+                        "rolloverDays": 0,
+                    }));
+                    keys.push(json!({
+                        "keyTag": rollover.new_zsk_keytag,
+                        "keyType": "ZoneSigningKey",
+                        "algorithm": algorithm_name,
+                        "state": "Active",
+                        "stateChangedOn": iso_utc(rollover.started_unix),
+                        "isRetiring": false,
+                        "rolloverDays": 0,
+                    }));
+                }
+                Some(rollover) => {
+                    keys.push(json!({
+                        "keyTag": zsk_keytag,
+                        "keyType": "ZoneSigningKey",
+                        "algorithm": algorithm_name,
+                        "state": "Active",
+                        "stateChangedOn": iso_utc(now),
+                        "isRetiring": false,
+                        "rolloverDays": 0,
+                    }));
+                    keys.push(json!({
+                        "keyTag": rollover.new_zsk_keytag,
+                        "keyType": "ZoneSigningKey",
+                        "algorithm": algorithm_name,
+                        "state": "Published",
+                        "stateChangedOn": iso_utc(rollover.started_unix),
+                        "isRetiring": false,
+                        "rolloverDays": 0,
+                    }));
+                }
+                None => keys.push(json!({
+                    "keyTag": zsk_keytag,
+                    "keyType": "ZoneSigningKey",
+                    "algorithm": algorithm_name,
+                    "state": "Active",
+                    "stateChangedOn": iso_utc(now),
+                    "isRetiring": false,
+                    "rolloverDays": 0,
+                })),
+            }
+        }
+    }
+    Ok(json!({
+        "name": zone_text,
+        "type": "Primary",
+        "internal": false,
+        "disabled": disabled,
+        "dnssecStatus": dnssec_status_name(&status),
+        "dnsKeyTtl": DNSKEY_TTL,
+        "dnssecPrivateKeys": if status.status == "unsigned" { Value::Null } else { json!(keys) },
+    }))
+}
+
+async fn dnssec_properties_get(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_properties_get_inner).await
+}
+
+fn dnssec_convert_to_nsec_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let status = zones.dnssec_status(&name)?;
+    let Some(algorithm) = status.algorithm else {
+        return Err(CompatError::error("The zone must be signed with DNSSEC."));
+    };
+    zones.sign_zone_with_proof(&name, algorithm, None)?;
+    Ok(json!({}))
+}
+
+async fn dnssec_convert_to_nsec(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_convert_to_nsec_inner).await
+}
+
+fn dnssec_convert_to_nsec3_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let status = zones.dnssec_status(&name)?;
+    let Some(algorithm) = status.algorithm else {
+        return Err(CompatError::error("The zone must be signed with DNSSEC."));
+    };
+    let params = parse_nsec3_params(incoming)?;
+    zones.sign_zone_with_proof(&name, algorithm, Some(params))?;
+    Ok(json!({}))
+}
+
+async fn dnssec_convert_to_nsec3(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_convert_to_nsec3_inner).await
+}
+
+fn dnssec_update_nsec3_params_inner(
+    state: &ApiState,
+    incoming: &Incoming,
+) -> Result<Value, CompatError> {
+    let principal = authenticate(state, incoming)?;
+    ensure_writable(state)?;
+    let zone_raw = required(incoming, "zone")?;
+    let name = parse_dns_name(zone_raw)?.canonical();
+    let zone_text = name_text(&name);
+    require_zone(&principal, &zone_text, Permissions::MODIFY)?;
+    let zones = state.control().zones();
+    if zones.find_zone(&name).is_none() {
+        return Err(CompatError::error(format!(
+            "No such zone was found: {zone_text}"
+        )));
+    }
+    let status = zones.dnssec_status(&name)?;
+    let Some(algorithm) = status.algorithm else {
+        return Err(CompatError::error("The zone must be signed with DNSSEC."));
+    };
+    if status.nsec3.is_none() {
+        return Err(CompatError::error("The zone must be signed with NSEC3."));
+    }
+    let params = parse_nsec3_params(incoming)?;
+    zones.sign_zone_with_proof(&name, algorithm, Some(params))?;
+    Ok(json!({}))
+}
+
+async fn dnssec_update_nsec3_params(State(state): State<ApiState>, request: Request) -> Response {
+    compat_json(state, request, dnssec_update_nsec3_params_inner).await
 }
 
 #[cfg(test)]

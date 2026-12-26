@@ -102,6 +102,139 @@ pub fn srv(name: Name, ttl: u32, priority: u16, weight: u16, port: u16, target: 
     )
 }
 
+/// Build a TXT record from raw character-strings (each at most 255 bytes).
+pub fn txt_chunks(name: Name, ttl: u32, chunks: Vec<Vec<u8>>) -> crate::Result<Record> {
+    let chunks = chunks.into_iter().map(Vec::into_boxed_slice);
+    let txt = hickory_proto::rr::rdata::TXT::try_new(chunks)
+        .map_err(|error| crate::ProtoError::InvalidRequest(format!("invalid TXT data: {error}")))?;
+    Ok(rr(name, ttl, RData::TXT(txt)))
+}
+
+/// Build an ANAME record.
+pub fn aname(name: Name, ttl: u32, target: Name) -> Record {
+    rr(
+        name,
+        ttl,
+        RData::ANAME(hickory_proto::rr::rdata::ANAME(target)),
+    )
+}
+
+/// Build a CAA record.
+///
+/// hickory's CAA struct is non-exhaustive without a generic constructor, so
+/// the record is built by parsing its presentation format.
+pub fn caa(name: Name, ttl: u32, flags: u8, tag: &str, value: &str) -> crate::Result<Record> {
+    use crate::name::NameExt;
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let origin = name.canonical();
+    let text = format!("$ORIGIN {origin}\n{name} {ttl} IN CAA {flags} {tag} \"{escaped}\"\n");
+    let (_, record_map) = hickory_proto::serialize::txt::Parser::new(&text, None, Some(origin))
+        .parse()
+        .map_err(|error| {
+            crate::ProtoError::InvalidRequest(format!("invalid CAA record: {error}"))
+        })?;
+    let mut records = Vec::new();
+    for set in record_map.into_values() {
+        for record in set.records_without_rrsigs() {
+            records.push(record.clone());
+        }
+    }
+    records
+        .into_iter()
+        .next()
+        .ok_or_else(|| crate::ProtoError::InvalidRequest("invalid CAA record".to_owned()))
+}
+
+/// Build a DS record.
+pub fn ds(
+    name: Name,
+    ttl: u32,
+    key_tag: u16,
+    algorithm: u8,
+    digest_type: u8,
+    digest: Vec<u8>,
+) -> Record {
+    use hickory_proto::dnssec::{Algorithm, DigestType, rdata::DS};
+    rr(
+        name,
+        ttl,
+        RData::DNSSEC(crate::dns::DNSSECRData::DS(DS::new(
+            key_tag,
+            Algorithm::from_u8(algorithm),
+            DigestType::from(digest_type),
+            digest,
+        ))),
+    )
+}
+
+/// Build an SSHFP record.
+pub fn sshfp(
+    name: Name,
+    ttl: u32,
+    algorithm: u8,
+    fingerprint_type: u8,
+    fingerprint: Vec<u8>,
+) -> Record {
+    use hickory_proto::rr::rdata::sshfp::{Algorithm, FingerprintType};
+    rr(
+        name,
+        ttl,
+        RData::SSHFP(hickory_proto::rr::rdata::SSHFP::new(
+            Algorithm::from(algorithm),
+            FingerprintType::from(fingerprint_type),
+            fingerprint,
+        )),
+    )
+}
+
+/// Build a TLSA record.
+pub fn tlsa(
+    name: Name,
+    ttl: u32,
+    cert_usage: u8,
+    selector: u8,
+    matching: u8,
+    data: Vec<u8>,
+) -> Record {
+    use hickory_proto::rr::rdata::tlsa::{CertUsage, Matching, Selector};
+    rr(
+        name,
+        ttl,
+        RData::TLSA(hickory_proto::rr::rdata::TLSA::new(
+            CertUsage::from(cert_usage),
+            Selector::from(selector),
+            Matching::from(matching),
+            data,
+        )),
+    )
+}
+
+/// Build a NAPTR record.
+#[allow(clippy::too_many_arguments)]
+pub fn naptr(
+    name: Name,
+    ttl: u32,
+    order: u16,
+    preference: u16,
+    flags: &[u8],
+    services: &[u8],
+    regexp: &[u8],
+    replacement: Name,
+) -> Record {
+    rr(
+        name,
+        ttl,
+        RData::NAPTR(hickory_proto::rr::rdata::NAPTR::new(
+            order,
+            preference,
+            flags.into(),
+            services.into(),
+            regexp.into(),
+            replacement,
+        )),
+    )
+}
+
 /// Build a SOA record.
 #[allow(clippy::too_many_arguments)]
 pub fn soa(

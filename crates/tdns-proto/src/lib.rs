@@ -15,9 +15,11 @@ pub use error::{ProtoError, Result};
 
 /// Re-exported hickory types used throughout the workspace.
 pub mod dns {
+    pub use hickory_proto::dnssec::rdata::DNSSECRData;
     pub use hickory_proto::op::{
         Edns, Header, Message, MessageType, Metadata, OpCode, Query, ResponseCode,
     };
+    pub use hickory_proto::rr::rdata::{ANAME, CAA, NAPTR, SSHFP, TLSA};
     pub use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 }
 

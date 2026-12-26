@@ -1181,9 +1181,20 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/zones/options/get` | `zone`; returns the zone type, `dnssecStatus` (primary/secondary), `disabled`, `notify`, catalog flags, `xfrTsigKeys`, `updateAcl`, `updateTsigKeys`, `tsigKeyNames` and the type-specific fields (secondary `primaryNameServerAddresses`/`primaryZoneTransferTsigKeyName`, forwarder `forwarderTargets`). Works for disabled zones via their sidecar. Requires Zones VIEW (zone-aware). |
 | `/api/zones/options/set` | `zone` (or `domain`), `disabled`, `notify`; only these options are accepted (unknown parameters are rejected). Requires Zones MODIFY. |
 | `/api/zones/export` | `zone`; returns the zone file as a plain-text attachment. |
+| `/api/zones/import` | `zone`; zone file text in the `records` parameter or as a `text/plain` request body; `overwrite` (default true), `overwriteZone` (default false), `overwriteSoaSerial` (default false). Imports into an existing zone. Requires Zones MODIFY. |
+| `/api/zones/clone` | `zone` (new zone) and `sourceZone`; copies the source records with in-zone owner names and targets re-rooted to the new zone. Requires Zones MODIFY plus source zone VIEW. |
+| `/api/zones/convert` | `zone` and the same type parameters as `/api/zones/create`; keeps records when converting to Primary, discards them when converting away from Primary. Requires Zones DELETE. |
+| `/api/zones/dnssec/sign` | `zone`, `algorithm` (`RSA`, `ECDSA`, `EDDSA` with `hashAlgorithm`/`curve`, or a direct algorithm name); `nxProof` = `NSEC` (default) or `NSEC3` with `iterations` and `saltLength`. |
+| `/api/zones/dnssec/unsign` | `zone`; removes the DNSSEC keys and signatures. |
+| `/api/zones/dnssec/viewDS` | `zone`; returns `dnssecStatus` and `dsRecords` (`keyTag`, `dnsKeyState`, `algorithm`, `publicKey`, `digests` with SHA256/SHA384). |
+| `/api/zones/dnssec/properties/get` | `zone`; returns `dnssecStatus`, `dnsKeyTtl` and `dnssecPrivateKeys` (KSK/ZSK `keyTag`, `keyType`, `algorithm`, `state`, `stateChangedOn`, `isRetiring`, `rolloverDays`). |
+| `/api/zones/dnssec/properties/convertToNSEC` | `zone`; re-signs a signed zone with NSEC. |
+| `/api/zones/dnssec/properties/convertToNSEC3` | `zone`, `iterations`, `saltLength`; re-signs a signed zone with NSEC3. |
+| `/api/zones/dnssec/properties/updateNSEC3Params` | `zone`, `iterations`, `saltLength`; NSEC3-signed zones only. |
 | `/api/zones/records/get` | `domain` (required), `zone` (optional), `listZone` (boolean). |
-| `/api/zones/records/add` | `domain` and `type` (required); `ttl` as plain seconds or suffixed (`5m`, `1h30m`, ...); `overwrite` (boolean). Types: `A`, `AAAA`, `NS`, `CNAME`, `PTR`, `MX`, `TXT`, `SRV` and APP records via `appName`/`classPath`/`recordData`. `A`/`AAAA` accept `request-ip-address`. The `ptr` parameter and TXT `characterStringsBase64`/`splitText` are not supported. |
-| `/api/zones/records/delete` | `domain` and `type`; for `CNAME` and APP types the whole RRset is deleted, otherwise the specific rdata must be supplied. |
+| `/api/zones/records/add` | `domain` and `type` (required); `ttl` as plain seconds or suffixed (`5m`, `1h30m`, ...); `overwrite` (boolean). Types: `A`, `AAAA`, `ANAME`, `NS`, `CNAME`, `PTR`, `MX`, `TXT`, `SRV`, `CAA`, `DS`, `SSHFP`, `TLSA`, `NAPTR` and APP records via `appName`/`classPath`/`recordData`. `A`/`AAAA` accept `request-ip-address`; `ptr=true` adds a PTR record in the matching reverse zone (and `createPtrZone=true` creates a /24 or /64 reverse zone when missing; deleting the address record removes the PTR). `TXT` accepts `characterStringsBase64` (repeatable or comma-separated) and `splitText`. |
+| `/api/zones/records/update` | `domain`, `type`, the old record rdata, `ttl` and the new rdata (`newIpAddress`, `newValue`, `newText`, ...) plus optional `newDomain` within the same zone; returns `{updatedRecord}`. |
+| `/api/zones/records/delete` | `domain` and `type`; for `CNAME` and APP types the whole RRset is deleted, otherwise the specific rdata must be supplied. Deleting `A`/`AAAA` also removes a matching PTR record from the reverse zone. |
 | `/api/apps/list` | Lists apps. |
 | `/api/apps/config/get` | `name`. |
 | `/api/apps/config/set` | `name`, `config`. |
@@ -1205,11 +1216,9 @@ dual-mode. Everything else uses the native API documented above.
 - Upstream Technitium exposes roughly 139 API endpoints; the compatibility routes above and the
   dual-mode `/api/status` are implemented; anything else falls through to the JSON `404` response.
 - Not implemented: compatibility routes for DHCP, admin/user/group management (`createToken`
-  equivalents, user/group CRUD, sessions), DNSSEC management, zone import/clone/convert and other
-  per-zone options, per-zone stats breakdowns (`getZoneStats`, `getZoneTopStats`), other record
-  types (`CAA`, `DS`, ...), TXT `characterStringsBase64`/`splitText`, the `ptr` parameter, and
-  IP-subnet reverse zones. Equivalent functionality exists on the native `/api/*` routes used by
-  the console.
+  equivalents, user/group CRUD, sessions), other per-zone options, per-zone stats breakdowns
+  (`getZoneStats`, `getZoneTopStats`), and IP-subnet reverse zones. Equivalent functionality
+  exists on the native `/api/*` routes used by the console.
 - Manual allow/block overrides and the temporary blocking disable are runtime-only and are not
   persisted across restarts.
 - `/api/logs/query` serves the last 1000 queries kept in memory (newest first); `answer` is empty,
