@@ -2358,6 +2358,62 @@ impl ZoneStore {
         infos
     }
 
+    /// Every zone on disk, including disabled zones that are not loaded.
+    ///
+    /// Disabled zones are read from their zone file and metadata sidecar so
+    /// management pages can still list, enable or delete them.
+    pub fn list_all(&self) -> Vec<ZoneInfo> {
+        let mut infos = self.list();
+        let mut seen: HashSet<Name> = infos.iter().map(|info| info.name.canonical()).collect();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return infos;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("zone"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(Some(meta)) = read_zone_meta(&path) else {
+                continue;
+            };
+            if !meta.disabled {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let info = match Zone::from_text(
+                None,
+                &text,
+                Some(path.clone()),
+                path.clone(),
+                meta.clone(),
+            ) {
+                Ok(zone) => zone.info(),
+                Err(_) => {
+                    let Some(origin) = zone_file_origin(&text) else {
+                        continue;
+                    };
+                    ZoneInfo {
+                        name: origin,
+                        kind: meta.kind,
+                        record_count: 0,
+                        serial: 0,
+                        file: path,
+                        dnssec_status: "disabled".into(),
+                    }
+                }
+            };
+            if seen.insert(info.name.canonical()) {
+                infos.push(info);
+            }
+        }
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        infos
+    }
+
     pub fn find_zone(&self, name: &Name) -> Option<Arc<Zone>> {
         let name = name.canonical();
         self.zones.read().ok()?.get(&name).cloned()
@@ -3234,6 +3290,15 @@ fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Origin recorded in a zone file, used when a disabled zone cannot be parsed.
+fn zone_file_origin(text: &str) -> Option<Name> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("$ORIGIN")?;
+        let token = rest.split_whitespace().next()?;
+        Name::from_ascii(token).ok()
+    })
+}
+
 fn zone_file_name(origin: &Name) -> String {
     let ascii = origin.to_ascii().to_ascii_lowercase();
     let digest = hex::encode(Sha256::digest(ascii.as_bytes()));
@@ -3716,6 +3781,10 @@ ns1.sub IN A 192.0.2.40
         // Disabling removes it from service immediately.
         store.set_disabled(&origin, true).unwrap();
         assert!(store.find_zone(&origin).is_none());
+        let all = store.list_all();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, origin);
+        assert_eq!(all[0].record_count, 3);
         assert!(
             store
                 .query(&name("www.example.com."), RecordType::A, false)

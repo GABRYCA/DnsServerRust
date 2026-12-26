@@ -319,6 +319,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Console fixes found in dashboard testing: disabled zones now appear in the
+  Zones list (`ZoneStore::list_all`, used by compat `/api/zones/list`) so they
+  can be re-enabled or deleted from the console; the status message now clears
+  on sign-out, sign-in and tab change instead of showing stale text such as
+  "Session expired" after login; built-in groups no longer show an empty
+  action menu or a Delete Group entry; deleting a user refreshes the group
+  membership display. Light/dark theme contrast fixes: buttons, alerts,
+  table hover and rules, menus, tooltips and chart axes, labels and points
+  now use theme tokens instead of fixed dark colors; stat tiles use opaque
+  high-contrast colors in both themes; the theme toggle redraws chart
+  legends and colors.
 - `cargo deny check` passes again: the workspace crates are marked `publish = false`
   (inherited through `[workspace.package]`) and `allow-wildcard-paths = true` lets the
   internal path dependencies through the wildcard check, and RUSTSEC-2023-0071

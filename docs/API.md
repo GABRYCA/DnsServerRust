@@ -1172,7 +1172,7 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/blocked/export` | Returns manual block overrides as a plain-text list, one domain per line. Requires Blocked VIEW. |
 | `/api/cache/list` | Optional `domain` filter (suffix match). Returns `{domain, zones, records: [{name, type, class, ttl, stale, dnssecOk, security, records: [...]}]}`. Requires Cache VIEW. |
 | `/api/cache/delete` | `domain`; deletes cached entries at and below `domain` (empty `domain` flushes everything) and returns `{deleted}`. Requires Cache DELETE. |
-| `/api/zones/list` | `filterName`, `filterType`, `pageNumber`, `zonesPerPage`. |
+| `/api/zones/list` | `filterName`, `filterType`, `pageNumber`, `zonesPerPage`. Includes disabled zones, marked `"disabled": true`. |
 | `/api/zones/create` | `zone` (or `domain`), `type` = `Primary` (default), `Secondary`, `Stub` or `Forwarder`; `primaryNameServerAddresses` for Secondary/Stub; `zoneTransferProtocol` must be `Tcp` if present; `tsigKeyName` (Secondary only, must exist); `forwarder` and `protocol` = `Udp`, `Tcp`, `Tls` or `Https` for Forwarder zones. A literal IPv4/IPv6 `zone` is converted to its reverse zone; IP subnet notation is rejected. |
 | `/api/zones/delete` | `zone` (or `domain`), or a comma-separated bulk `zones` list returning `{deleted, failed}`. |
 | `/api/zones/enable` | `zone` (or `domain`). |

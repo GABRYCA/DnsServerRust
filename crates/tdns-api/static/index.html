@@ -19,6 +19,25 @@
     --ok: #57c98b;
     --warn: #e5b567;
     --danger: #e5646e;
+    --control-bg: #0b0f14;
+    --button-bg: #1a2330;
+    --button-hover: #202b3a;
+    --button-border-hover: #35455a;
+    --danger-border: #4a2a30;
+    --danger-hover-bg: #2a171b;
+    --accent-ink: #06121d;
+    --menu-bg: #161d26;
+    --tooltip-bg: rgba(10, 14, 19, .96);
+    --toast-bg: #111820;
+    --heading-bg: rgba(255, 255, 255, .02);
+    --hover-bg: rgba(255, 255, 255, .04);
+    --chip-hover: rgba(255, 255, 255, .07);
+    --row-hover: rgba(255, 255, 255, .03);
+    --table-line: rgba(35, 44, 56, .55);
+    --alert-success-text: #9be7be;
+    --alert-error-text: #ffb7bd;
+    --alert-warning-text: #f3d29a;
+    --alert-info-text: #b9dcf7;
     --radius: 10px;
   }
   * { box-sizing: border-box; }
@@ -58,7 +77,7 @@
   label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   input:not([type="radio"]):not([type="checkbox"]), select, textarea {
     width: 100%;
-    background: #0b0f14;
+    background: var(--control-bg);
     border: 1px solid var(--border);
     border-radius: 8px;
     color: var(--text);
@@ -69,7 +88,7 @@
   select { padding: 8px 9px; }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
   button {
-    background: #1a2330;
+    background: var(--button-bg);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -78,13 +97,13 @@
     cursor: pointer;
     white-space: nowrap;
   }
-  button:hover { border-color: #35455a; background: #202b3a; }
+  button:hover { border-color: var(--button-border-hover); background: var(--button-hover); }
   button:disabled { opacity: .6; cursor: progress; }
   button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #06121d; font-weight: 600; }
-  button.primary:hover { filter: brightness(1.08); }
-  button.danger { color: var(--danger); border-color: #4a2a30; }
-  button.danger:hover { background: #2a171b; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); background: var(--accent); }
+  button.danger { color: var(--danger); border-color: var(--danger-border); }
+  button.danger:hover { background: var(--danger-hover-bg); }
   button.ghost { background: transparent; }
   button.btn-small { font-size: 12px; padding: 4px 12px; border-radius: 6px; }
   a { color: var(--accent); }
@@ -107,7 +126,7 @@
   .record-list li {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12.5px;
-    background: #0b0f14;
+    background: var(--control-bg);
     border: 1px solid var(--border);
     border-radius: 7px;
     padding: 6px 10px;
@@ -129,7 +148,7 @@
     display: block;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12.5px;
-    background: #0b0f14;
+    background: var(--control-bg);
     border: 1px solid var(--border);
     border-radius: 7px;
     padding: 8px 10px;
@@ -156,7 +175,7 @@
   .main-panel .panel-heading {
     padding: 12px 18px;
     border-bottom: 1px solid var(--border);
-    background: rgba(255, 255, 255, .02);
+    background: var(--heading-bg);
   }
   .panel-title { margin: 0; font-size: 15px; font-weight: 600; }
   .panel-title span { color: var(--muted); font-weight: 400; }
@@ -179,7 +198,7 @@
     margin-bottom: -1px;
     font-size: 13px;
   }
-  .tab:hover { color: var(--text); background: rgba(255, 255, 255, .04); border-color: transparent; }
+  .tab:hover { color: var(--text); background: var(--hover-bg); border-color: transparent; }
   .tab.active {
     color: var(--accent);
     background: var(--panel);
@@ -188,7 +207,7 @@
     font-weight: 600;
   }
   .tab-pane { padding-top: 2px; }
-  .tab-pane > .panel { background: #10151b; }
+  .tab-pane > .panel { background: var(--panel-2); }
 
   /* Dashboard toolbar */
   .dashboard-toolbar { margin-bottom: 10px; }
@@ -210,7 +229,7 @@
   .range-btn:first-child { margin-left: 0; border-radius: 6px 0 0 6px; }
   .range-btn:last-child { border-radius: 0 6px 6px 0; }
   .range-btn input { position: absolute; opacity: 0; pointer-events: none; }
-  .range-btn:hover { border-color: #35455a; }
+  .range-btn:hover { border-color: var(--button-border-hover); }
   .range-btn.active {
     background: var(--accent-dim);
     border-color: var(--accent);
@@ -263,17 +282,17 @@
   .stats-panel .stats-item .number { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .stats-panel .stats-item .percentage { font-size: 10px; font-weight: 700; min-height: 14px; }
   .stats-panel .stats-item .title { font-size: 12px; font-weight: 700; line-height: 1.25; }
-  .stats-panel .total-queries { background-color: rgba(102, 153, 255, .7); }
-  .stats-panel .no-error { background-color: rgba(92, 184, 92, .7); }
-  .stats-panel .server-failure { background-color: rgba(217, 83, 79, .7); }
-  .stats-panel .nxdomain { background-color: rgba(120, 120, 120, .7); }
-  .stats-panel .refused { background-color: rgba(91, 192, 222, .7); }
-  .stats-panel .auth-hit { background-color: rgba(150, 150, 0, .7); }
-  .stats-panel .recursions { background-color: rgba(23, 162, 184, .7); }
-  .stats-panel .cache-hit { background-color: rgba(111, 84, 153, .7); }
-  .stats-panel .blocked { background-color: rgba(255, 165, 0, .7); }
-  .stats-panel .dropped { background-color: rgba(30, 30, 30, .8); }
-  .stats-panel .clients { background-color: rgba(51, 122, 183, .7); }
+  .stats-panel .total-queries { background-color: #3f6fd1; }
+  .stats-panel .no-error { background-color: #2f8440; }
+  .stats-panel .server-failure { background-color: #b23b36; }
+  .stats-panel .nxdomain { background-color: #5b626a; }
+  .stats-panel .refused { background-color: #277a91; }
+  .stats-panel .auth-hit { background-color: #74731b; }
+  .stats-panel .recursions { background-color: #127285; }
+  .stats-panel .cache-hit { background-color: #634a89; }
+  .stats-panel .blocked { background-color: #a36610; }
+  .stats-panel .dropped { background-color: #343a42; }
+  .stats-panel .clients { background-color: #2c679e; }
 
   /* Charts */
   .chart-panel { padding: 10px 12px 12px; margin-bottom: 14px; }
@@ -293,7 +312,7 @@
     font-size: 12px;
     line-height: 1.3;
   }
-  .legend-item:hover { background: rgba(255, 255, 255, .07); border-color: transparent; }
+  .legend-item:hover { background: var(--chip-hover); border-color: transparent; }
   .legend-item.hidden { color: var(--muted); text-decoration: line-through; opacity: .65; }
   .legend-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; flex: none; }
   .legend-swatch.line { width: 18px; height: 4px; border-radius: 2px; }
@@ -305,7 +324,7 @@
     position: absolute;
     z-index: 5;
     pointer-events: none;
-    background: rgba(10, 14, 19, .96);
+    background: var(--tooltip-bg);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 8px 10px;
@@ -334,7 +353,7 @@
   .zone-stats-panel .stats-item {
     padding: 8px 6px;
     border-radius: 4px;
-    background-color: rgba(51, 122, 183, .7);
+    background-color: #2c679e;
     color: #ffffff;
     min-width: 0;
   }
@@ -367,14 +386,14 @@
   }
   .data-table td {
     padding: 8px 12px;
-    border-bottom: 1px solid rgba(35, 44, 56, .55);
+    border-bottom: 1px solid var(--table-line);
     vertical-align: top;
     overflow-wrap: anywhere;
   }
   .data-table tbody tr:last-child td { border-bottom: none; }
-  .data-table tbody tr:hover td { background: rgba(255, 255, 255, .03); }
+  .data-table tbody tr:hover td { background: var(--row-hover); }
   .data-table td.empty-row { text-align: center; color: var(--muted); padding: 18px; }
-  .data-table tr.rate-limited td { color: #ffa500; }
+  .data-table tr.rate-limited td { color: var(--warn); }
   .data-table .menu-col { width: 40px; text-align: right; padding-left: 4px; padding-right: 8px; }
   .data-table tfoot th {
     border-top: 1px solid var(--border);
@@ -394,7 +413,7 @@
     font-size: 18px;
     line-height: 1.1;
   }
-  .row-menu-btn:hover, .row-menu-btn:focus-visible { color: var(--text); border-color: var(--border); background: rgba(255, 255, 255, .05); }
+  .row-menu-btn:hover, .row-menu-btn:focus-visible { color: var(--text); border-color: var(--border); background: var(--chip-hover); }
   .table-scroll { overflow-x: auto; }
   .query-logs-table th, .query-logs-table td { white-space: nowrap; }
   .query-logs-table td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 160px; }
@@ -415,7 +434,7 @@
     right: 0;
     top: calc(100% + 4px);
     min-width: 200px;
-    background: #161d26;
+    background: var(--menu-bg);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 6px;
@@ -491,10 +510,10 @@
     font-size: 13px;
   }
   .alert strong { flex: none; }
-  .alert-success { background: rgba(87, 201, 139, .12); border-color: rgba(87, 201, 139, .45); color: #9be7be; }
-  .alert-error { background: rgba(229, 100, 110, .12); border-color: rgba(229, 100, 110, .45); color: #ffb7bd; }
-  .alert-warning { background: rgba(229, 181, 103, .12); border-color: rgba(229, 181, 103, .45); color: #f3d29a; }
-  .alert-info { background: rgba(94, 177, 239, .12); border-color: rgba(94, 177, 239, .45); color: #b9dcf7; }
+  .alert-success { background: rgba(87, 201, 139, .12); border-color: rgba(87, 201, 139, .45); color: var(--alert-success-text); }
+  .alert-error { background: rgba(229, 100, 110, .12); border-color: rgba(229, 100, 110, .45); color: var(--alert-error-text); }
+  .alert-warning { background: rgba(229, 181, 103, .12); border-color: rgba(229, 181, 103, .45); color: var(--alert-warning-text); }
+  .alert-info { background: rgba(94, 177, 239, .12); border-color: rgba(94, 177, 239, .45); color: var(--alert-info-text); }
   .alert-close { margin-left: auto; background: transparent; border: none; color: inherit; font-size: 16px; line-height: 1; padding: 0 2px; flex: none; }
   .alert-close:hover { background: transparent; border-color: transparent; filter: brightness(1.2); }
   .toast-container {
@@ -511,7 +530,7 @@
   .toast-container .alert {
     margin: 0;
     pointer-events: auto;
-    background-color: #111820;
+    background-color: var(--toast-bg);
     box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
   }
 
@@ -540,7 +559,7 @@
   .answer-list li {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12px;
-    background: #0b0f14;
+    background: var(--control-bg);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 6px 8px;
@@ -560,7 +579,7 @@
   .sub-tabs .tab { padding: 6px 12px; font-size: 12.5px; }
   .sub-pane > .panel { margin-bottom: 14px; }
   .zone-sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 16px; }
-  .zone-sections .panel { background: #10151b; margin-bottom: 0; }
+  .zone-sections .panel { background: var(--panel-2); margin-bottom: 0; }
   .info-list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0 0 12px; font-size: 13px; }
   .info-list dt { color: var(--muted); }
   .info-list dd { margin: 0; overflow-wrap: anywhere; }
@@ -572,13 +591,38 @@
   .pill.ok { color: var(--ok); border-color: rgba(87, 201, 139, .5); }
   .pill.off { color: var(--danger); border-color: rgba(229, 100, 110, .45); }
   .apps-warning { margin: 0 0 12px; }
-  html.light { color-scheme: light; --bg: #f2f5f8; --panel: #ffffff; --panel-2: #f8fafc; --border: #d5dde7; --text: #17212b; --muted: #5b6b7d; --accent: #1f6fb2; --accent-dim: #cfe4f5; --ok: #1d7f4f; --warn: #946200; --danger: #b3261e; }
+  html.light {
+    color-scheme: light;
+    --bg: #f2f5f8; --panel: #ffffff; --panel-2: #f8fafc; --border: #d5dde7;
+    --text: #17212b; --muted: #4f5f70; --accent: #1f6fb2; --accent-dim: #cfe4f5;
+    --ok: #1d7f4f; --warn: #946200; --danger: #b3261e;
+    --control-bg: #ffffff;
+    --button-bg: #eef2f7;
+    --button-hover: #e2e9f2;
+    --button-border-hover: #9fb2c7;
+    --danger-border: #d9a19c;
+    --danger-hover-bg: #fdecea;
+    --accent-ink: #ffffff;
+    --menu-bg: #ffffff;
+    --tooltip-bg: #ffffff;
+    --toast-bg: #ffffff;
+    --heading-bg: #f7f9fc;
+    --hover-bg: rgba(23, 33, 43, .05);
+    --chip-hover: rgba(23, 33, 43, .07);
+    --row-hover: rgba(23, 33, 43, .04);
+    --table-line: rgba(35, 44, 56, .14);
+    --alert-success-text: #14663c;
+    --alert-error-text: #8f1d17;
+    --alert-warning-text: #6f4a00;
+    --alert-info-text: #14558a;
+  }
   html.light body { background: radial-gradient(1200px 500px at 20% -10%, #e3edf8 0%, var(--bg) 55%); }
-  html.light input:not([type="radio"]):not([type="checkbox"]), html.light select, html.light textarea, html.light code, html.light .record-list li, html.light .answer-list li, html.light .range-btn { background: #ffffff; }
+  html.light input:not([type="radio"]):not([type="checkbox"]), html.light select, html.light textarea, html.light code, html.light .record-list li, html.light .answer-list li, html.light .range-btn { background: var(--control-bg); }
   html.light .panel, html.light .main-panel .panel-heading, html.light .tab.active, html.light .zone-sections .panel, html.light .tab-pane > .panel { background: var(--panel); }
-  html.light .data-table td { border-bottom-color: rgba(35, 44, 56, .14); }
-  html.light .dropdown-menu, html.light .toast-container .alert { background: #ffffff; }
-  html.light .chart-tooltip { background: #ffffff; }
+  html.light .dropdown-menu button:hover, html.light .dropdown-menu button:focus-visible { background: var(--accent-dim); }
+  html.light .qr { background: #ffffff; }
+  html.light .chart-tooltip { box-shadow: 0 6px 20px rgba(23, 33, 43, .16); }
+  html.light .dropdown-menu, html.light .modal-content, html.light .toast-container .alert { box-shadow: 0 10px 28px rgba(23, 33, 43, .18); }
 
   [hidden] { display: none !important; }
 
@@ -1942,6 +1986,7 @@
     $('login-view').hidden = true;
     $('app-view').hidden = false;
     $('session').hidden = false;
+    setMessage('');
     updateRangeButtons();
     selectTab('dashboard');
     loadUptime();
@@ -1970,11 +2015,13 @@
     closeRowMenu();
     setBlockingMenu(false);
     resetDashboardUi();
+    setMessage('');
     showLogin();
     $('login-error').textContent = message || '';
   }
 
   function selectTab(name) {
+    if (currentTab !== name) setMessage('');
     currentTab = name;
     document.querySelectorAll('.nav-tabs [data-tab]').forEach((button) => {
       const active = button.dataset.tab === name;
@@ -2277,9 +2324,23 @@
     for (const id of Object.keys(chartStates)) drawChart(id);
   }
 
+  function chartPalette() {
+    const light = document.documentElement.classList.contains('light');
+    return {
+      light,
+      grid: light ? 'rgba(23, 33, 43, .2)' : 'rgba(255, 255, 255, .18)',
+      gridMinor: light ? 'rgba(23, 33, 43, .08)' : 'rgba(255, 255, 255, .07)',
+      text: light ? '#4f5f70' : '#98a6b8',
+      pointFill: light ? '#ffffff' : '#10151b',
+      hoverLine: light ? 'rgba(23, 33, 43, .35)' : 'rgba(255, 255, 255, .25)',
+      hoverStroke: light ? '#ffffff' : '#0c0f13',
+    };
+  }
+
   function drawLineChart(canvas, state) {
     const metrics = canvasMetrics(canvas);
     if (!metrics) return;
+    const palette = chartPalette();
     const { ctx, width, height } = metrics;
     const labels = state.labels;
     const datasets = state.datasets;
@@ -2318,20 +2379,20 @@
     ctx.textBaseline = 'middle';
     for (let i = 0; i < tickValues.length; i++) {
       const y = yFor(tickValues[i]);
-      ctx.strokeStyle = i === 0 ? 'rgba(255,255,255,0.18)' : 'rgba(255,255,255,0.07)';
+      ctx.strokeStyle = i === 0 ? palette.grid : palette.gridMinor;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(plotLeft, Math.round(y) + 0.5);
       ctx.lineTo(plotLeft + plotWidth, Math.round(y) + 0.5);
       ctx.stroke();
-      ctx.fillStyle = '#8a97a8';
+      ctx.fillStyle = palette.text;
       ctx.fillText(tickLabels[i], plotLeft - 8, y);
     }
 
     if (n > 0) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillStyle = '#8a97a8';
+      ctx.fillStyle = palette.text;
       let maxLabelWidth = 20;
       for (let i = 0; i < n; i++) {
         const w = ctx.measureText(labels[i]).width;
@@ -2368,12 +2429,12 @@
         ctx.lineTo(points[points.length - 1].x, yFor(0));
         ctx.lineTo(points[0].x, yFor(0));
         ctx.closePath();
-        ctx.fillStyle = dataset.backgroundColor;
+        ctx.fillStyle = readableChartColor(dataset.backgroundColor);
         ctx.fill();
 
         ctx.beginPath();
         traceSmoothLine(ctx, points, 0.2);
-        ctx.strokeStyle = dataset.borderColor;
+        ctx.strokeStyle = readableChartColor(dataset.borderColor);
         ctx.lineWidth = 2;
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
@@ -2382,23 +2443,23 @@
         if (points.length === 1) {
           ctx.beginPath();
           ctx.arc(points[0].x, points[0].y, 3, 0, Math.PI * 2);
-          ctx.fillStyle = dataset.borderColor;
+          ctx.fillStyle = readableChartColor(dataset.borderColor);
           ctx.fill();
         } else if (n <= 31) {
           for (const point of points) {
             ctx.beginPath();
             ctx.arc(point.x, point.y, 2.2, 0, Math.PI * 2);
-            ctx.fillStyle = '#10151b';
+            ctx.fillStyle = palette.pointFill;
             ctx.fill();
             ctx.lineWidth = 1.5;
-            ctx.strokeStyle = dataset.borderColor;
+            ctx.strokeStyle = readableChartColor(dataset.borderColor);
             ctx.stroke();
           }
         }
       }
       if (state.hover !== null && state.hover >= 0 && state.hover < n) {
         const hx = xFor(state.hover);
-        ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+        ctx.strokeStyle = palette.hoverLine;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(Math.round(hx) + 0.5, plotTop);
@@ -2408,15 +2469,15 @@
           const hy = yFor(Number(dataset.data[state.hover]) || 0);
           ctx.beginPath();
           ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-          ctx.fillStyle = dataset.borderColor;
+          ctx.fillStyle = readableChartColor(dataset.borderColor);
           ctx.fill();
           ctx.lineWidth = 2;
-          ctx.strokeStyle = '#0c0f13';
+          ctx.strokeStyle = palette.hoverStroke;
           ctx.stroke();
         }
       }
     } else if (n === 0) {
-      ctx.fillStyle = '#8a97a8';
+      ctx.fillStyle = palette.text;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('No Data', plotLeft + plotWidth / 2, plotTop + plotHeight / 2);
@@ -2445,6 +2506,7 @@
   function drawDoughnutChart(canvas, state) {
     const metrics = canvasMetrics(canvas);
     if (!metrics) return;
+    const palette = chartPalette();
     const { ctx, width, height } = metrics;
     const labels = state.labels;
     const values = state.values;
@@ -2464,7 +2526,7 @@
     if (total <= 0) {
       ctx.beginPath();
       ctx.arc(cx, cy, (outer + inner) / 2, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.strokeStyle = palette.gridMinor;
       ctx.lineWidth = outer - inner;
       ctx.stroke();
       state.geometry = { cx, cy, inner, outer, total: 0, segments: [] };
@@ -2472,19 +2534,20 @@
     }
 
     let angle = -Math.PI / 2;
-    const segments = [];
+          const segments = [];
     for (let i = 0; i < labels.length; i++) {
       const label = labels[i];
       const value = Number(values[i]) || 0;
       if (hidden.has(label) || !(value > 0)) continue;
       const sweep = (value / total) * Math.PI * 2;
+      const rawColor = colors.length ? colors[i % colors.length] : '#5eb1ef';
       segments.push({
         label,
         index: i,
         value,
         start: angle,
         end: angle + sweep,
-        color: colors.length ? colors[i % colors.length] : '#5eb1ef',
+        color: readableChartColor(rawColor),
       });
       angle += sweep;
     }
@@ -2511,7 +2574,7 @@
       button.setAttribute('aria-pressed', isHidden ? 'false' : 'true');
       const swatch = document.createElement('span');
       swatch.className = 'legend-swatch line';
-      swatch.style.backgroundColor = dataset.borderColor;
+      swatch.style.backgroundColor = readableChartColor(dataset.borderColor);
       const text = document.createElement('span');
       text.textContent = dataset.label;
       button.append(swatch, text);
@@ -2533,7 +2596,7 @@
     const hidden = getHiddenSet(canvasId);
     container.replaceChildren();
     state.labels.forEach((label, index) => {
-      const color = state.colors.length ? state.colors[index % state.colors.length] : '#5eb1ef';
+      const color = readableChartColor(state.colors.length ? state.colors[index % state.colors.length] : '#5eb1ef');
       const isHidden = hidden.has(label);
       const button = document.createElement('button');
       button.type = 'button';
@@ -2588,7 +2651,7 @@
       if (hidden.has(dataset.label)) continue;
       const swatch = document.createElement('span');
       swatch.className = 'legend-swatch line';
-      swatch.style.backgroundColor = dataset.borderColor;
+      swatch.style.backgroundColor = readableChartColor(dataset.borderColor);
       const name = document.createElement('span');
       name.className = 'tooltip-name';
       name.textContent = dataset.label;
@@ -2773,8 +2836,9 @@
   }
 
   // Upstream uses near-black colors (e.g. Dropped / CNAME) that are designed
-  // for a light theme; lift them to a visible neutral gray on this dark theme.
+  // for a light theme; lift them to a visible neutral gray on the dark theme.
   function readableChartColor(color) {
+    if (document.documentElement.classList.contains('light')) return color;
     const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(String(color).trim());
     if (!match) return color;
     const r = Number(match[1]);
@@ -2782,7 +2846,7 @@
     const b = Number(match[3]);
     const alpha = match[4] !== undefined ? match[4] : '1';
     if (Math.max(r, g, b) > 70) return color;
-    return 'rgba(190, 190, 190, ' + alpha + ')';
+    return 'rgba(200, 208, 218, ' + alpha + ')';
   }
 
   function setupMainChart(chartData) {
@@ -2796,8 +2860,8 @@
       .map((dataset) => ({
         label: dataset.label,
         data: Array.isArray(dataset.data) ? dataset.data.map((value) => Number(value) || 0) : [],
-        borderColor: readableChartColor(typeof dataset.borderColor === 'string' ? dataset.borderColor : '#5eb1ef'),
-        backgroundColor: readableChartColor(typeof dataset.backgroundColor === 'string' ? dataset.backgroundColor : 'rgba(94,177,239,0.1)'),
+        borderColor: typeof dataset.borderColor === 'string' ? dataset.borderColor : '#5eb1ef',
+        backgroundColor: typeof dataset.backgroundColor === 'string' ? dataset.backgroundColor : 'rgba(94,177,239,0.1)',
       }));
     state.hover = null;
     hideTooltip('canvasDashboardMain');
@@ -2810,7 +2874,7 @@
     const datasets = chartData && Array.isArray(chartData.datasets) ? chartData.datasets : [];
     const dataset = datasets[0] || {};
     const values = Array.isArray(dataset.data) ? dataset.data.map((value) => Number(value) || 0) : [];
-    const colors = Array.isArray(dataset.backgroundColor) ? dataset.backgroundColor.map((color) => readableChartColor(String(color))) : [];
+    const colors = Array.isArray(dataset.backgroundColor) ? dataset.backgroundColor.map((color) => String(color)) : [];
     while (values.length < labels.length) values.push(0);
     state.labels = labels;
     state.values = values;
@@ -3901,8 +3965,8 @@
   $('apps-reload').addEventListener('click', async () => {
     try {
       const result = await api('/api/apps/reload', { method: 'POST' });
-      showAlert('success', 'Reloaded!', 'Loaded ' + (result && result.loaded !== undefined ? result.loaded : 0) + ' app(s).', $('apps-alert'));
       await loadApps();
+      showAlert('success', 'Reloaded!', 'Loaded ' + (result && result.loaded !== undefined ? result.loaded : 0) + ' app(s).', $('apps-alert'));
     } catch (error) { if (token) showAlert('error', 'Error!', error.message, $('apps-alert')); }
   });
   $('apps-install-btn').addEventListener('click', () => $('apps-install-file').click());
@@ -3913,8 +3977,8 @@
     try {
       const zipBase64 = await readFileBase64(file);
       await api('/api/apps/install', { method: 'POST', body: JSON.stringify({ zipBase64, overwrite: false }) });
-      showAlert('success', 'Installed!', 'App package ' + file.name + ' was installed.', $('apps-alert'));
       await loadApps();
+      showAlert('success', 'Installed!', 'App package ' + file.name + ' was installed.', $('apps-alert'));
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, $('apps-alert'));
     } finally {
@@ -4248,7 +4312,7 @@
             if (!confirm('Delete user ' + user.username + '?')) return;
             try {
               await api('/api/users/' + encodeURIComponent(user.username), { method: 'DELETE' });
-              await loadUsers();
+              await Promise.all([loadUsers(), loadGroups()]);
             } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
           } },
         ]));
@@ -4275,8 +4339,8 @@
       });
       $('new-user-name').value = '';
       $('new-user-password').value = '';
-      showAlert('success', 'Created!', 'User created.', alertBox);
       await loadUsers();
+      showAlert('success', 'Created!', 'User created.', alertBox);
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, alertBox);
     }
@@ -4303,18 +4367,22 @@
         tr.append(tdText(group.builtin ? 'Built-in' : 'Custom'));
         const tdMenu = document.createElement('td');
         tdMenu.className = 'menu-col';
-        const entries = [];
-        if (group.name !== 'Everyone' && group.name !== 'Administrators') {
-          entries.push({ label: 'Permissions', action: () => openGroupPermissions(group) });
-          entries.push({ label: 'Delete Group', action: async () => {
-            if (!confirm('Delete group ' + group.name + '?')) return;
-            try {
-              await api('/api/groups/' + encodeURIComponent(group.name), { method: 'DELETE' });
-              await loadGroups();
-            } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
-          } });
+        if (!group.builtin) {
+          tdMenu.append(menuButton(group.name, [
+            { label: 'Permissions', action: () => openGroupPermissions(group) },
+            { label: 'Delete Group', action: async () => {
+              if (!confirm('Delete group ' + group.name + '?')) return;
+              try {
+                await api('/api/groups/' + encodeURIComponent(group.name), { method: 'DELETE' });
+                if (editingGroup && editingGroup.name === group.name) {
+                  editingGroup = null;
+                  $('group-permissions-panel').hidden = true;
+                }
+                await loadGroups();
+              } catch (error) { if (token) showAlert('error', 'Error!', error.message, alertBox); }
+            } },
+          ]));
         }
-        tdMenu.append(menuButton(group.name, entries));
         tr.append(tdMenu);
         tbody.append(tr);
       }
@@ -4372,8 +4440,8 @@
     }
     try {
       await api('/api/groups/' + encodeURIComponent(editingGroup.name), { method: 'PATCH', body: JSON.stringify({ permissions }) });
-      showAlert('success', 'Saved!', 'Permissions saved.', alertBox);
       await loadGroups();
+      showAlert('success', 'Saved!', 'Permissions saved.', alertBox);
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, alertBox);
     }
@@ -4401,8 +4469,8 @@
       $('new-group-name').value = '';
       $('new-group-desc').value = '';
       $('new-group-members').value = '';
-      showAlert('success', 'Created!', 'Group created.', alertBox);
       await loadGroups();
+      showAlert('success', 'Created!', 'Group created.', alertBox);
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, alertBox);
     }
@@ -4531,7 +4599,11 @@
   });
   $('theme-toggle').addEventListener('click', () => {
     applyTheme(document.documentElement.classList.contains('light') ? 'dark' : 'light');
-    if (dashboardLoaded && currentTab === 'dashboard') drawAllCharts();
+    if (dashboardLoaded && currentTab === 'dashboard') {
+      renderMainLegend();
+      for (const id of PIE_IDS) renderPieLegend(id);
+      drawAllCharts();
+    }
   });
 
   // ---------------------------------------------------------------------

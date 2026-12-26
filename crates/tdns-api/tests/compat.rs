@@ -609,6 +609,15 @@ async fn zone_and_record_compat_lifecycle() {
         ))
         .await;
     assert_eq!(disabled["status"], "ok");
+    let (_, listed) = server
+        .get_json(&format!("/api/zones/list?token={token}"))
+        .await;
+    let disabled_zone = listed["response"]["zones"]
+        .as_array()
+        .and_then(|zones| zones.iter().find(|zone| zone["name"] == "example.com"))
+        .expect("disabled zone is listed");
+    assert_eq!(disabled_zone["disabled"], true);
+    assert_eq!(disabled_zone["type"], "Primary");
     let (_, enabled) = server
         .get_json(&format!("/api/zones/enable?zone=example.com&token={token}"))
         .await;

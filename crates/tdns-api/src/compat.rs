@@ -2190,7 +2190,10 @@ fn zone_type_name(kind: &ZoneKind) -> &'static str {
 
 fn zone_json(control: &ServerControl, info: &ZoneInfo) -> Value {
     let zone = control.zones().find_zone(&info.name);
-    let disabled = zone.as_ref().is_some_and(|zone| zone.meta().disabled);
+    let disabled = control
+        .zones()
+        .zone_meta(&info.name)
+        .is_some_and(|meta| meta.disabled);
     let dnssec_status = match info.dnssec_status.as_str() {
         "unsigned" => "Unsigned",
         value if value.starts_with("signed-nsec3") => "SignedWithNSEC3",
@@ -2456,7 +2459,7 @@ fn zones_list_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Comp
     let control = state.control();
     let mut zones: Vec<ZoneInfo> = control
         .zones()
-        .list()
+        .list_all()
         .into_iter()
         .filter(|info| {
             let text = name_text(&info.name);
