@@ -494,7 +494,8 @@ sudo systemctl start tdns
   selects the right one automatically; force it with
   `docker pull --platform linux/arm64 ghcr.io/gabryca/dnsserverrust:latest`.
 - `scripts/install.sh` detects `aarch64`/`arm64` and downloads the
-  `aarch64-unknown-linux-gnu` release archive.
+  `linux-aarch64` release archive (or the older `aarch64-unknown-linux-gnu`
+  name for releases before 0.6.4).
 - Release binaries are linked against glibc 2.36 (Debian 12). Older
   distributions need the container image or a build from source.
 - Building locally on ARM64 is native and fast. Building `linux/amd64` from an

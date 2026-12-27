@@ -96,8 +96,14 @@ user_exists() {
 
 machine=$(uname -m)
 case "$machine" in
-    x86_64 | amd64) TARGET="x86_64-unknown-linux-gnu" ;;
-    aarch64 | arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+    x86_64 | amd64)
+        ASSET="linux-x86_64"
+        LEGACY_TARGET="x86_64-unknown-linux-gnu"
+        ;;
+    aarch64 | arm64)
+        ASSET="linux-aarch64"
+        LEGACY_TARGET="aarch64-unknown-linux-gnu"
+        ;;
     *) die "unsupported architecture: $machine (supported: x86_64, aarch64)" ;;
 esac
 
@@ -154,12 +160,23 @@ esac
 
 # --- Download and verify ----------------------------------------------------
 
-NAME="${BIN_NAME}-${RELEASE}-${TARGET}"
-ARCHIVE="${NAME}.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${RELEASE}/${ARCHIVE}"
+# Release archives use the platform name (linux-x86_64, linux-aarch64).
+# Releases before 0.6.4 use the Rust target triple (x86_64-unknown-linux-gnu,
+# aarch64-unknown-linux-gnu); try the current name first, then the legacy one.
+archive_for() {
+    NAME="${BIN_NAME}-${RELEASE}-$1"
+    ARCHIVE="${NAME}.tar.gz"
+    URL="https://github.com/${REPO}/releases/download/${RELEASE}/${ARCHIVE}"
+}
 
+archive_for "$ASSET"
 info "downloading $URL"
-download "$URL" "$TMP_DIR/$ARCHIVE" || die "download failed: $URL"
+if ! download "$URL" "$TMP_DIR/$ARCHIVE" 2>/dev/null; then
+    archive_for "$LEGACY_TARGET"
+    warn "no $ASSET archive for $RELEASE; trying $ARCHIVE"
+    info "downloading $URL"
+    download "$URL" "$TMP_DIR/$ARCHIVE" || die "download failed: $URL"
+fi
 
 if download "${URL}.sha256" "$TMP_DIR/$ARCHIVE.sha256" 2>/dev/null; then
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found (install coreutils)"
@@ -384,12 +401,12 @@ check_port_53
 
 if [ "$IS_UPDATE" -eq 1 ]; then
     if [ -n "$OLD_VERSION" ] && [ "$OLD_VERSION" != "tdns ${RELEASE#v}" ]; then
-        info "updated $PREFIX/bin/$BIN_NAME ($OLD_VERSION -> $RELEASE, $TARGET)"
+        info "updated $PREFIX/bin/$BIN_NAME ($OLD_VERSION -> $RELEASE, $ASSET)"
     else
-        info "updated $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
+        info "updated $PREFIX/bin/$BIN_NAME ($RELEASE, $ASSET)"
     fi
 else
-    info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
+    info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $ASSET)"
 fi
 info "configuration: $CONFIG_DIR/tdns.toml"
 if [ "$SERVICE_RESTARTED" -eq 1 ]; then

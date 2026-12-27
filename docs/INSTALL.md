@@ -33,18 +33,23 @@ sudo VERSION=v0.6.4 sh install.sh
 Release archives are built automatically by GitHub Actions. A push to `master`
 that changes the workspace version creates the `v<version>` tag and starts the
 Release workflow. The `Tag release` workflow also checks on every push that
-the release has both Linux archives (`x86_64-unknown-linux-gnu` and
-`aarch64-unknown-linux-gnu`) and their `.sha256` files, and starts the release
-again if they are missing.
+the release has both Linux archives (`linux-x86_64` and `linux-aarch64`) and
+their `.sha256` files, and starts the release again if they are missing. Older
+releases use the Rust target triple names (`x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`); the workflows and the installer still accept
+them.
 
 What it does:
 
 1. Detects `x86_64` or `aarch64` with `uname -m`.
 2. Resolves the release (latest via the GitHub API, falling back to the
    `releases/latest` redirect when the API is rate limited, or `VERSION`).
-3. Downloads `tdns-<version>-<target>.tar.gz` from GitHub Releases and verifies
-   its SHA-256 checksum (refuses to install unverified unless
-   `ALLOW_UNVERIFIED=1`).
+3. Downloads `tdns-<version>-<platform>.tar.gz` (for example
+   `tdns-v0.6.4-linux-x86_64.tar.gz`) from GitHub Releases and verifies its
+   SHA-256 checksum (refuses to install unverified unless
+   `ALLOW_UNVERIFIED=1`). Releases before 0.6.4 use the Rust target name
+   (for example `tdns-v0.6.3-x86_64-unknown-linux-gnu.tar.gz`); the script
+   falls back to it automatically.
 4. Installs `/usr/local/bin/tdns`.
 5. Creates the `tdns` system user/group (idempotent) and the directories
    `/etc/tdns` (with `zones/`) and `/var/log/tdns`.

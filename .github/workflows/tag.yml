@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Read workspace version
@@ -77,21 +77,36 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Current asset names use the platform name; releases before 0.6.4
+          # used the Rust target triple. Accept either complete set.
           expected=(
+            "tdns-${TAG}-linux-x86_64.tar.gz"
+            "tdns-${TAG}-linux-x86_64.tar.gz.sha256"
+            "tdns-${TAG}-linux-aarch64.tar.gz"
+            "tdns-${TAG}-linux-aarch64.tar.gz.sha256"
+          )
+          legacy=(
             "tdns-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
             "tdns-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256"
             "tdns-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
             "tdns-${TAG}-aarch64-unknown-linux-gnu.tar.gz.sha256"
           )
 
-          complete=0
-          if assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null); then
-            complete=1
-            for name in "${expected[@]}"; do
+          has_all() {
+            local name
+            for name in "$@"; do
               if ! grep -qxF "$name" <<< "$assets"; then
-                complete=0
+                return 1
               fi
             done
+            return 0
+          }
+
+          complete=0
+          if assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null); then
+            if has_all "${expected[@]}" || has_all "${legacy[@]}"; then
+              complete=1
+            fi
           fi
           if [ "$complete" -eq 1 ]; then
             echo "Release $TAG already has all Linux install assets; nothing to do."

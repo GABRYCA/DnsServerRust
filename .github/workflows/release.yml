@@ -19,7 +19,7 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -27,11 +27,13 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            asset: linux-x86_64
             os: ubuntu-latest
             archive: tar.gz
             binary: tdns
             docker: linux/amd64
           - target: aarch64-unknown-linux-gnu
+            asset: linux-aarch64
             # Native arm64 runner: building under QEMU on an x64 runner is far
             # too slow (AWS-LC + Rust LTO) and frequently misses the timeout.
             os: ubuntu-24.04-arm
@@ -39,23 +41,26 @@ jobs:
             binary: tdns
             docker: linux/arm64
           - target: x86_64-pc-windows-msvc
+            asset: windows-x86_64
             os: windows-latest
             archive: zip
             binary: tdns.exe
             docker: ""
           - target: aarch64-apple-darwin
+            asset: macos-aarch64
             os: macos-latest
             archive: tar.gz
             binary: tdns
             docker: ""
           - target: x86_64-apple-darwin
+            asset: macos-x86_64
             # Intel runner: macos-latest is arm64 and heavily queued/cancelled.
             os: macos-15-intel
             archive: tar.gz
             binary: tdns
             docker: ""
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ !matrix.docker }}
         with:
@@ -66,10 +71,10 @@ jobs:
           key: ${{ matrix.target }}
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        uses: step-security/setup-nasm@v1
       # Both Linux targets build natively: amd64 on ubuntu-latest, arm64 on
       # ubuntu-24.04-arm. No QEMU emulation is needed.
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: matrix.docker
       - name: Build (native)
         if: ${{ !matrix.docker }}
@@ -93,7 +98,7 @@ jobs:
       - name: Stage package
         shell: bash
         env:
-          NAME: tdns-${{ github.ref_name }}-${{ matrix.target }}
+          NAME: tdns-${{ github.ref_name }}-${{ matrix.asset }}
           TARGET: ${{ matrix.target }}
           BINARY: ${{ matrix.binary }}
         run: |
@@ -106,18 +111,18 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
-          NAME: tdns-${{ github.ref_name }}-${{ matrix.target }}
+          NAME: tdns-${{ github.ref_name }}-${{ matrix.asset }}
         run: tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
       - name: Archive (zip)
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
-          NAME: tdns-${{ github.ref_name }}-${{ matrix.target }}
+          NAME: tdns-${{ github.ref_name }}-${{ matrix.asset }}
         run: Compress-Archive -Path "dist/$env:NAME" -DestinationPath "dist/$env:NAME.zip"
       - name: Checksum
         shell: bash
         env:
-          NAME: tdns-${{ github.ref_name }}-${{ matrix.target }}
+          NAME: tdns-${{ github.ref_name }}-${{ matrix.asset }}
           ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
@@ -128,9 +133,9 @@ jobs:
           else
             shasum -a 256 "$file" > "$file.sha256"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: tdns-${{ matrix.target }}
+          name: tdns-${{ matrix.asset }}
           path: |
             dist/*.tar.gz
             dist/*.zip
@@ -149,7 +154,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -162,7 +167,7 @@ jobs:
             exit 1
           fi
           ls -l dist
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
@@ -179,18 +184,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # No QEMU: the Dockerfile cross-compiles linux/arm64 on the amd64 builder.
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/gabryca/dnsserverrust
           flavor: |
@@ -199,7 +204,7 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -227,17 +232,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # No QEMU: the Dockerfile cross-compiles linux/arm64 on the amd64 builder.
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ vars.DOCKERHUB_USERNAME || 'anonymousgca' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: docker.io/${{ vars.DOCKERHUB_USERNAME || 'anonymousgca' }}/dnsserverrust
           flavor: |
@@ -246,7 +251,7 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64

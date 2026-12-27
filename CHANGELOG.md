@@ -10,6 +10,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- GitHub Actions workflows now use Node.js 24 releases of every action:
+  `actions/checkout@v7`, `actions/upload-artifact@v7`,
+  `actions/download-artifact@v8`, `docker/setup-buildx-action@v4`,
+  `docker/setup-qemu-action@v4`, `docker/login-action@v4`,
+  `docker/metadata-action@v6`, `docker/build-push-action@v7`,
+  `softprops/action-gh-release@v3`, `peter-evans/create-pull-request@v8` and
+  `step-security/setup-nasm@v1` in place of `ilammy/setup-nasm@v1`.
+- Release archives now use platform names instead of the Rust target triple,
+  so the "unknown" vendor field is gone: `tdns-<version>-linux-x86_64.tar.gz`,
+  `tdns-<version>-linux-aarch64.tar.gz`, `tdns-<version>-windows-x86_64.zip`,
+  `tdns-<version>-macos-x86_64.tar.gz` and
+  `tdns-<version>-macos-aarch64.tar.gz`. `scripts/install.sh` downloads the
+  new names and falls back to the old target-triple names for older releases.
+  The tag workflow accepts either set of Linux assets.
 - `scripts/install.sh` now updates an existing installation in one run. The
   script validates the current `/etc/tdns/tdns.toml` with the new binary
   before it changes anything, replaces the binary atomically, refreshes the

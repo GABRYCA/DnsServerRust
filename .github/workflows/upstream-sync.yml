@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
@@ -28,7 +28,7 @@ jobs:
       - name: Run upstream sync
         run: cargo xtask upstream-sync
       - name: Create or update pull request
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           # A PAT/App token is needed if the PR should trigger CI (events from
           # GITHUB_TOKEN do not). Falls back to GITHUB_TOKEN.
