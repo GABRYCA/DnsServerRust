@@ -6,6 +6,31 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
+### Changed
+
+- Web console: refreshed every page beyond the dashboard. Navigation is now a
+  grouped, sticky sidebar (Overview, DNS, System) with icons instead of the
+  horizontal tab bar, all tabs share a page-header layout, and the dark,
+  light and amber palettes, cards, buttons, tables, forms, modals and focus
+  states were retuned for a calmer, less cluttered look. The layout adapts
+  from wide screens down to phones, with the sidebar collapsing to a scroll
+  strip.
+- Web console: zones show kind and disabled badges and render records as
+  structured rows with colour-coded type badges; cache, query logs, DHCP,
+  users, groups, apps and zone metadata use typed badges and monospaced
+  identifiers; list pages show clear empty-state messages.
+- Web console: settings and administration fields are grouped into labelled
+  sections with descriptions, restart-only fields carry a `restart` tag,
+  boolean options use toggle switches, security panels sit in a responsive
+  grid, and LDAP, SSO and cluster forms are split into readable sections.
+- Web console: query-log advanced filters (page size, order, date range) fold
+  behind a **More filters** disclosure; the DNS client has an intro and
+  shared answer styling; the DHCP scope editor is grouped by section.
+- README and compatibility docs describe the refreshed console; version
+  bumped to 0.9.0.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
