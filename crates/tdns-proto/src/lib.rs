@@ -19,6 +19,7 @@ pub mod dns {
     pub use hickory_proto::op::{
         Edns, Header, Message, MessageType, Metadata, OpCode, Query, ResponseCode,
     };
+    pub use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
     pub use hickory_proto::rr::rdata::{ANAME, CAA, NAPTR, SSHFP, TLSA};
     pub use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 }

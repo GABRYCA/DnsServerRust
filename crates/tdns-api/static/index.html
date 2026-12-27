@@ -623,6 +623,34 @@
   html.light .qr { background: #ffffff; }
   html.light .chart-tooltip { box-shadow: 0 6px 20px rgba(23, 33, 43, .16); }
   html.light .dropdown-menu, html.light .modal-content, html.light .toast-container .alert { box-shadow: 0 10px 28px rgba(23, 33, 43, .18); }
+  html.amber {
+    color-scheme: dark;
+    --bg: #000000; --panel: #1a1300; --panel-2: #140f00; --border: #4d3a00;
+    --text: #ffb000; --muted: #b38200; --accent: #ffc04d; --accent-dim: #3d2c00;
+    --ok: #a8d500; --warn: #ff9d00; --danger: #ff5c33;
+    --control-bg: #0a0800;
+    --button-bg: #231a00;
+    --button-hover: #2e2200;
+    --button-border-hover: #6b5000;
+    --danger-border: #5c2a12;
+    --danger-hover-bg: #2a1206;
+    --accent-ink: #1a1300;
+    --menu-bg: #1f1700;
+    --tooltip-bg: rgba(15, 10, 0, .96);
+    --toast-bg: #1a1300;
+    --heading-bg: rgba(255, 176, 0, .06);
+    --hover-bg: rgba(255, 176, 0, .08);
+    --chip-hover: rgba(255, 176, 0, .12);
+    --row-hover: rgba(255, 176, 0, .05);
+    --table-line: rgba(77, 58, 0, .6);
+    --alert-success-text: #c3e88d;
+    --alert-error-text: #ff9a8f;
+    --alert-warning-text: #ffd47a;
+    --alert-info-text: #ffd47a;
+  }
+  html.amber body { background: radial-gradient(1200px 500px at 20% -10%, #241a00 0%, var(--bg) 55%); }
+  html.amber .panel, html.amber .main-panel .panel-heading, html.amber .tab.active, html.amber .zone-sections .panel, html.amber .tab-pane > .panel { background: var(--panel); }
+  html.amber input:not([type="radio"]):not([type="checkbox"]), html.amber select, html.amber textarea, html.amber code, html.amber .record-list li, html.amber .answer-list li, html.amber .range-btn { background: var(--control-bg); }
 
   [hidden] { display: none !important; }
 
@@ -646,7 +674,7 @@
   <div class="row" id="session" hidden>
     <span class="muted" id="server-domain"></span>
     <span class="muted" id="uptime"></span>
-    <button class="ghost" id="theme-toggle" type="button" title="Switch light or dark theme">Theme</button>
+    <button class="ghost" id="theme-toggle" type="button" title="Change console theme" aria-haspopup="menu" aria-expanded="false">Theme</button>
     <button class="ghost" id="logout" type="button">Log out</button>
   </div>
 </header>
@@ -937,6 +965,20 @@
               <button class="primary" type="submit">Create zone</button>
             </form>
           </div>
+          <div class="row" style="margin-bottom:10px">
+            <label for="optZonesPerPage" style="margin:0">Zones per page</label>
+            <select id="optZonesPerPage" style="width:110px">
+              <option value="10" selected>10</option>
+              <option value="25">25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="250">250</option>
+              <option value="500">500</option>
+            </select>
+            <button type="button" class="btn-small" id="zones-prev">&lsaquo; Previous</button>
+            <span class="muted" id="zones-page-status"></span>
+            <button type="button" class="btn-small" id="zones-next">Next &rsaquo;</button>
+          </div>
           <ul id="zone-list" class="zone-list"></ul>
         </div>
 
@@ -952,6 +994,10 @@
             </div>
           </div>
           <p class="muted" id="zone-meta"></p>
+          <div class="row" style="margin-bottom:10px">
+            <input id="zone-record-filter" placeholder="Filter records" aria-label="Filter records" style="width:240px">
+            <label class="check"><input type="checkbox" id="zone-hide-dnssec"> Hide DNSSEC records</label>
+          </div>
           <ul id="record-list" class="record-list"></ul>
           <form class="inline" id="add-record-form">
             <input id="new-record" placeholder="www 300 IN A 192.0.2.1" aria-label="BIND record line" required>
@@ -1740,6 +1786,32 @@
               <option value="ANY">ANY</option>
             </select>
           </div>
+          <div class="filter-field">
+            <label for="optQueryLogsEntriesPerPage">Logs Per Page</label>
+            <select id="optQueryLogsEntriesPerPage">
+              <option value="10">10</option>
+              <option value="25" selected>25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="250">250</option>
+              <option value="500">500</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="optQueryLogsDescendingOrder">Order</label>
+            <select id="optQueryLogsDescendingOrder">
+              <option value="true" selected>Newest First</option>
+              <option value="false">Oldest First</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="txtQueryLogStart">From</label>
+            <input type="datetime-local" id="txtQueryLogStart">
+          </div>
+          <div class="filter-field">
+            <label for="txtQueryLogEnd">To</label>
+            <input type="datetime-local" id="txtQueryLogEnd">
+          </div>
           <div class="filter-actions">
             <button type="submit" class="primary" id="btnQueryLogsShow">Show</button>
             <button type="button" class="ghost" id="btnQueryLogsReset">Reset</button>
@@ -1815,6 +1887,12 @@
               <option value="ANY">ANY</option>
             </select>
             <button type="submit" class="primary" id="btnDnsClientResolve">Resolve</button>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <label class="check"><input type="checkbox" id="chkDnsClientRecursion" checked> Recursion Desired</label>
+            <label class="check"><input type="checkbox" id="chkDnsClientDnssec"> Enable DNSSEC Validation</label>
+            <label class="check"><input type="checkbox" id="chkDnsClientCheckingDisabled"> Checking Disabled</label>
+            <input type="text" id="txtDnsClientEDnsClientSubnet" placeholder="EDNS Client Subnet (optional, ip/prefix)" aria-label="EDNS Client Subnet" spellcheck="false" style="width:280px">
           </div>
         </form>
         <div id="divDnsClientLoader" class="modal-loader" hidden>
@@ -1968,12 +2046,39 @@
     }
   })();
 
-  // Light/dark console theme, remembered per browser.
-  function applyTheme(theme) {
-    document.documentElement.classList.toggle('light', theme === 'light');
-    try { localStorage.setItem('tdns.theme', theme); } catch (_) { /* ignore */ }
+  // Console theme: system, light, dark or amber, remembered per browser.
+  const THEME_KEY = 'tdns.theme';
+  const THEMES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark'], ['amber', 'Amber']];
+  const prefersLight = () => !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+  function readStored(key, fallback) {
+    try {
+      const value = localStorage.getItem(key);
+      return value === null ? fallback : value;
+    } catch (_) {
+      return fallback;
+    }
   }
-  try { applyTheme(localStorage.getItem('tdns.theme') || 'dark'); } catch (_) { applyTheme('dark'); }
+  function writeStored(key, value) {
+    try { localStorage.setItem(key, value); } catch (_) { /* ignore */ }
+  }
+  function currentTheme() {
+    const stored = readStored(THEME_KEY, 'system');
+    return THEMES.some(([value]) => value === stored) ? stored : 'system';
+  }
+  function applyTheme(theme) {
+    const resolved = theme === 'system' ? (prefersLight() ? 'light' : 'dark') : theme;
+    const root = document.documentElement;
+    root.classList.toggle('light', resolved === 'light');
+    root.classList.toggle('amber', resolved === 'amber');
+    writeStored(THEME_KEY, theme);
+  }
+  applyTheme(currentTheme());
+  if (window.matchMedia) {
+    const prefersLightMedia = window.matchMedia('(prefers-color-scheme: light)');
+    const onSystemThemeChange = () => { if (currentTheme() === 'system') applyTheme('system'); };
+    if (prefersLightMedia.addEventListener) prefersLightMedia.addEventListener('change', onSystemThemeChange);
+    else if (prefersLightMedia.addListener) prefersLightMedia.addListener(onSystemThemeChange);
+  }
 
   // ---------------------------------------------------------------------
   // Basic helpers and HTTP
@@ -3304,10 +3409,28 @@
 
   let modalQueryLogsBound = false;
 
+  function applyQueryLogsPrefs() {
+    const perPage = readStored('tdns.logsPerPage', '25');
+    const perPageSelect = $('optQueryLogsEntriesPerPage');
+    if (perPageSelect && perPageSelect.querySelector('option[value="' + perPage + '"]')) {
+      perPageSelect.value = perPage;
+    }
+    $('optQueryLogsDescendingOrder').value = readStored('tdns.logsOrder', 'true') === 'false' ? 'false' : 'true';
+  }
+
   function resetQueryLogsForm() {
     const form = $('frmQueryLogs');
     if (form) form.reset();
+    applyQueryLogsPrefs();
   }
+
+  applyQueryLogsPrefs();
+  $('optQueryLogsEntriesPerPage').addEventListener('change', () => {
+    writeStored('tdns.logsPerPage', $('optQueryLogsEntriesPerPage').value);
+  });
+  $('optQueryLogsDescendingOrder').addEventListener('change', () => {
+    writeStored('tdns.logsOrder', $('optQueryLogsDescendingOrder').value);
+  });
 
   function openQueryLogs(options) {
     options = options || {};
@@ -3435,7 +3558,15 @@
   async function loadQueryLogs(pageNumber) {
     if (!token) return;
     const page = pageNumber === undefined || pageNumber === null ? queryLogsPage : pageNumber;
-    const params = { pageNumber: String(page), entriesPerPage: '25', descendingOrder: 'true' };
+    const params = {
+      pageNumber: String(page),
+      entriesPerPage: $('optQueryLogsEntriesPerPage').value || '25',
+      descendingOrder: $('optQueryLogsDescendingOrder').value === 'false' ? 'false' : 'true',
+    };
+    const start = $('txtQueryLogStart').value;
+    const end = $('txtQueryLogEnd').value;
+    if (start) params.start = new Date(start).toISOString();
+    if (end) params.end = new Date(end).toISOString();
     const qname = $('txtQueryLogQName').value.trim();
     const clientIp = $('txtQueryLogClientIpAddress').value.trim();
     const protocol = $('optQueryLogsProtocol').value;
@@ -3489,7 +3620,12 @@
   function renderDnsClientResult(result) {
     const rcode = result && result.rcode !== undefined ? String(result.rcode) : '';
     const authoritative = result && result.authoritative ? 'true' : 'false';
-    $('divDnsClientSummary').textContent = 'Response Code: ' + rcode + ' | Authoritative: ' + authoritative;
+    const authenticated = result && result.authenticatedData ? 'true' : 'false';
+    const recursionAvailable = result && result.recursionAvailable ? 'true' : 'false';
+    $('divDnsClientSummary').textContent = 'Response Code: ' + rcode +
+      ' | Authoritative: ' + authoritative +
+      ' | DNSSEC Authenticated: ' + authenticated +
+      ' | Recursion Available: ' + recursionAvailable;
     fillAnswerList('listDnsClientAnswers', result && Array.isArray(result.answers) ? result.answers : []);
     fillAnswerList('listDnsClientAuthorities', result && Array.isArray(result.authorities) ? result.authorities : []);
     fillAnswerList('listDnsClientAdditionals', result && Array.isArray(result.additionals) ? result.additionals : []);
@@ -3504,11 +3640,21 @@
       return;
     }
     const type = $('optDnsClientType').value;
+    const params = new URLSearchParams({ name: domain, type });
+    if (!$('chkDnsClientRecursion').checked) params.set('rd', 'false');
+    if ($('chkDnsClientDnssec').checked) params.set('do', 'true');
+    if ($('chkDnsClientCheckingDisabled').checked) params.set('cd', 'true');
+    const ecs = $('txtDnsClientEDnsClientSubnet').value.trim();
+    if (ecs) params.set('ecs', ecs);
+    writeStored('tdns.dnsClientRd', $('chkDnsClientRecursion').checked ? 'true' : 'false');
+    writeStored('tdns.dnsClientDnssec', $('chkDnsClientDnssec').checked ? 'true' : 'false');
+    writeStored('tdns.dnsClientCd', $('chkDnsClientCheckingDisabled').checked ? 'true' : 'false');
+    writeStored('tdns.dnsClientEcs', ecs);
     $('divDnsClientAlert').replaceChildren();
     $('divDnsClientResult').hidden = true;
     $('divDnsClientLoader').hidden = false;
     try {
-      const result = await api('/api/dnsClient/resolve?name=' + encodeURIComponent(domain) + '&type=' + encodeURIComponent(type));
+      const result = await api('/api/dnsClient/resolve?' + params.toString());
       if (!token) return;
       renderDnsClientResult(result);
     } catch (error) {
@@ -3518,6 +3664,11 @@
       if (token) $('divDnsClientLoader').hidden = true;
     }
   }
+
+  $('chkDnsClientRecursion').checked = readStored('tdns.dnsClientRd', 'true') !== 'false';
+  $('chkDnsClientDnssec').checked = readStored('tdns.dnsClientDnssec', 'false') === 'true';
+  $('chkDnsClientCheckingDisabled').checked = readStored('tdns.dnsClientCd', 'false') === 'true';
+  $('txtDnsClientEDnsClientSubnet').value = readStored('tdns.dnsClientEcs', '');
 
   function openDnsClient(domain, type) {
     $('divDnsClientAlert').replaceChildren();
@@ -3668,10 +3819,33 @@
     return button;
   }
 
-  async function loadZones() {
+  let zonesPage = 1;
+  let zonesTotalPages = 0;
+  let zonesTotalCount = 0;
+  let currentZoneRecords = [];
+
+  function zonesPerPage() {
+    const value = Number(readStored('tdns.zonesPerPage', '10'));
+    return [10, 25, 50, 100, 250, 500].includes(value) ? value : 10;
+  }
+
+  async function loadZones(page) {
+    const target = page === undefined ? zonesPage : page;
     try {
-      const data = await compatCall('/api/zones/list', {});
+      const data = await compatCall('/api/zones/list', {
+        pageNumber: String(target),
+        zonesPerPage: String(zonesPerPage()),
+      });
       const zones = (data && data.zones) || [];
+      zonesPage = Number(data.pageNumber) || 1;
+      zonesTotalPages = Number(data.totalPages) || 0;
+      zonesTotalCount = Number(data.totalZones) || zones.length;
+      $('optZonesPerPage').value = String(zonesPerPage());
+      $('zones-page-status').textContent = zonesTotalPages > 0
+        ? 'Page ' + zonesPage + ' of ' + zonesTotalPages + ' (' + zonesTotalCount + ' zones)'
+        : 'No zones';
+      $('zones-prev').disabled = zonesPage <= 1;
+      $('zones-next').disabled = zonesTotalPages === 0 || zonesPage >= zonesTotalPages;
       const list = $('zone-list');
       list.replaceChildren();
       if (!zones.length) {
@@ -3718,15 +3892,14 @@
         item.textContent = 'No records.';
         list.append(item);
       } else {
-        for (const record of detail.records) {
-          const item = document.createElement('li');
-          item.textContent = record;
-          list.append(item);
-        }
+        currentZoneRecords = detail.records.slice();
+        renderZoneRecords();
       }
     } catch (error) {
       if (!token) return;
       $('zone-meta').textContent = 'Zone is disabled or not loaded. Enable it to view records.';
+      currentZoneRecords = [];
+      $('record-list').replaceChildren();
     }
     await loadZones();
     await loadZoneOptions(name);
@@ -3760,6 +3933,48 @@
       if (selectedZone === name && token) $('zone-rollover-status').textContent = 'No active ZSK rollover.';
     }
   }
+
+  function isDnssecRecord(line) {
+    return /(^|\s)(RRSIG|NSEC3PARAM|NSEC3|NSEC|DNSKEY|CDNSKEY|CDS)(\s|$)/i.test(line);
+  }
+
+  function renderZoneRecords() {
+    const list = $('record-list');
+    list.replaceChildren();
+    const filter = $('zone-record-filter').value.trim().toLowerCase();
+    const hide = $('zone-hide-dnssec').checked;
+    const records = currentZoneRecords.filter((record) => {
+      if (hide && isDnssecRecord(record)) return false;
+      return !filter || record.toLowerCase().includes(filter);
+    });
+    if (!records.length) {
+      const item = document.createElement('li');
+      item.className = 'muted';
+      item.textContent = currentZoneRecords.length
+        ? 'No records match the current filter.'
+        : 'No records.';
+      list.append(item);
+      return;
+    }
+    for (const record of records) {
+      const item = document.createElement('li');
+      item.textContent = record;
+      list.append(item);
+    }
+  }
+
+  $('zone-record-filter').addEventListener('input', renderZoneRecords);
+  $('zone-hide-dnssec').checked = readStored('tdns.hideDnssecRecords', 'false') === 'true';
+  $('zone-hide-dnssec').addEventListener('change', () => {
+    writeStored('tdns.hideDnssecRecords', $('zone-hide-dnssec').checked ? 'true' : 'false');
+    renderZoneRecords();
+  });
+  $('optZonesPerPage').addEventListener('change', () => {
+    writeStored('tdns.zonesPerPage', $('optZonesPerPage').value);
+    loadZones(1);
+  });
+  $('zones-prev').addEventListener('click', () => { if (zonesPage > 1) loadZones(zonesPage - 1); });
+  $('zones-next').addEventListener('click', () => { if (zonesPage < zonesTotalPages) loadZones(zonesPage + 1); });
 
   async function zoneDnssecAction(action) {
     if (!selectedZone) return;
@@ -5306,13 +5521,20 @@
       if (button.dataset.admintab === 'cluster') loadClusterStatus();
     });
   });
-  $('theme-toggle').addEventListener('click', () => {
-    applyTheme(document.documentElement.classList.contains('light') ? 'dark' : 'light');
-    if (dashboardLoaded && currentTab === 'dashboard') {
-      renderMainLegend();
-      for (const id of PIE_IDS) renderPieLegend(id);
-      drawAllCharts();
-    }
+  $('theme-toggle').addEventListener('click', (event) => {
+    event.stopPropagation();
+    const active = currentTheme();
+    openRowMenu($('theme-toggle'), THEMES.map(([value, label]) => ({
+      label: label + (value === active ? ' \u2713' : ''),
+      action: () => {
+        applyTheme(value);
+        if (dashboardLoaded && currentTab === 'dashboard') {
+          renderMainLegend();
+          for (const id of PIE_IDS) renderPieLegend(id);
+          drawAllCharts();
+        }
+      },
+    })));
   });
 
   // ---------------------------------------------------------------------

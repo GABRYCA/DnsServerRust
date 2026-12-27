@@ -904,6 +904,15 @@ Resolves a query through the same pipeline used by UDP/TCP/DoH (authoritative zo
 cache, forwarder/recursor). `name` is required; `type` defaults to `A` when absent or empty.
 Standard record type mnemonics are accepted (`A`, `AAAA`, `MX`, `TXT`, ...).
 
+Optional parameters:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `rd` | `true` | Recursion desired bit. `false` gives an authoritative-only answer. |
+| `do` | `false` | Send the EDNS DNSSEC OK bit, so signed records are returned. |
+| `cd` | `false` | Send the Checking Disabled bit, so the recursor trusts upstream data without validating it. |
+| `ecs` | none | EDNS Client Subnet, `ip` or `ip/prefix` (IPv4 or IPv6). A bare address uses /24 or /56. The prefix must be 1 to 32 (IPv4) or 1 to 128 (IPv6). |
+
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" \
   'http://127.0.0.1:5380/api/dnsClient/resolve?name=www.example.com&type=A'
@@ -913,6 +922,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 {
   "rcode": "NOERROR",
   "authoritative": true,
+  "authenticatedData": false,
+  "recursionAvailable": true,
   "answers": ["www.example.com. 300 IN A 192.0.2.1"],
   "authorities": [],
   "additionals": []
@@ -920,6 +931,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 ```
 
 - `rcode` is an uppercase mnemonic (`NOERROR`, `NXDOMAIN`, `SERVFAIL`, `REFUSED`, ...).
+- `authenticatedData` is the AD bit: `true` only for a fully validated, secure answer.
+- `recursionAvailable` is the RA bit.
 - The HTTP status is `200` even when the DNS result is an error; inspect `rcode`.
 - The recursion ACL applies to the client IP, exactly as for DoH: a recursive lookup from a
   disallowed client returns `REFUSED` (authoritative answers are unaffected).

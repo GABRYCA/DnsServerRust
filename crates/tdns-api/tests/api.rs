@@ -466,6 +466,40 @@ async fn dns_client_resolves_zone_record() {
 }
 
 #[tokio::test]
+async fn dns_client_options_are_validated() {
+    let server = TestServer::new();
+    let token = server.login().await;
+    create_zone(&server, &token, "example.com").await;
+    add_record(&server, &token, "example.com", "www 300 IN A 192.0.2.1").await;
+
+    let query = with_connect_info(with_token(
+        request(
+            Method::GET,
+            "/api/dnsClient/resolve?name=www.example.com&type=A&do=true&rd=false&ecs=198.51.100.0/24",
+        ),
+        &token,
+    ));
+    let (status, _, body) = server.send(query).await;
+    assert_eq!(status, StatusCode::OK);
+    let value = body_json(&body);
+    assert_eq!(value["rcode"], "NOERROR");
+    assert_eq!(value["authenticatedData"], false);
+    assert!(value.get("recursionAvailable").is_some());
+
+    for query in ["ecs=not-an-ip", "ecs=198.51.100.0/33", "ecs=2001:db8::/129"] {
+        let request = with_connect_info(with_token(
+            request(
+                Method::GET,
+                &format!("/api/dnsClient/resolve?name=www.example.com&{query}"),
+            ),
+            &token,
+        ));
+        let (status, _, _) = server.send(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn api_token_can_authenticate() {
     let server = TestServer::new();
     let token = server.login().await;

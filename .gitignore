@@ -32,6 +32,9 @@ coverage/
 *.profraw
 lcov.info
 
+# Local research notes and screenshots
+/.notes/
+
 # Temporary files
 *.tmp
 *.swp

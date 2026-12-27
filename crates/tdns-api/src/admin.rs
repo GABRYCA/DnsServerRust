@@ -14,7 +14,7 @@ use tdns_core::{
     blocklist::BlocklistStats,
 };
 use tdns_proto::{
-    dns::{Message, Query as DnsQuery, Record, RecordType},
+    dns::{ClientSubnet, Edns, EdnsOption, Message, Query as DnsQuery, Record, RecordType},
     message::RequestView,
 };
 
@@ -501,9 +501,45 @@ pub struct ResolveParams {
     name: Option<String>,
     #[serde(rename = "type")]
     record_type: Option<String>,
+    /// Recursion desired (default true, like the console's DNS Client).
+    rd: Option<bool>,
+    /// Set the EDNS DNSSEC OK (DO) bit so signed records are returned.
+    #[serde(rename = "do")]
+    dnssec_ok: Option<bool>,
+    /// Set the Checking Disabled (CD) bit to skip validation.
+    cd: Option<bool>,
+    /// EDNS Client Subnet, `ip` or `ip/prefix` (IPv4 or IPv6).
+    ecs: Option<String>,
+}
+
+/// Parse an EDNS Client Subnet from `ip` or `ip/prefix`. A bare address uses
+/// the configured-family default prefix (/24 for IPv4, /56 for IPv6).
+fn parse_ecs(raw: &str) -> Result<ClientSubnet, ApiError> {
+    let raw = raw.trim();
+    let (addr_raw, prefix_raw) = match raw.split_once('/') {
+        Some((addr, prefix)) => (addr.trim(), Some(prefix.trim())),
+        None => (raw, None),
+    };
+    let address: std::net::IpAddr = addr_raw
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("invalid ECS address {addr_raw:?}")))?;
+    let max_prefix: u8 = if address.is_ipv4() { 32 } else { 128 };
+    let default_prefix: u8 = if address.is_ipv4() { 24 } else { 56 };
+    let prefix: u8 = match prefix_raw {
+        Some(value) => value
+            .parse()
+            .ok()
+            .filter(|prefix: &u8| (1..=max_prefix).contains(prefix))
+            .ok_or_else(|| ApiError::bad_request(format!("invalid ECS prefix {value:?}")))?,
+        None => default_prefix,
+    };
+    Ok(ClientSubnet::new(address, prefix, 0))
 }
 
 /// `GET /api/dnsClient/resolve?name=example.com&type=A`
+///
+/// Optional query parameters: `rd` (default true), `do` (DNSSEC OK),
+/// `cd` (checking disabled) and `ecs` (`ip` or `ip/prefix`).
 pub async fn resolve(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
@@ -518,10 +554,30 @@ pub async fn resolve(
             ApiError::bad_request(format!("invalid record type {value:?}: {error}"))
         })?,
     };
+    let ecs = match params
+        .ecs
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => Some(parse_ecs(raw)?),
+        None => None,
+    };
+    let dnssec_ok = params.dnssec_ok.unwrap_or(false);
 
     let mut message = Message::query();
-    message.metadata.recursion_desired = true;
+    message.metadata.recursion_desired = params.rd.unwrap_or(true);
+    message.metadata.checking_disabled = params.cd.unwrap_or(false);
     message.add_query(DnsQuery::query(name, record_type));
+    if dnssec_ok || ecs.is_some() {
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns.set_dnssec_ok(dnssec_ok);
+        if let Some(subnet) = ecs {
+            edns.options_mut().insert(EdnsOption::Subnet(subnet));
+        }
+        message.set_edns(edns);
+    }
 
     let view =
         RequestView::new(&message).map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -530,6 +586,8 @@ pub async fn resolve(
     Ok(Json(json!({
         "rcode": rcode_label(response.metadata.response_code),
         "authoritative": response.metadata.authoritative,
+        "authenticatedData": response.metadata.authentic_data,
+        "recursionAvailable": response.metadata.recursion_available,
         "answers": record_strings(&response.answers),
         "authorities": record_strings(&response.authorities),
         "additionals": record_strings(&response.additionals),

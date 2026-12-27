@@ -8,6 +8,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Web console theme menu with System, Light, Dark and Amber options (upstream's
+  amber mode), remembered per browser; the default follows the system theme.
+- Web console zone list paging: zones per page and previous/next controls,
+  persisted per browser, on top of the compat pagination parameters.
+- Web console zone records: a text filter and a "Hide DNSSEC records" toggle,
+  persisted per browser.
+- Web console query logs: logs per page, oldest/newest order and From/To time
+  range, persisted per browser.
+- DNS Client options: recursion desired, DNSSEC validation (EDNS DO bit),
+  checking disabled and EDNS Client Subnet; the result shows the AD and RA
+  bits. `GET /api/dnsClient/resolve` accepts `rd`, `do`, `cd` and `ecs`.
 - Native settings API (`POST /api/settings`) now accepts a deep-merged JSON
   patch of any configuration section, validates the whole document, applies
   live settings at once, reports startup-only changes in `restartRequired` and
