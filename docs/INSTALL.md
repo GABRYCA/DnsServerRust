@@ -27,7 +27,7 @@ sudo sh install.sh
 Install a specific release instead of the latest:
 
 ```sh
-sudo VERSION=v0.6.3 sh install.sh
+sudo VERSION=v0.6.4 sh install.sh
 ```
 
 Release archives are built automatically by GitHub Actions. A push to `master`
@@ -53,6 +53,21 @@ What it does:
    `API_LISTEN=0.0.0.0:5380` on the first install to write a LAN address
    instead.
 7. Installs `packaging/systemd/tdns.service` and runs `systemctl daemon-reload`.
+8. On an existing installation, restarts a running `tdns` service so it uses
+   the new binary. If it does not stay active, the previous binary and unit
+   are restored. Existing configuration, auth state, zones and logs stay.
+
+To update an existing installation, run the same script again:
+
+```sh
+sudo sh install.sh               # latest release
+sudo VERSION=v0.6.4 sh install.sh  # or a specific release
+```
+
+The script keeps `/etc/tdns`, so configuration, users, zones and logs are not
+lost. A running service is restarted automatically; a stopped service stays
+stopped and the script prints how to start it. If the service does not come
+back with the new binary, the script restores the previous binary and unit.
 
 Start it and check the result:
 

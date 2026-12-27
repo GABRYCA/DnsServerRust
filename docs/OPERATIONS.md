@@ -438,17 +438,23 @@ different liveness check.
 ### Install script (systemd)
 
 ```sh
-# Upgrade to a specific release (configuration is preserved)
-sudo VERSION=v0.6.3 sh install.sh
-sudo systemctl restart tdns
+# Upgrade to the latest release (configuration is preserved, the running
+# service is restarted automatically)
+sudo sh install.sh
 
-# Roll back
+# Upgrade to a specific release
+sudo VERSION=v0.6.4 sh install.sh
+
+# Roll back to an older release
 sudo VERSION=v0.6.3 sh install.sh
-sudo systemctl restart tdns
 ```
 
 Without `VERSION`, the script installs the latest GitHub release. It never
-overwrites an existing `/etc/tdns/tdns.toml`.
+overwrites an existing `/etc/tdns/tdns.toml`. On an update it checks the
+current config with the new binary before it changes anything, refreshes the
+systemd unit and restarts a running `tdns` service. If the service does not
+stay active, it restores the previous binary and unit. A stopped service
+stays stopped; start it with `sudo systemctl start tdns`.
 
 ### Docker
 

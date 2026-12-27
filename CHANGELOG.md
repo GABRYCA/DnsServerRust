@@ -6,6 +6,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-27
+
+### Changed
+
+- `scripts/install.sh` now updates an existing installation in one run. The
+  script validates the current `/etc/tdns/tdns.toml` with the new binary
+  before it changes anything, replaces the binary atomically, refreshes the
+  systemd unit and restarts a running `tdns` service with the new release.
+  If the service does not stay active, the previous binary and unit are
+  restored and the script exits non-zero. Configuration, auth state, zones
+  and logs are kept. A stopped service stays stopped; the script prints the
+  restart command. The script also reports the old and new version after the
+  update.
+
 ## [0.6.3] - 2026-12-27
 
 ### Added
@@ -789,7 +803,8 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.4
 [0.6.3]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.3
 [0.6.2]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.2
 [0.6.1]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.1

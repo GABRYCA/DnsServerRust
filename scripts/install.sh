@@ -3,7 +3,7 @@
 #
 # Usage:
 #   sudo sh install.sh                  # latest release
-#   sudo VERSION=v0.6.3 sh install.sh    # specific release
+#   sudo VERSION=v0.6.4 sh install.sh    # specific release
 #   sudo API_LISTEN=0.0.0.0:5380 sh install.sh  # web console on all interfaces
 #
 # API_LISTEN sets the [api] listen address written to a new sample config.
@@ -14,6 +14,13 @@
 # binary to /usr/local/bin, creates the tdns system user and directories,
 # writes a sample /etc/tdns/tdns.toml when none exists, installs the systemd
 # unit and reloads systemd. Existing configuration is never overwritten.
+#
+# Run the same command on an existing installation to update it: the new
+# binary is validated against the current config, replaces the old binary
+# atomically, the systemd unit is refreshed and a running tdns service is
+# restarted with the new release. If the service does not stay active, the
+# previous binary and unit are restored. Configuration, auth state, zones and
+# logs are kept.
 set -eu
 
 REPO="GABRYCA/DnsServerRust"
@@ -22,6 +29,8 @@ PREFIX="${PREFIX:-/usr/local}"
 CONFIG_DIR="/etc/tdns"
 LOG_DIR="/var/log/tdns"
 SYSTEMD_DIR="/etc/systemd/system"
+SERVICE_NAME="tdns"
+UNIT_FILE="$SYSTEMD_DIR/$SERVICE_NAME.service"
 
 info() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -137,10 +146,10 @@ fi
 case "$RELEASE" in
     v[0-9]*) : ;;
     [0-9]*) RELEASE="v$RELEASE" ;;
-    *) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.3)" ;;
+    *) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.4)" ;;
 esac
 case "$RELEASE" in
-    *[!A-Za-z0-9._-]*) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.3)" ;;
+    *[!A-Za-z0-9._-]*) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.4)" ;;
 esac
 
 # --- Download and verify ----------------------------------------------------
@@ -173,6 +182,68 @@ BINARY="$TMP_DIR/$NAME/$BIN_NAME"
 if ! "$BINARY" version >/dev/null 2>&1; then
     die "$ARCHIVE cannot run on this system (is glibc 2.36+ installed?)"
 fi
+
+# --- Existing installation --------------------------------------------------
+
+IS_UPDATE=0
+if [ -e "$PREFIX/bin/$BIN_NAME" ] || [ -e "$SYSTEMD_DIR/tdns.service" ] || [ -e "$CONFIG_DIR/tdns.toml" ]; then
+    IS_UPDATE=1
+fi
+
+OLD_VERSION=""
+if [ -x "$PREFIX/bin/$BIN_NAME" ]; then
+    OLD_VERSION=$("$PREFIX/bin/$BIN_NAME" version 2>/dev/null | head -n 1 || true)
+fi
+
+# Validate the existing configuration with the new binary before anything on
+# the system changes, so an upgrade cannot stop a working server.
+if [ -f "$CONFIG_DIR/tdns.toml" ]; then
+    info "validating $CONFIG_DIR/tdns.toml with $RELEASE"
+    if ! (cd "$CONFIG_DIR" && "$BINARY" check-config --config "$CONFIG_DIR/tdns.toml" >/dev/null); then
+        die "$RELEASE rejected $CONFIG_DIR/tdns.toml; nothing was changed (check with: $BINARY check-config --config $CONFIG_DIR/tdns.toml)"
+    fi
+fi
+
+# Remember the service state and the previous files so a failed restart can
+# roll back to the working installation.
+HAVE_SYSTEMD=0
+SERVICE_WAS_ACTIVE=0
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    HAVE_SYSTEMD=1
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        SERVICE_WAS_ACTIVE=1
+    fi
+fi
+
+if [ -f "$PREFIX/bin/$BIN_NAME" ]; then
+    cp -p "$PREFIX/bin/$BIN_NAME" "$TMP_DIR/tdns.previous"
+fi
+
+rollback_and_die() {
+    if [ -f "$TMP_DIR/tdns.previous" ]; then
+        warn "restoring the previous binary and systemd unit"
+        if install -m 0755 "$TMP_DIR/tdns.previous" "$PREFIX/bin/.$BIN_NAME.new" &&
+            mv -f "$PREFIX/bin/.$BIN_NAME.new" "$PREFIX/bin/$BIN_NAME"; then
+            if [ "$HAD_OLD_UNIT" -eq 1 ] && [ -f "$TMP_DIR/tdns.service.previous" ]; then
+                install -m 0644 "$TMP_DIR/tdns.service.previous" "$UNIT_FILE"
+            elif [ "$HAD_OLD_UNIT" -eq 0 ]; then
+                rm -f "$UNIT_FILE"
+            fi
+            if [ "$HAVE_SYSTEMD" -eq 1 ]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                if systemctl restart "$SERVICE_NAME" >/dev/null 2>&1; then
+                    warn "$SERVICE_NAME restarted with the previous binary"
+                else
+                    warn "could not restart $SERVICE_NAME with the previous binary; check: systemctl status $SERVICE_NAME"
+                fi
+            fi
+        else
+            warn "could not restore the previous binary from $TMP_DIR/tdns.previous"
+        fi
+        die "upgrade to $RELEASE failed; the previous installation was restored"
+    fi
+    die "$SERVICE_NAME did not stay active with $RELEASE; check: journalctl -u $SERVICE_NAME -n 50 --no-pager"
+}
 
 # Replace atomically so upgrading while the service is running does not fail
 # with "Text file busy" and never leaves a half-written binary behind.
@@ -250,6 +321,8 @@ fi
 
 # --- systemd unit -----------------------------------------------------------
 
+UNIT_INSTALLED=0
+HAD_OLD_UNIT=0
 if command -v systemctl >/dev/null 2>&1; then
     SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     UNIT_SOURCE="$SCRIPT_DIR/../packaging/systemd/tdns.service"
@@ -261,14 +334,33 @@ if command -v systemctl >/dev/null 2>&1; then
             "$TMP_DIR/tdns.service.upstream" || die "cannot download the systemd unit"
         sed "s|/usr/local/bin/tdns|$PREFIX/bin/$BIN_NAME|g" "$TMP_DIR/tdns.service.upstream" > "$TMP_DIR/tdns.service"
     fi
-    install -m 0644 "$TMP_DIR/tdns.service" "$SYSTEMD_DIR/tdns.service"
-    if [ -d /run/systemd/system ]; then
-        systemctl daemon-reload
+    if [ -e "$UNIT_FILE" ]; then
+        cp -p "$UNIT_FILE" "$TMP_DIR/tdns.service.previous"
+        HAD_OLD_UNIT=1
+    fi
+    install -m 0644 "$TMP_DIR/tdns.service" "$UNIT_FILE"
+    UNIT_INSTALLED=1
+    if [ "$HAVE_SYSTEMD" -eq 1 ]; then
+        if ! systemctl daemon-reload; then
+            warn "systemctl daemon-reload failed"
+        fi
     else
         warn "systemd is not running; run 'systemctl daemon-reload' later"
     fi
 else
     warn "systemctl not found; skipping systemd unit installation"
+fi
+
+# --- Restart the service on an update ---------------------------------------
+
+SERVICE_RESTARTED=0
+if [ "$UNIT_INSTALLED" -eq 1 ] && [ "$HAVE_SYSTEMD" -eq 1 ] && [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+    info "restarting $SERVICE_NAME with $RELEASE"
+    if systemctl restart "$SERVICE_NAME" && sleep 2 && systemctl is-active --quiet "$SERVICE_NAME"; then
+        SERVICE_RESTARTED=1
+    else
+        rollback_and_die
+    fi
 fi
 
 # Warn when another resolver already owns port 53: starting tdns would fail
@@ -290,9 +382,28 @@ check_port_53() {
 }
 check_port_53
 
-info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
+if [ "$IS_UPDATE" -eq 1 ]; then
+    if [ -n "$OLD_VERSION" ] && [ "$OLD_VERSION" != "tdns ${RELEASE#v}" ]; then
+        info "updated $PREFIX/bin/$BIN_NAME ($OLD_VERSION -> $RELEASE, $TARGET)"
+    else
+        info "updated $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
+    fi
+else
+    info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $TARGET)"
+fi
 info "configuration: $CONFIG_DIR/tdns.toml"
-info "start with: systemctl enable --now tdns"
+if [ "$SERVICE_RESTARTED" -eq 1 ]; then
+    info "$SERVICE_NAME was restarted and runs $RELEASE"
+    info "check it with: systemctl status tdns; journalctl -u tdns -n 50 --no-pager"
+elif [ "$IS_UPDATE" -eq 1 ]; then
+    if [ "$HAVE_SYSTEMD" -eq 1 ]; then
+        info "restart to use the new binary: systemctl restart tdns"
+    else
+        info "systemd is not running; restart tdns to use the new binary"
+    fi
+else
+    info "start with: systemctl enable --now tdns"
+fi
 case "$API_LISTEN" in
     127.*:* | \[::1\]:* | localhost:*)
         info "web console: http://$API_LISTEN (loopback only)"

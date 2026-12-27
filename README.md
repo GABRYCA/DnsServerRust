@@ -63,7 +63,7 @@ The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
 ### Ubuntu / Debian (including ARM64)
 
 ```sh
-VERSION=v0.6.3 sh scripts/install.sh
+VERSION=v0.6.4 sh scripts/install.sh
 systemctl enable --now tdns
 ```
 
