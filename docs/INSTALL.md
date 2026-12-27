@@ -27,7 +27,7 @@ sudo sh install.sh
 Install a specific release instead of the latest:
 
 ```sh
-sudo VERSION=v0.6.2 sh install.sh
+sudo VERSION=v0.6.3 sh install.sh
 ```
 
 Release archives are built automatically by GitHub Actions. A push to `master`

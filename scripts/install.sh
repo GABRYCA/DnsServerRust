@@ -3,7 +3,7 @@
 #
 # Usage:
 #   sudo sh install.sh                  # latest release
-#   sudo VERSION=v0.6.2 sh install.sh    # specific release
+#   sudo VERSION=v0.6.3 sh install.sh    # specific release
 #   sudo API_LISTEN=0.0.0.0:5380 sh install.sh  # web console on all interfaces
 #
 # API_LISTEN sets the [api] listen address written to a new sample config.
@@ -137,10 +137,10 @@ fi
 case "$RELEASE" in
     v[0-9]*) : ;;
     [0-9]*) RELEASE="v$RELEASE" ;;
-    *) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.2)" ;;
+    *) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.3)" ;;
 esac
 case "$RELEASE" in
-    *[!A-Za-z0-9._-]*) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.2)" ;;
+    *[!A-Za-z0-9._-]*) die "invalid version '$RELEASE' (expected for example VERSION=v0.6.3)" ;;
 esac
 
 # --- Download and verify ----------------------------------------------------

@@ -6,6 +6,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-27
+
 ### Added
 
 - Web console theme menu with System, Light, Dark and Amber options (upstream's
@@ -787,7 +789,8 @@ catalog-zone clustering, LDAP/SSO).
   fails cleanly when a record cannot fit a TCP frame, and CNAME-only NODATA
   uses the negative SOA TTL.
 
-[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/GABRYCA/DnsServerRust/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.3
 [0.6.2]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.2
 [0.6.1]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.1
 [0.6.0]: https://github.com/GABRYCA/DnsServerRust/releases/tag/v0.6.0

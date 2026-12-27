@@ -439,11 +439,11 @@ different liveness check.
 
 ```sh
 # Upgrade to a specific release (configuration is preserved)
-sudo VERSION=v0.6.2 sh install.sh
+sudo VERSION=v0.6.3 sh install.sh
 sudo systemctl restart tdns
 
 # Roll back
-sudo VERSION=v0.6.2 sh install.sh
+sudo VERSION=v0.6.3 sh install.sh
 sudo systemctl restart tdns
 ```
 
