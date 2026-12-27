@@ -1520,6 +1520,11 @@ fn dashboard_stats_inner(state: &ApiState, incoming: &Incoming) -> Result<Value,
         "blockedZones": control.blocklist().blocked_overrides().len(),
         "allowListZones": blocklist_stats.allowed_rules,
         "blockListZones": blocklist_stats.blocked_rules,
+        // Lifetime latency and recent throughput for the console performance
+        // panel. Not part of the upstream schema; extra fields are additive.
+        "avgLatencyUs": control.stats().avg_latency_us(),
+        "latencySamples": control.stats().latency_samples(),
+        "qps1m": control.stats().qps_1m(),
     });
 
     Ok(json!({

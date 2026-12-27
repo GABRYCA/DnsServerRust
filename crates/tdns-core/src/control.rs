@@ -1292,12 +1292,14 @@ impl ServerControl {
         transport: Transport,
     ) -> Option<Message> {
         let budget = std::time::Duration::from_millis(self.config.server.query_timeout_ms.max(1));
-        match tokio::time::timeout(
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
             budget,
             crate::pipeline::resolve(self, request, peer, transport),
         )
-        .await
-        {
+        .await;
+        self.stats.record_latency(started.elapsed());
+        match outcome {
             Ok(outcome) => outcome,
             Err(_) => {
                 warn!(

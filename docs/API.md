@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.7.2** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.8.0** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.7.2` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.8.0` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -236,7 +236,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{   "status": "ok", "version": "0.7.2", "uptime_secs": 1234 }
+{   "status": "ok", "version": "0.8.0", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -464,7 +464,7 @@ returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `
 
 ```json
 {
-  "version": "0.7.2",
+  "version": "0.8.0",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -488,6 +488,8 @@ returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `
     "blocked_queries": 3,
     "qps_1m": 0.05,
     "qps_5m": 0.01,
+    "avg_latency_us": 410,
+    "latency_samples": 25,
     "by_source": [
       ["authoritative", 10], ["cache", 8], ["forwarder", 4], ["recursor", 0],
       ["blocked", 3], ["refused", 0], ["error", 0], ["other", 0]
@@ -524,6 +526,8 @@ Query counters, rates and cache statistics.
   "qpm_limited": 0,
   "qps_1m": 0.05,
   "qps_5m": 0.01,
+  "avg_latency_us": 410,
+  "latency_samples": 25,
   "by_source": [
     ["authoritative", 10], ["cache", 8], ["forwarder", 4], ["recursor", 0],
     ["blocked", 3], ["refused", 0], ["error", 0], ["other", 0]
@@ -1213,7 +1217,7 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/user/session/get` | Flat response; `invalid-token` when the session is missing or expired. |
 | `/api/dashboard/metrics/json` | Lifetime metrics as JSON, including `totalClients`. |
 | `/api/dashboard/metrics/text` | The same metrics as Prometheus-style text (raw body). |
-| `/api/dashboard/stats/get` | `type` = `lastHour` (default), `lastDay`, `lastWeek`, `lastMonth`, `lastYear` or `custom`; `start` and `end` (ISO 8601 date/time, UTC or with `Z`/offset) for `custom`; `utc` (boolean: ISO-8601 chart labels instead of formatted labels); `dontTrimQueryTypeData` (boolean, trims beyond 10 slices to `Others` by default). Returns `stats` (counters, `zones`, `cachedEntries`, `allowedZones`/`blockedZones` manual overrides, `allowListZones`/`blockListZones` loaded rules), `mainChartData`, `queryResponseChartData`, `queryTypeChartData`, `protocolTypeChartData`, `topClients`, `topDomains`, `topBlockedDomains`. Requires Dashboard VIEW. History is kept at minute/hour/day/month resolutions in memory (persisted with `server.stats_file`); there is no per-query zone/DO/EDNS breakdown. |
+| `/api/dashboard/stats/get` | `type` = `lastHour` (default), `lastDay`, `lastWeek`, `lastMonth`, `lastYear` or `custom`; `start` and `end` (ISO 8601 date/time, UTC or with `Z`/offset) for `custom`; `utc` (boolean: ISO-8601 chart labels instead of formatted labels); `dontTrimQueryTypeData` (boolean, trims beyond 10 slices to `Others` by default). Returns `stats` (counters, `zones`, `cachedEntries`, `allowedZones`/`blockedZones` manual overrides, `allowListZones`/`blockListZones` loaded rules, and the additive console metrics `avgLatencyUs`, `latencySamples` and `qps1m`), `mainChartData`, `queryResponseChartData`, `queryTypeChartData`, `protocolTypeChartData`, `topClients`, `topDomains`, `topBlockedDomains`. Requires Dashboard VIEW. History is kept at minute/hour/day/month resolutions in memory (persisted with `server.stats_file`); there is no per-query zone/DO/EDNS breakdown. |
 | `/api/dashboard/stats/getTop` | `type` and `start`/`end` as above; `statsType` = `TopClients`, `TopDomains` or `TopBlockedDomains`; `limit` clamped to `1..=1000` (default 1000). `TopClients` accepts `noReverseLookup` (accepted for compatibility; no reverse lookups are performed) and `onlyRateLimitedClients`. Returns `topClients`/`topDomains`/`topBlockedDomains`. Requires Dashboard VIEW. |
 | `/api/settings/get` | Current effective settings in the upstream shape (`version`, `uptimestamp`, server domain/endpoints, default TTLs, UDP payload size, DNSSEC validation, blocking type/TTL/addresses/sources, allow-list domains, recursion mode/ACL/forwarders/EDNS/ECS options, resolver retries/timeout, cache limits and serve-stale/prefetch settings) plus `temporaryDisableBlockingTill` while a temporary disable is active. `forwarders` holds strings in endpoint syntax (`[udp://|tcp://|https://|tls://|doq://]host[:port][/path] [(pinned-ip)]`) and `forwarderProtocol` holds `Udp`, `Tcp`, `Tls`, `Https` or `Doq`. Requires Settings VIEW. Config-file-only settings with no upstream counterpart are not included. |
 | `/api/settings/set` | Accepts the upstream settings parameters returned by `/api/settings/get`. `forwarders` takes one entry per line (or comma-separated plain addresses) using the same endpoint syntax: plain `ip`/`ip:port` keeps the flat list, while URLs, hostnames or pinned IPs become structured upstream endpoints; `forwarderProtocol` sets the transport for entries without a scheme (field order does not matter). Startup-only parameters (`dnsServerDomain`, `defaultRecordTtl`, `defaultNsRecordTtl`, `defaultSoaRecordTtl`, `udpPayloadSize`/`ednsUdpPayloadSize`, `dnssecValidation`, `qnameMinimization`, `saveCache`, `cacheMaximumEntries`, `cacheMaximumBytes`) are persisted into the next configuration; live settings (recursion/forwarders, ACLs, EDNS/ECS including the IPv4/IPv6 overrides, resolver retries/timeout, randomize name, blocking options, block-list update interval, `blockListUrls`/`allowListUrls`/`blockListFilePaths`, allow-list domains, cache TTL bounds, serve-stale and prefetch values, `enableBlocking`) are applied through the runtime overlay; changes to block-list sources reload the lists immediately. Startup-only changes are listed in `response.restartRequired`. Invalid values (including `h3://` upstreams) return an error. Requires Settings MODIFY. |

@@ -689,6 +689,8 @@ pub struct Stats {
     dropped: AtomicU64,
     stale_served: AtomicU64,
     qpm_limited: AtomicU64,
+    latency_total_us: AtomicU64,
+    latency_samples: AtomicU64,
     ring: QpsRing,
     history: Mutex<StatsHistory>,
     unique_clients: Mutex<BTreeSet<String>>,
@@ -710,6 +712,8 @@ impl Stats {
             dropped: AtomicU64::new(0),
             stale_served: AtomicU64::new(0),
             qpm_limited: AtomicU64::new(0),
+            latency_total_us: AtomicU64::new(0),
+            latency_samples: AtomicU64::new(0),
             ring: QpsRing::new(),
             history: Mutex::new(StatsHistory::default()),
             unique_clients: Mutex::new(BTreeSet::new()),
@@ -725,6 +729,34 @@ impl Stats {
     /// Count one query rejected by the QPM limiter.
     pub fn record_qpm_limited(&self) {
         self.qpm_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add one end-to-end query latency sample (request received to response
+    /// built). The mean is served by [`Stats::avg_latency_us`].
+    pub fn record_latency(&self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.latency_total_us.fetch_add(micros, Ordering::Relaxed);
+        self.latency_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Mean end-to-end query latency in microseconds since start, or `0` when
+    /// no sample has been recorded yet.
+    pub fn avg_latency_us(&self) -> u64 {
+        let samples = self.latency_samples.load(Ordering::Relaxed);
+        self.latency_total_us
+            .load(Ordering::Relaxed)
+            .checked_div(samples)
+            .unwrap_or(0)
+    }
+
+    /// Number of latency samples recorded (one per completed query).
+    pub fn latency_samples(&self) -> u64 {
+        self.latency_samples.load(Ordering::Relaxed)
+    }
+
+    /// Mean queries per second over the last minute.
+    pub fn qps_1m(&self) -> f64 {
+        self.ring.sum(unix_now(), 60) as f64 / 60.0
     }
 
     /// Record one answered query without client, domain or transport details.
@@ -1144,6 +1176,8 @@ impl Stats {
             qpm_limited: self.qpm_limited.load(Ordering::Relaxed),
             qps_1m: self.ring.sum(now, 60) as f64 / 60.0,
             qps_5m: self.ring.sum(now, 300) as f64 / 300.0,
+            avg_latency_us: self.avg_latency_us(),
+            latency_samples: self.latency_samples.load(Ordering::Relaxed),
             by_source: QuerySource::ALL
                 .iter()
                 .map(|source| {
@@ -1464,6 +1498,10 @@ pub struct StatsSnapshot {
     pub qpm_limited: u64,
     pub qps_1m: f64,
     pub qps_5m: f64,
+    /// Mean end-to-end query latency in microseconds (`0` with no samples).
+    pub avg_latency_us: u64,
+    /// Number of latency samples behind `avg_latency_us`.
+    pub latency_samples: u64,
     pub by_source: Vec<(String, u64)>,
     pub by_rcode: Vec<(String, u64)>,
     pub by_qtype: Vec<(String, u64)>,
@@ -1511,6 +1549,19 @@ mod tests {
             false,
             false,
         );
+    }
+
+    #[test]
+    fn averages_query_latency() {
+        let stats = Stats::new();
+        assert_eq!(stats.avg_latency_us(), 0);
+        stats.record_latency(Duration::from_micros(500));
+        stats.record_latency(Duration::from_micros(1500));
+        assert_eq!(stats.latency_samples(), 2);
+        assert_eq!(stats.avg_latency_us(), 1000);
+        let snapshot = stats.snapshot(crate::cache::CacheStats::default());
+        assert_eq!(snapshot.avg_latency_us, 1000);
+        assert_eq!(snapshot.latency_samples, 2);
     }
 
     #[test]

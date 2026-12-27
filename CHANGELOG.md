@@ -6,6 +6,27 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
+### Added
+
+- Web console: a **Server performance** panel under Top Clients shows the mean
+  end-to-end response time, queries per second over the last minute, cache hit
+  rate and drop rate for the selected range. Response time is measured once per
+  query in the shared `ServerControl::resolve_transport` path and reported by
+  `/api/dashboard/stats` (`avg_latency_us`, `latency_samples`) and the compat
+  `/api/dashboard/stats/get` response (`avgLatencyUs`, `latencySamples`,
+  `qps1m`).
+
+### Changed
+
+- Web console: the dashboard metrics are now a six-column grid of tinted cards
+  with colour-coded accents instead of a dense row of solid blocks. Navigation
+  uses a segmented pill bar, typography uses tabular numerals and a tighter
+  scale, and the dark, light and amber palettes were retuned for contrast.
+  The mobile header stacks and the tab bar scrolls horizontally, so the console
+  no longer overflows on narrow screens.
+
 ## [0.7.2] - 2026-12-27
 
 ### Changed
