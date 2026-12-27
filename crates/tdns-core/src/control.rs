@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -417,6 +417,9 @@ pub struct ServerControl {
     cookies: Arc<crate::cookies::CookieService>,
     /// Latest release information from the background update check.
     update_info: RwLock<Option<crate::release::ReleaseInfo>>,
+    /// Set when a self-update asks the process to exit for a restart after
+    /// the final state snapshot was written.
+    restart_requested: AtomicBool,
 }
 
 impl ServerControl {
@@ -523,7 +526,8 @@ impl ServerControl {
         // Query statistics survive restarts when a state file is configured.
         // A missing, corrupt or incompatible file starts the counters cold
         // instead of failing the boot.
-        let stats = match config.server.stats_file.as_deref() {
+        let stats_path = config.server.stats_path();
+        let stats = match stats_path.as_deref() {
             Some(path) => match StatsState::load(path) {
                 Ok(Some(state)) => {
                     info!(
@@ -572,6 +576,7 @@ impl ServerControl {
             apps: Arc::new(apps),
             cookies,
             update_info: RwLock::new(None),
+            restart_requested: AtomicBool::new(false),
         }))
     }
 
@@ -923,8 +928,8 @@ impl ServerControl {
     /// Persist the query statistics (`server.stats_file`) and the cache
     /// snapshot (`cache.persist`) when configured. No-op otherwise.
     pub async fn save_persisted_state(&self) -> Result<()> {
-        if let Some(path) = self.config.server.stats_file.as_deref() {
-            self.stats.state().save(path)?;
+        if let Some(path) = self.config.server.stats_path() {
+            self.stats.state().save(&path)?;
         }
         if let Some(path) = self.config.cache.persist_path() {
             self.cache.save_snapshot(&path).await?;
@@ -980,6 +985,17 @@ impl ServerControl {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown.is_cancelled()
+    }
+
+    /// Ask the process to exit non-zero for a restart after the final state
+    /// snapshot is written (used by the self-update endpoint).
+    pub fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a self-update requested a restart after shutdown.
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
     }
 
     /// Register the running DHCP server so the HTTP API can reach it.

@@ -366,8 +366,9 @@ async fn settings_cache_persistence_change_requires_restart() {
             .any(|field| field == "cache.persist/persistFile"),
         "{value}"
     );
-    // The running cache keeps the startup persistence settings.
-    assert!(!server.control.cache().config().persist);
+    // The running cache keeps the startup persistence settings (persistence
+    // is enabled by default, with the default snapshot file).
+    assert!(server.control.cache().config().persist);
     assert!(server.control.cache().config().persist_file.is_none());
 }
 

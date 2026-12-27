@@ -36,6 +36,8 @@ Binding port 53 as a non-root user on a host requires `CAP_NET_BIND_SERVICE`
 | `/etc/tdns/tdns.toml` | Main configuration file |
 | `/etc/tdns/zones/` | BIND-format zone files (`zones.dir`) |
 | `/etc/tdns/auth.json` | Hashed admin password and API token (mode 0600) |
+| `/etc/tdns/data/stats.json` | Query statistics and dashboard history, saved on clean shutdown/restart (`server.stats_file`) |
+| `/etc/tdns/data/cache.json` | Unexpired cache entries and counters, saved on clean shutdown/restart (`cache.persist_file`) |
 | `/var/log/tdns/` | Log files when `logging.file` is set to this directory |
 
 The install script and the container image use the same layout. In Docker the
@@ -80,6 +82,9 @@ edns_cookies_enabled = false
 # EDNS Padding (RFC 7830/8467) on encrypted transports when requested.
 edns_padding_enabled = true
 edns_padding_block_size = 468
+# Query statistics persist across restarts (default data/stats.json; set an
+# empty string to disable). Saved once on clean shutdown or update restart.
+stats_file = "data/stats.json"
 
 [recursion]
 # allow | deny | allowOnlyForPrivateNetworks | useSpecifiedNetworkAcl
@@ -113,6 +118,9 @@ max_bytes = 268435456               # approximate memory budget
 min_ttl = 0
 max_ttl = 86400
 negative_ttl = 300
+# Cache snapshot persistence across restarts (default on, data/cache.json).
+persist = true
+# persist_file = "data/cache.json"
 
 [zones]
 dir = "/etc/tdns/zones"
@@ -169,6 +177,9 @@ max_file_days = 30                  # delete rotated logs older than this (0 = k
 | `TDNS_FORWARDER_PROTOCOL` | `recursion.forwarder_protocol` (`udp`, `tcp`, `tls`, `https`) |
 | `TDNS_UPSTREAM_ENDPOINTS` | `recursion.upstream_endpoints` (comma-separated `host (ip:port)` / `https://host/path (ip)` entries) |
 | `TDNS_CACHE_ENABLED` | `cache.enabled` |
+| `TDNS_CACHE_PERSIST` | `cache.persist` (default `true`) |
+| `TDNS_CACHE_PERSIST_FILE` | `cache.persist_file` |
+| `TDNS_STATS_FILE` | `server.stats_file` (default `data/stats.json`) |
 | `TDNS_ZONES_DIR` | `zones.dir` |
 | `TDNS_BLOCKLIST_ENABLED` | `blocklist.enabled` |
 | `TDNS_BLOCKLIST_FILES` | `blocklist.files` (comma-separated) |
@@ -462,7 +473,9 @@ overwrites an existing `/etc/tdns/tdns.toml`. On an update it checks the
 current config with the new binary before it changes anything, refreshes the
 systemd unit and restarts a running `tdns` service. If the service does not
 stay active, it restores the previous binary and unit. A stopped service
-stays stopped; start it with `sudo systemctl start tdns`.
+stays stopped; start it with `sudo systemctl start tdns`. The restart is a
+clean stop: query statistics and the cache snapshot are written to
+`/etc/tdns/data/` before the old process exits and loaded by the new one.
 
 ### Docker
 

@@ -458,14 +458,6 @@ impl Config {
         {
             return Err(Error::Config("cache.persist_file must not be empty".into()));
         }
-        if self
-            .server
-            .stats_file
-            .as_ref()
-            .is_some_and(|path| path.as_os_str().is_empty())
-        {
-            return Err(Error::Config("server.stats_file must not be empty".into()));
-        }
         if !(1..=60).contains(&self.server.qpm_sample_minutes) {
             return Err(Error::Config(
                 "server.qpm_sample_minutes must be between 1 and 60".into(),
@@ -602,7 +594,7 @@ pub struct ServerConfig {
     /// Response padding block size in octets (RFC 8467 recommends 468).
     pub edns_padding_block_size: u16,
     /// File where lifetime query statistics are persisted across restarts.
-    /// `None` disables stats persistence.
+    /// Defaults to `data/stats.json`; an empty path disables persistence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats_file: Option<PathBuf>,
     /// Check GitHub for a newer release in the background and show it in the
@@ -610,6 +602,20 @@ pub struct ServerConfig {
     pub update_check: bool,
     /// How often the release check runs, in seconds.
     pub update_check_interval_secs: u64,
+}
+
+/// Default stats state file when `server.stats_file` is not configured.
+pub const DEFAULT_STATS_FILE: &str = "data/stats.json";
+
+impl ServerConfig {
+    /// Where lifetime query statistics are persisted, or `None` when
+    /// persistence is disabled with an empty `stats_file`.
+    pub fn stats_path(&self) -> Option<PathBuf> {
+        self.stats_file
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+    }
 }
 
 /// One query-per-minute limit tuple.
@@ -665,7 +671,7 @@ impl Default for ServerConfig {
             cookie_secret: None,
             edns_padding_enabled: true,
             edns_padding_block_size: 468,
-            stats_file: None,
+            stats_file: Some(PathBuf::from(DEFAULT_STATS_FILE)),
             update_check: true,
             update_check_interval_secs: 21_600,
         }
@@ -1252,7 +1258,8 @@ pub struct CacheConfig {
     /// Prefetch once the remaining TTL drops to this value. `0` disables it.
     pub prefetch_trigger_secs: u64,
     /// Persist unexpired cache entries (and cache counters) to
-    /// `persist_file` across restarts.
+    /// `persist_file` across restarts. Enabled by default; saves happen on
+    /// clean shutdown and before an update restart.
     pub persist: bool,
     /// File used for the cache snapshot when `persist` is enabled; `None`
     /// selects `data/cache.json`.
@@ -1295,7 +1302,7 @@ impl Default for CacheConfig {
             prefetch_enabled: true,
             prefetch_eligibility_secs: 2,
             prefetch_trigger_secs: 9,
-            persist: false,
+            persist: true,
             persist_file: None,
         }
     }
@@ -2521,15 +2528,16 @@ mod tests {
         assert!(config.cache.prefetch_enabled);
         assert_eq!(config.cache.prefetch_eligibility_secs, 2);
         assert_eq!(config.cache.prefetch_trigger_secs, 9);
-        assert!(!config.cache.persist);
-        assert!(config.cache.persist_path().is_none());
-
-        let mut config = Config::default();
-        config.cache.persist = true;
+        assert!(config.cache.persist);
         assert_eq!(
             config.cache.persist_path().unwrap(),
             PathBuf::from("data/cache.json")
         );
+
+        let mut config = Config::default();
+        config.cache.persist = false;
+        assert!(config.cache.persist_path().is_none());
+        config.cache.persist = true;
         config.cache.persist_file = Some(PathBuf::from("snap/cache.json"));
         assert_eq!(
             config.cache.persist_path().unwrap(),
@@ -2539,9 +2547,13 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
-        assert!(config.server.stats_file.is_none());
+        assert_eq!(
+            config.server.stats_path().unwrap(),
+            PathBuf::from("data/stats.json")
+        );
         config.server.stats_file = Some(PathBuf::new());
-        assert!(config.validate().is_err());
+        assert!(config.server.stats_path().is_none());
+        config.validate().unwrap();
 
         let mut config = Config::default();
         config.cache.serve_stale_ttl_secs = 604_801;

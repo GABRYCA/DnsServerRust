@@ -27,6 +27,7 @@ mod public;
 mod request;
 mod sso;
 mod status;
+mod stress;
 mod util;
 mod zones;
 
@@ -57,6 +58,8 @@ pub struct ApiState {
     /// Bounds concurrent Argon2 verifications so a login flood cannot burn
     /// every CPU and all the password-hashing memory at once.
     login_limit: Arc<Semaphore>,
+    /// Tickets and connection bounds for the browser stress test.
+    stress: Arc<stress::StressState>,
 }
 
 impl ApiState {
@@ -64,11 +67,16 @@ impl ApiState {
         Self {
             control,
             login_limit: Arc::new(Semaphore::new(2)),
+            stress: Arc::new(stress::StressState::new()),
         }
     }
 
     fn control(&self) -> &ServerControl {
         &self.control
+    }
+
+    fn control_arc(&self) -> Arc<ServerControl> {
+        Arc::clone(&self.control)
     }
 
     fn login_limit(&self) -> Arc<Semaphore> {
@@ -200,6 +208,7 @@ pub fn router(state: ApiState) -> Router {
                 .delete(admin::delete_group),
         )
         .route("/api/dnsClient/resolve", get(admin::resolve))
+        .route("/api/stress/ticket", post(stress::ticket))
         .route("/metrics", get(status::metrics));
 
     // Cluster endpoints exist only when clustering is enabled; disabled
@@ -230,6 +239,9 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/", get(public::index))
         .route("/health", get(public::health))
+        // Authenticated by a single-use ticket in the query string: browsers
+        // cannot attach an Authorization header to a WebSocket upgrade.
+        .route("/api/stress/stream", get(stress::stream))
         .route("/api/status", get(status::status).post(status::status))
         .route(
             "/api/login",

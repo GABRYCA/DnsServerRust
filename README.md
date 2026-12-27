@@ -3,7 +3,7 @@
 [![CI](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml/badge.svg)](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
-[![Version 0.9.0](https://img.shields.io/badge/version-0.9.0-informational.svg)](Cargo.toml)
+[![Version 0.10.0](https://img.shields.io/badge/version-0.10.0-informational.svg)](Cargo.toml)
 
 A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer),
 built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
@@ -12,7 +12,7 @@ response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP
 transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system, an
 embedded web console and automatic update checks with in-place self-update.
 
-> **Status: 0.9.0.** Covered by 600+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
+> **Status: 0.10.0.** Covered by 600+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
 > DoT/DoQ/DoH3, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
 > serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC with TOTP, LDAP and
 > OpenID Connect SSO, EDNS ECS, QNAME minimisation, 0x20, catalog-zone clustering with user,
@@ -63,7 +63,7 @@ The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
 ### Ubuntu / Debian (including ARM64)
 
 ```sh
-sh scripts/install.sh            # latest release, or VERSION=v0.9.0 for a specific one
+sh scripts/install.sh            # latest release, or VERSION=v0.10.0 for a specific one
 ```
 
 The installer supports x86_64 and aarch64, verifies the release checksum when published, creates the
@@ -82,7 +82,8 @@ once. Running it again updates an existing installation (binary, unit and restar
 | Response cache: positive/negative, TTL ageing, DO/CD-aware keys, TTL clamping | Implemented |
 | Block lists: hosts/plain/wildcard/Adblock subset, allowlist, remote sources and allow-list URLs, disk cache, hot reload | Implemented |
 | Recursion policy ACL and zone-transfer ACL | Implemented |
-| HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded web console with grouped sidebar navigation (system/light/dark/amber themes) | Implemented |
+| HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded web console with grouped sidebar navigation (system/light/dark/amber themes), dashboard Upstreams health panel and browser-driven DNS stress test | Implemented |
+| Persistent query statistics and cache across restarts/updates (saved once on clean shutdown) | Implemented |
 | Auto-update: background GitHub release check, web-console banner, SHA-256 verified in-place self-update | Implemented |
 | Argon2id admin auth, sessions, API token, login lockout, TOTP 2FA | Implemented |
 | LDAP and OpenID Connect SSO auth backends | Implemented |

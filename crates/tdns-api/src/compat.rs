@@ -1525,6 +1525,10 @@ fn dashboard_stats_inner(state: &ApiState, incoming: &Incoming) -> Result<Value,
         "avgLatencyUs": control.stats().avg_latency_us(),
         "latencySamples": control.stats().latency_samples(),
         "qps1m": control.stats().qps_1m(),
+        // Configured forwarders and their process-lifetime health counters for
+        // the console upstreams panel (additive, not in the upstream schema).
+        "upstreamMode": if control.forwarder().is_configured() { "forwarders" } else { "recursive" },
+        "upstreams": control.forwarder().upstream_stats(),
     });
 
     Ok(json!({

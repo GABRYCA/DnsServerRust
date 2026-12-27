@@ -131,7 +131,7 @@ RUN set -eux; \
 # Seed configuration. A named volume mounted at /etc/tdns is initialised with
 # this file on first use; every TDNS_* environment variable overrides it.
 RUN set -eux; \
-    mkdir -p /etc/tdns/zones /var/log/tdns; \
+    mkdir -p /etc/tdns/zones /etc/tdns/data /var/log/tdns; \
     printf '%s\n' \
       '# tdns configuration. See docs/OPERATIONS.md; TDNS_* env vars override this file.' \
       '[server]' \

@@ -251,7 +251,7 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
             header::HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static(
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; \
-                 style-src 'self' 'unsafe-inline'; connect-src 'self'; \
+                 style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; \
                  img-src 'self' data:; base-uri 'none'; form-action 'none'; \
                  frame-ancestors 'none'",
             ),

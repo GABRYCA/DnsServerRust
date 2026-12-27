@@ -6,6 +6,43 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
+### Added
+
+- Web console: an **Upstreams** panel below **Server performance** on the
+  dashboard lists the configured forwarders (or explains that iterative
+  resolution is in use) with per-upstream queries, success rate, average
+  response time, failures and health status, plus the last error. The data
+  comes from the new process-lifetime forwarder counters exposed as additive
+  `upstreamMode` and `upstreams` fields in the compat dashboard stats response
+  and as `upstreams` in native `/api/status`.
+- Web console: a **Stress Test** page (System section) runs a timed DNS load
+  test driven entirely by the browser. The user sets the target domain, query
+  type, duration (up to 300 seconds) and number of connections; the browser
+  opens WebSocket workers that send real DNS wire queries, measures latency
+  end-to-end and reports a score (reliability, throughput and p95 latency),
+  throughput, success rate, failures/timeouts and p50/p95/p99 latency. The
+  server side is a new authenticated ticket endpoint (`POST /api/stress/ticket`)
+  and a single-use-ticket WebSocket (`GET /api/stress/stream`) that resolves
+  each frame through the shared query pipeline; stress traffic bypasses QPM
+  limits but still respects the global query bound, recursion policy, cache,
+  blocking, zones and query timeout.
+
+### Changed
+
+- Stats and cache persistence are now enabled by default. Query statistics are
+  saved to `data/stats.json` (`server.stats_file`, empty path disables) and the
+  cache snapshot to `data/cache.json` (`cache.persist = true`, `cache.persist_file`
+  overrides), so counters, dashboard history and cached entries survive
+  restarts and `install.sh` updates. State is written once on a clean shutdown
+  or before a self-update restart instead of every 60 seconds, which avoids
+  periodic disk writes on weak machines.
+- Self-update now shuts the server down cleanly before exiting so the final
+  stats/cache snapshot is written; the installer and Docker image create
+  `/etc/tdns/data` for the default state files.
+- Version bumped to 0.10.0.
+
 ## [0.9.0] - 2026-12-27
 
 ### Changed

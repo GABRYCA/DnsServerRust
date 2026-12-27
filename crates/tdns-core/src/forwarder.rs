@@ -12,11 +12,15 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
+use serde::Serialize;
 use tdns_proto::dns::{Edns, Message, ResponseCode};
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -34,6 +38,86 @@ type HostCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
 const DEFAULT_DOH_PATH: &str = "/dns-query";
 /// How long a resolved upstream hostname is reused before re-resolving.
 const HOST_CACHE_TTL: Duration = Duration::from_secs(120);
+
+/// Runtime health counters for one upstream endpoint.
+#[derive(Debug, Default)]
+struct UpstreamMetrics {
+    queries: AtomicU64,
+    failures: AtomicU64,
+    total_micros: AtomicU64,
+    last_micros: AtomicU64,
+    last_used_unix: AtomicU64,
+    last_error: StdMutex<Option<String>>,
+}
+
+impl UpstreamMetrics {
+    /// Record one completed attempt (success when `error` is `None`).
+    fn record(&self, micros: u64, error: Option<String>) {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        self.total_micros.fetch_add(micros, Ordering::Relaxed);
+        self.last_micros.store(micros, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.last_used_unix.store(now.max(1), Ordering::Relaxed);
+        if let Some(error) = error {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            *self
+                .last_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+        }
+    }
+
+    fn snapshot(&self, protocol: &str, address: String) -> UpstreamStat {
+        let queries = self.queries.load(Ordering::Relaxed);
+        let failures = self.failures.load(Ordering::Relaxed);
+        let total_micros = self.total_micros.load(Ordering::Relaxed);
+        let last_used = self.last_used_unix.load(Ordering::Relaxed);
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        UpstreamStat {
+            protocol: protocol.to_owned(),
+            address,
+            queries,
+            failures,
+            avg_latency_us: total_micros.checked_div(queries).unwrap_or(0),
+            last_latency_us: self.last_micros.load(Ordering::Relaxed),
+            last_used_unix: (last_used > 0).then_some(last_used),
+            last_error,
+        }
+    }
+}
+
+/// Snapshot of one upstream's runtime health, returned by
+/// [`Forwarder::upstream_stats`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamStat {
+    /// `UDP`, `TCP`, `DoT`, `DoH` or `DoQ`.
+    pub protocol: String,
+    pub address: String,
+    pub queries: u64,
+    pub failures: u64,
+    pub avg_latency_us: u64,
+    pub last_latency_us: u64,
+    pub last_used_unix: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+fn protocol_label(protocol: ForwarderProtocol) -> &'static str {
+    match protocol {
+        ForwarderProtocol::Udp => "UDP",
+        ForwarderProtocol::Tcp => "TCP",
+        ForwarderProtocol::Tls => "DoT",
+        ForwarderProtocol::Https => "DoH",
+        ForwarderProtocol::Doq => "DoQ",
+    }
+}
 
 /// One dialable upstream: a transport, an identity host (hostname or IP
 /// literal — the SNI/URL host), an optional pinned dial IP, and the port.
@@ -54,6 +138,7 @@ struct UpstreamEndpoint {
     /// HTTP client for https endpoints (per-endpoint so each pinned IP
     /// gets its own resolver override). Redirects are disabled.
     https: Option<reqwest::Client>,
+    metrics: Arc<UpstreamMetrics>,
 }
 
 impl UpstreamEndpoint {
@@ -72,6 +157,7 @@ impl UpstreamEndpoint {
             server_name: host,
             url: None,
             https: None,
+            metrics: Arc::new(UpstreamMetrics::default()),
         };
         endpoint.finish(proxy)?;
         Ok(endpoint)
@@ -101,9 +187,29 @@ impl UpstreamEndpoint {
             server_name,
             url: None,
             https: None,
+            metrics: Arc::new(UpstreamMetrics::default()),
         };
         endpoint.finish(proxy)?;
         Ok(endpoint)
+    }
+
+    /// Human-readable dial address (`host:port`, IPv6 bracketed, pinned IP
+    /// shown in parentheses when configured).
+    fn display_address(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let mut out = format!("{host}:{}", self.port);
+        if let Some(ip) = self.pinned_ip {
+            if ip.is_ipv6() {
+                out.push_str(&format!(" ([{ip}])"));
+            } else {
+                out.push_str(&format!(" ({ip})"));
+            }
+        }
+        out
     }
 
     /// Build the per-endpoint HTTPS client/URL when the transport is HTTPS.
@@ -310,6 +416,21 @@ impl Forwarder {
             .collect()
     }
 
+    /// Runtime health of every configured upstream, in configured order.
+    /// Counters cover this process lifetime (they reset on restart and when
+    /// the forwarder configuration is replaced live).
+    pub fn upstream_stats(&self) -> Vec<UpstreamStat> {
+        self.upstreams
+            .iter()
+            .map(|endpoint| {
+                endpoint.metrics.snapshot(
+                    protocol_label(endpoint.protocol),
+                    endpoint.display_address(),
+                )
+            })
+            .collect()
+    }
+
     /// Resolve `request` using the configured upstreams.
     pub async fn resolve(&self, request: &Message) -> Result<Message> {
         self.resolve_with_ecs(request, None).await
@@ -333,7 +454,10 @@ impl Forwarder {
             let query = build_query(request, use_edns, ecs, self.randomize_name);
             let mut edns_fallback = false;
             for endpoint in self.upstreams.iter() {
-                match self.query_one(&query, endpoint).await {
+                let started = Instant::now();
+                let result = self.query_one(&query, endpoint).await;
+                let micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                match result {
                     Ok(response) => {
                         if use_edns
                             && matches!(
@@ -341,18 +465,27 @@ impl Forwarder {
                                 ResponseCode::FormErr | ResponseCode::BADVERS
                             )
                         {
-                            // The upstream may not understand EDNS; retry the
-                            // whole round without it. This does not consume a
-                            // retry.
+                            // EDNS fallback is a completed exchange, not an
+                            // upstream failure.
+                            endpoint.metrics.record(micros, None);
                             edns_fallback = true;
                             break;
                         }
                         if is_retryable(&response) {
+                            endpoint.metrics.record(
+                                micros,
+                                Some(format!(
+                                    "upstream answered {:?}",
+                                    response.metadata.response_code
+                                )),
+                            );
                             continue;
                         }
+                        endpoint.metrics.record(micros, None);
                         return Ok(response);
                     }
                     Err(error) => {
+                        endpoint.metrics.record(micros, Some(error.to_string()));
                         debug!(
                             host = %endpoint.host,
                             port = endpoint.port,
@@ -800,6 +933,47 @@ mod tests {
         let forwarder = Forwarder::new(&config(vec![bad, good], 2000)).unwrap();
         let response = forwarder.resolve(&client_query()).await.unwrap();
         assert_eq!(response.answers.len(), 1);
+        bad_task.abort();
+        good_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_stats_track_queries_failures_and_latency() {
+        let (bad, bad_task) = spawn_udp(|query| {
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            for question in &query.queries {
+                response.add_query(question.clone());
+            }
+            response.metadata.response_code = ResponseCode::ServFail;
+            Some(response)
+        })
+        .await;
+        let (good, good_task) = spawn_udp(|query| Some(answer_for(query))).await;
+        let forwarder = Forwarder::new(&config(vec![bad, good], 2000)).unwrap();
+        let before = forwarder.upstream_stats();
+        assert_eq!(before.len(), 2);
+        assert!(
+            before
+                .iter()
+                .all(|stat| stat.queries == 0 && stat.last_used_unix.is_none())
+        );
+        assert_eq!(before[0].protocol, "UDP");
+
+        forwarder.resolve(&client_query()).await.unwrap();
+        let after = forwarder.upstream_stats();
+        assert_eq!(after[0].queries, 1);
+        assert_eq!(after[0].failures, 1);
+        assert!(
+            after[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("ServFail"))
+        );
+        assert!(after[0].last_used_unix.is_some());
+        assert_eq!(after[1].queries, 1);
+        assert_eq!(after[1].failures, 0);
+        assert!(after[1].last_error.is_none());
+        assert!(after[1].last_used_unix.is_some());
         bad_task.abort();
         good_task.abort();
     }

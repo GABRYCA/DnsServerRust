@@ -368,33 +368,8 @@ async fn serve(
         tasks.spawn(async move { dhcp.run(shutdown).await.map_err(anyhow::Error::from) });
     }
 
-    // Periodically snapshot stats and the cache (when configured). A final
-    // snapshot is written after the service tasks stop, so a clean shutdown
-    // never loses the counters.
-    if control.config().server.stats_file.is_some()
-        || control.config().cache.persist_path().is_some()
-    {
-        let control = Arc::clone(&control);
-        tasks.spawn(async move {
-            let shutdown = control.shutdown().clone();
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // The first tick completes immediately; there is nothing to save
-            // before the server has answered a query.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = ticker.tick() => {}
-                }
-                if let Err(error) = control.save_persisted_state().await {
-                    error!(%error, "cannot persist stats/cache state");
-                }
-            }
-            Ok(())
-        });
-    }
-
+    // Stats and cache persistence are written once on a clean shutdown (and
+    // before a self-update restart): no periodic disk writes while running.
     tokio::select! {
         _ = shutdown_signal() => {
             info!("shutdown requested");
@@ -429,6 +404,12 @@ async fn serve(
         error!(%error, "cannot persist stats/cache state");
     }
     info!("stopped");
+    if control.restart_requested() {
+        // Self-update: the staged binary is installed by the service manager
+        // on start, which restarts on a non-zero exit (systemd
+        // Restart=on-failure, Windows service recovery).
+        std::process::exit(1);
+    }
     Ok(())
 }
 

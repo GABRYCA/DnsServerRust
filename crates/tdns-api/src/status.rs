@@ -87,6 +87,7 @@ pub async fn status(
         "recursion_mode": config.recursion.mode,
         "forwarders": config.recursion.forwarders,
         "upstream_endpoints": config.recursion.upstream_endpoints,
+        "upstreams": control.forwarder().upstream_stats(),
         "zones": control.zones().list().len(),
         "cache": cache,
         "blocklist": control.blocklist().stats(),
@@ -356,12 +357,15 @@ pub async fn update_apply(
     tdns_core::release::apply_update(&info, fallback_dir.as_deref())
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    // Let the HTTP response reach the client, then exit non-zero so the
-    // systemd unit (Restart=on-failure) and the Windows service restart with
-    // the new binary.
-    tokio::spawn(async {
+    // Let the HTTP response reach the client, then ask the server to stop
+    // cleanly so its final stats/cache snapshot is written before the
+    // process exits non-zero (systemd Restart=on-failure and the Windows
+    // service then start the staged binary).
+    let control = state.control_arc();
+    tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        std::process::exit(1);
+        control.request_restart();
+        control.shutdown().cancel();
     });
     Ok(Json(json!({
         "status": "ok",

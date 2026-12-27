@@ -613,6 +613,47 @@
   .perf-value { font-size: 22px; font-weight: 660; letter-spacing: -.025em; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .perf-value .unit { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 3px; letter-spacing: 0; }
   .perf-label { font-size: 11.5px; color: var(--muted); }
+  .upstream-panel { margin-bottom: 0; }
+  .upstream-list { display: flex; flex-direction: column; }
+  .upstream-empty { padding: 14px 16px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .upstream-row { display: flex; flex-direction: column; align-items: stretch; gap: 7px; padding: 11px 16px; border-top: 1px solid var(--border-soft); }
+  .upstream-row:first-child { border-top: 0; }
+  .upstream-id { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+  .upstream-address { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  .upstream-side { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+  .upstream-metrics { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 4px 11px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .upstream-metrics strong { color: var(--text); font-weight: 600; }
+  .upstream-row.has-error .upstream-error { font-size: 11.5px; color: var(--danger); overflow-wrap: anywhere; }
+  .stress-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+  .stress-grid .field { margin-bottom: 0; }
+  .stress-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+  .stress-actions .hint { margin: 0; }
+  .stress-progress { margin-top: 14px; }
+  .stress-progress-track { height: 8px; border-radius: 999px; background: var(--table-line); overflow: hidden; }
+  .stress-progress-fill { height: 100%; width: 0%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), #22d3ee); transition: width .2s linear; }
+  .stress-progress-meta { display: flex; justify-content: space-between; gap: 10px; margin-top: 7px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .stress-score-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 18px; align-items: center; padding: 16px; border: 1px solid var(--border-soft); border-radius: 12px; background: var(--panel-2); margin-bottom: 14px; }
+  .stress-score { display: flex; align-items: baseline; gap: 8px; }
+  .stress-score-value { font-size: 44px; font-weight: 700; letter-spacing: -.04em; line-height: 1; font-variant-numeric: tabular-nums; }
+  .stress-grade { font-size: 13px; font-weight: 650; padding: 3px 9px; border-radius: 999px; background: var(--accent-dim); color: var(--accent); }
+  .stress-score-copy { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .stress-score-copy strong { display: block; font-size: 13.5px; color: var(--text); margin-bottom: 2px; }
+  .stress-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--table-line); border: 1px solid var(--border-soft); border-radius: 12px; overflow: hidden; }
+  .stress-metric { padding: 12px 14px; background: var(--panel-2); min-width: 0; }
+  .stress-metric-value { font-size: 20px; font-weight: 660; letter-spacing: -.02em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .stress-metric-label { margin-top: 2px; font-size: 11.5px; color: var(--muted); }
+  .stress-breakdown { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+  .stress-breakdown-item { border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; background: var(--panel-2); }
+  .stress-breakdown-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 7px; font-variant-numeric: tabular-nums; }
+  .stress-breakdown-bar { height: 6px; border-radius: 999px; background: var(--table-line); overflow: hidden; }
+  .stress-breakdown-fill { height: 100%; width: 0%; border-radius: inherit; background: var(--accent); }
+  .stress-note { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
+  @media (max-width: 900px) {
+    .stress-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stress-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stress-breakdown { grid-template-columns: 1fr; }
+    .stress-score-row { grid-template-columns: 1fr; }
+  }
 
   .dashboard-columns { display: flex; gap: 14px; align-items: flex-start; }
   .dashboard-columns + .dashboard-columns { margin-top: 14px; }
@@ -1068,6 +1109,7 @@
           <span class="nav-group-label">System</span>
           <button type="button" class="tab" id="tab-btn-settings" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings" tabindex="-1"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></span><span>Settings</span></button>
           <button type="button" class="tab" id="tab-btn-dhcp" role="tab" aria-selected="false" aria-controls="tab-dhcp" data-tab="dhcp" tabindex="-1"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span>DHCP</span></button>
+          <button type="button" class="tab" id="tab-btn-stress" role="tab" aria-selected="false" aria-controls="tab-stress" data-tab="stress" tabindex="-1"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h3.5l2.5-6 4 12 2.5-6H21"/></svg></span><span>Stress Test</span></button>
           <button type="button" class="tab" id="tab-btn-admin" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin" tabindex="-1"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M2.8 19c.6-3.1 3.1-5 6.2-5s5.6 1.9 6.2 5"/><path d="M16 5.4a3.2 3.2 0 0 1 0 5.2M18 14.4c1.8.7 3 2.3 3.4 4.6"/></svg></span><span>Administration</span></button>
           <button type="button" class="tab" id="tab-btn-logs" role="tab" aria-selected="false" aria-controls="tab-logs" data-tab="logs" tabindex="-1"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg></span><span>Logs</span></button>
           <button type="button" class="tab" id="tab-btn-about" role="tab" aria-selected="false" aria-controls="tab-about" data-tab="about" tabindex="-1"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><path d="M12 7.8h.01"/></svg></span><span>About</span></button>
@@ -1278,6 +1320,13 @@
                     <span class="perf-label">Drop rate</span>
                   </div>
                 </div>
+              </div>
+              <div class="panel perf-panel upstream-panel" aria-label="Upstreams">
+                <div class="perf-head">
+                  <span class="table-panel-title">Upstreams</span>
+                  <span class="perf-caption" id="divDashboardUpstreamsNote">No forwarders configured</span>
+                </div>
+                <div id="divDashboardUpstreams" class="upstream-list"></div>
               </div>
             </div>
           </div>
@@ -1989,6 +2038,64 @@
               <tbody id="tableDhcpLeases"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <section id="tab-stress" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-stress" hidden>
+        <header class="page-head">
+          <div>
+            <h1>DNS Stress Test</h1>
+            <p class="page-sub">Send a timed burst of real DNS queries from this browser to measure how this server performs under load.</p>
+          </div>
+        </header>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Test settings</h2>
+          </div>
+          <p class="section-note">Queries are generated and timed in this browser, not on the server. Use a domain this server hosts authoritatively (for example a primary zone) to measure the server itself; external names also include upstream or recursion time. Test queries count in the server statistics.</p>
+          <div id="stress-alert"></div>
+          <div class="stress-grid">
+            <div class="field"><label for="stress-domain">Target domain</label><input id="stress-domain" type="text" spellcheck="false" placeholder="example.com" autocomplete="off"></div>
+            <div class="field"><label for="stress-qtype">Query type</label><select id="stress-qtype"><option value="1">A</option><option value="28">AAAA</option></select></div>
+            <div class="field"><label for="stress-duration">Duration (seconds)</label><input id="stress-duration" type="number" min="1" max="300" step="1" value="10"></div>
+            <div class="field"><label for="stress-concurrency">Connections (1&ndash;64)</label><input id="stress-concurrency" type="number" min="1" max="64" step="1" value="16"></div>
+          </div>
+          <label class="check" style="margin:12px 0 0"><input type="checkbox" id="stress-random" checked> Unique subdomains per query (bypass the cache)</label>
+          <div class="stress-actions">
+            <button id="stress-start" class="primary" type="button">Start stress test</button>
+            <button id="stress-stop" type="button" hidden>Stop</button>
+            <span class="hint muted">The test stops automatically at the end of the duration (maximum 300 seconds).</span>
+          </div>
+          <div class="stress-progress" id="stress-progress" hidden>
+            <div class="stress-progress-track" role="progressbar" aria-label="Stress test progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="stress-progress-bar"><div class="stress-progress-fill" id="stress-progress-fill"></div></div>
+            <div class="stress-progress-meta"><span id="stress-progress-state">Running&hellip;</span><span id="stress-progress-stats"></span></div>
+          </div>
+        </div>
+        <div class="panel" id="stress-results" hidden>
+          <div class="panel-head">
+            <h2>Results</h2>
+            <span class="perf-caption" id="stress-result-target"></span>
+          </div>
+          <div class="stress-score-row">
+            <div class="stress-score"><span class="stress-score-value" id="stress-score">0</span><span class="stress-grade" id="stress-grade">&mdash;</span></div>
+            <div class="stress-score-copy"><strong id="stress-verdict">&mdash;</strong><span id="stress-summary"></span></div>
+          </div>
+          <div class="stress-metrics">
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-qps">&mdash;</div><div class="stress-metric-label">Queries per second</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-completed">&mdash;</div><div class="stress-metric-label">Responses received</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-success">&mdash;</div><div class="stress-metric-label">Success rate</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-failed">&mdash;</div><div class="stress-metric-label">Failures and timeouts</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-avg">&mdash;</div><div class="stress-metric-label">Average latency</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-p50">&mdash;</div><div class="stress-metric-label">Latency p50</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-p95">&mdash;</div><div class="stress-metric-label">Latency p95</div></div>
+            <div class="stress-metric"><div class="stress-metric-value" id="stress-m-p99">&mdash;</div><div class="stress-metric-label">Latency p99</div></div>
+          </div>
+          <div class="stress-breakdown" aria-label="Score breakdown">
+            <div class="stress-breakdown-item"><div class="stress-breakdown-head"><span>Reliability</span><strong id="stress-sub-reliability">&mdash;</strong></div><div class="stress-breakdown-bar"><div class="stress-breakdown-fill" id="stress-bar-reliability"></div></div></div>
+            <div class="stress-breakdown-item"><div class="stress-breakdown-head"><span>Throughput</span><strong id="stress-sub-throughput">&mdash;</strong></div><div class="stress-breakdown-bar"><div class="stress-breakdown-fill" id="stress-bar-throughput"></div></div></div>
+            <div class="stress-breakdown-item"><div class="stress-breakdown-head"><span>Latency</span><strong id="stress-sub-latency">&mdash;</strong></div><div class="stress-breakdown-bar"><div class="stress-breakdown-fill" id="stress-bar-latency"></div></div></div>
+          </div>
+          <p class="stress-note">Score = 40% reliability (success rate) + 35% throughput (5,000 queries per second = 100) + 25% latency (p95). Latency is measured end-to-end in this browser and includes browser and connection overhead.</p>
         </div>
       </section>
 
@@ -2993,6 +3100,8 @@
       if ($(id)) $(id).textContent = '\u2014';
     }
     if ($('divDashboardPerfNote')) $('divDashboardPerfNote').textContent = 'Since server start';
+    if ($('divDashboardUpstreams')) $('divDashboardUpstreams').replaceChildren();
+    if ($('divDashboardUpstreamsNote')) $('divDashboardUpstreamsNote').textContent = 'No forwarders configured';
     if ($('divTopStatsData')) $('divTopStatsData').hidden = true;
     if ($('divTopStatsLoader')) $('divTopStatsLoader').hidden = true;
     if ($('divTopStatsAlert')) $('divTopStatsAlert').replaceChildren();
@@ -3011,6 +3120,7 @@
     $('login-view').hidden = false;
     $('app-view').hidden = true;
     $('session').hidden = true;
+    if (stressRun) finishStressTest(stressRun, true);
     if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
     closeAllModals();
     closeRowMenu();
@@ -3107,6 +3217,8 @@
       loadSettings();
     } else if (name === 'dhcp') {
       loadDhcp();
+    } else if (name === 'stress') {
+      initStressPage();
     } else if (name === 'admin') {
       loadAdmin();
     } else if (name === 'logs') {
@@ -3977,6 +4089,70 @@
     if (note) note.textContent = samples > 0
       ? 'Mean of ' + formatCount(samples) + ' responses'
       : 'No samples yet';
+    renderUpstreams(stats);
+  }
+
+  function renderUpstreams(stats) {
+    const list = $('divDashboardUpstreams');
+    if (!list) return;
+    const note = $('divDashboardUpstreamsNote');
+    list.replaceChildren();
+    const upstreams = Array.isArray(stats.upstreams) ? stats.upstreams : [];
+    if (!upstreams.length) {
+      if (note) note.textContent = stats.upstreamMode === 'recursive' ? 'Iterative resolution' : 'No forwarders configured';
+      const empty = document.createElement('div');
+      empty.className = 'upstream-empty';
+      empty.textContent = stats.upstreamMode === 'recursive'
+        ? 'No forwarders are configured. Recursive queries resolve iteratively from the root servers.'
+        : 'No forwarders are configured.';
+      list.append(empty);
+      return;
+    }
+    if (note) note.textContent = upstreams.length + (upstreams.length === 1 ? ' forwarder' : ' forwarders') + ' \u00b7 since server start';
+    for (const upstream of upstreams) {
+      const row = document.createElement('div');
+      row.className = 'upstream-row';
+      const queries = Number(upstream.queries) || 0;
+      const failures = Number(upstream.failures) || 0;
+      const successRate = queries > 0 ? ((queries - failures) * 100 / queries) : null;
+      const status = queries === 0 ? 'Idle' : failures === 0 ? 'Healthy' : successRate >= 90 ? 'Degraded' : 'Failing';
+      const tone = status === 'Healthy' ? 'ok' : status === 'Degraded' ? 'warn' : status === 'Failing' ? 'danger' : '';
+      const id = document.createElement('div');
+      id.className = 'upstream-id';
+      id.append(makeBadge(String(upstream.protocol || 'DNS'), 'accent'));
+      const address = document.createElement('span');
+      address.className = 'upstream-address';
+      address.textContent = String(upstream.address || '');
+      id.append(address);
+      const side = document.createElement('div');
+      side.className = 'upstream-side';
+      const metrics = document.createElement('div');
+      metrics.className = 'upstream-metrics';
+      const bits = [
+        ['Queries', formatCount(queries)],
+        ['OK', successRate === null ? '\u2014' : successRate.toFixed(successRate === 100 ? 0 : 1) + '%'],
+        ['Avg', formatLatency(upstream.avgLatencyUs)],
+        ['Failed', formatCount(failures)],
+      ];
+      for (const [label, value] of bits) {
+        const item = document.createElement('span');
+        item.append(label + ' ');
+        const strong = document.createElement('strong');
+        strong.textContent = value;
+        item.append(strong);
+        metrics.append(item);
+      }
+      side.append(metrics, makeBadge(status, tone));
+      row.append(id, side);
+      if (failures > 0 && upstream.lastError) {
+        row.classList.add('has-error');
+        const error = document.createElement('div');
+        error.className = 'upstream-error';
+        error.textContent = 'Last error: ' + upstream.lastError;
+        row.append(error);
+      }
+      list.append(row);
+    }
   }
 
   function renderDashboard(data) {
@@ -4032,6 +4208,395 @@
       if (!dashboardLoaded) dashboard.hidden = true;
       showAlert('error', 'Error!', error.message);
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // DNS stress test (load generated in this browser)
+  // ---------------------------------------------------------------------
+
+  const STRESS_MAX_SAMPLES = 20000;
+  const STRESS_QUERY_TIMEOUT_MS = 3000;
+  let stressRun = null;
+  let stressInitialized = false;
+
+  function formatMs(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '\u2014';
+    if (ms < 1) return Math.round(ms * 1000) + '\u00a0\u00b5s';
+    if (ms < 10) return ms.toFixed(2) + '\u00a0ms';
+    if (ms < 100) return ms.toFixed(1) + '\u00a0ms';
+    return Math.round(ms) + '\u00a0ms';
+  }
+
+  function percentileOf(sorted, fraction) {
+    if (!sorted.length) return 0;
+    const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1));
+    return sorted[index];
+  }
+
+  function recordStressSample(run, value) {
+    run.samplesCount += 1;
+    if (run.samples.length < STRESS_MAX_SAMPLES) {
+      run.samples.push(value);
+      return;
+    }
+    const index = Math.floor(Math.random() * run.samplesCount);
+    if (index < STRESS_MAX_SAMPLES) run.samples[index] = value;
+  }
+
+  function stressDomainLabels(domain) {
+    const cleaned = String(domain || '').trim().replace(/\.$/, '');
+    if (!cleaned) throw new Error('Enter a target domain.');
+    if (cleaned.length > 253) throw new Error('Target domain is too long.');
+    const labels = cleaned.split('.');
+    for (const label of labels) {
+      if (!label || label.length > 63) throw new Error('Target domain has an invalid label.');
+      if (!/^[A-Za-z0-9_-]+$/.test(label)) throw new Error('Target domain contains unsupported characters.');
+    }
+    return labels;
+  }
+
+  function buildStressQuery(domain, qtype, counter, randomize) {
+    const labels = stressDomainLabels(domain).slice();
+    if (randomize) {
+      const nonce = (counter + 1).toString(36) + Math.floor(Math.random() * 0x7fffffff).toString(36);
+      labels.unshift('q' + nonce);
+      if (labels.join('.').length > 253) throw new Error('Generated query name is too long; use a shorter domain.');
+    }
+    const encoder = new TextEncoder();
+    const encoded = labels.map((label) => encoder.encode(label));
+    let qnameLength = 1;
+    for (const label of encoded) qnameLength += 1 + label.length;
+    const packet = new Uint8Array(12 + qnameLength + 4);
+    const view = new DataView(packet.buffer);
+    view.setUint16(0, Math.floor(Math.random() * 65536));
+    view.setUint16(2, 0x0100);
+    view.setUint16(4, 1);
+    let offset = 12;
+    for (const label of encoded) {
+      packet[offset++] = label.length;
+      packet.set(label, offset);
+      offset += label.length;
+    }
+    packet[offset++] = 0;
+    view.setUint16(offset, qtype);
+    view.setUint16(offset + 2, 1);
+    return packet;
+  }
+
+  function setStressAlert(message) {
+    const box = $('stress-alert');
+    if (!box) return;
+    box.replaceChildren();
+    if (!message) return;
+    const alert = document.createElement('div');
+    alert.className = 'alert alert-error';
+    alert.setAttribute('role', 'alert');
+    alert.textContent = message;
+    box.append(alert);
+  }
+
+  function stressTick(run) {
+    if (!run || run.finished || stressRun !== run) return;
+    const now = performance.now();
+    if (now >= run.stopAt) {
+      finishStressTest(run, false);
+      return;
+    }
+    for (const worker of run.sockets) {
+      if (worker.pending && now - worker.pending.sentAt > STRESS_QUERY_TIMEOUT_MS) {
+        worker.pending = null;
+        worker.alive = false;
+        worker.failed = true;
+        run.failed += 1;
+        run.timeouts += 1;
+        try { if (worker.socket) worker.socket.close(); } catch (_) { /* ignore */ }
+      }
+    }
+    const elapsed = Math.max(0.001, (now - run.startedAt) / 1000);
+    const attempts = run.completed + run.failed;
+    const progress = Math.min(100, elapsed * 100 / run.duration);
+    const fill = $('stress-progress-fill');
+    const bar = $('stress-progress-bar');
+    if (fill) fill.style.width = progress.toFixed(1) + '%';
+    if (bar) bar.setAttribute('aria-valuenow', progress.toFixed(0));
+    const state = $('stress-progress-state');
+    if (state) state.textContent = 'Running \u00b7 ' + Math.max(0, run.duration - elapsed).toFixed(1) + ' s left';
+    const stats = $('stress-progress-stats');
+    if (stats) {
+      const liveQps = attempts / elapsed;
+      const liveAvg = run.completed > 0 ? run.totalLatency / run.completed : 0;
+      stats.textContent = formatCount(attempts) + ' queries \u00b7 ' + liveQps.toFixed(0) + ' qps \u00b7 ' + formatMs(liveAvg);
+    }
+  }
+
+  function stressMaybeFinish(run) {
+    if (!run || run.finished) return;
+    const active = run.sockets.some((worker) => !worker.failed && (worker.connecting || worker.alive || worker.pending));
+    if (!active) finishStressTest(run, false);
+  }
+
+  function stressFailWorker(run, worker) {
+    if (run.finished || worker.failed) return;
+    worker.failed = true;
+    worker.connecting = false;
+    worker.alive = false;
+    if (worker.pending) worker.pending = null;
+    run.failed += 1;
+    try { if (worker.socket && worker.socket.readyState < WebSocket.CLOSING) worker.socket.close(); } catch (_) { /* ignore */ }
+    stressMaybeFinish(run);
+  }
+
+  function stressOpenSocket(run) {
+    if (run.finished || run.stopped) return;
+    const worker = { socket: null, pending: null, alive: false, connecting: true, failed: false };
+    run.sockets.push(worker);
+    let socket;
+    try {
+      socket = new WebSocket(run.wsUrl);
+    } catch (_) {
+      stressFailWorker(run, worker);
+      return;
+    }
+    worker.socket = socket;
+    socket.binaryType = 'arraybuffer';
+    socket.addEventListener('open', () => {
+      worker.connecting = false;
+      worker.alive = true;
+      stressSendNext(run, worker);
+    });
+    socket.addEventListener('message', (event) => {
+      if (run.finished || !worker.pending) return;
+      const data = event.data;
+      if (!(data instanceof ArrayBuffer) || data.byteLength < 3) {
+        stressFailWorker(run, worker);
+        return;
+      }
+      const view = new DataView(data);
+      if (view.getUint16(0) !== worker.pending.id) return;
+      const latency = Math.max(0, performance.now() - worker.pending.sentAt);
+      const status = view.getUint8(2);
+      worker.pending = null;
+      let failure = status !== 0;
+      if (!failure && data.byteLength >= 14) {
+        // Frame: 2-byte id, status byte, then the DNS message (rcode is in
+        // the low nibble of DNS header byte 3, so frame byte 6).
+        const rcode = new DataView(data).getUint8(6) & 0x0f;
+        failure = rcode === 1 || rcode === 2 || rcode === 5;
+      }
+      if (failure) {
+        run.failed += 1;
+      } else {
+        run.completed += 1;
+        run.totalLatency += latency;
+        recordStressSample(run, latency);
+      }
+      if (performance.now() >= run.stopAt) {
+        finishStressTest(run, false);
+        return;
+      }
+      stressSendNext(run, worker);
+    });
+    socket.addEventListener('error', () => stressFailWorker(run, worker));
+    socket.addEventListener('close', () => stressFailWorker(run, worker));
+  }
+
+  function stressSendNext(run, worker) {
+    if (run.finished || run.stopped) return;
+    if (performance.now() >= run.stopAt) {
+      finishStressTest(run, false);
+      return;
+    }
+    if (!worker.alive || !worker.socket || worker.socket.readyState !== WebSocket.OPEN) return;
+    let query;
+    try {
+      query = buildStressQuery(run.domain, run.qtype, run.counter, run.random);
+    } catch (error) {
+      setStressAlert(error.message);
+      finishStressTest(run, true);
+      return;
+    }
+    run.counter += 1;
+    const id = run.counter & 0xffff;
+    const frame = new Uint8Array(2 + query.length);
+    frame[0] = (id >> 8) & 0xff;
+    frame[1] = id & 0xff;
+    frame.set(query, 2);
+    worker.pending = { id, sentAt: performance.now() };
+    try {
+      worker.socket.send(frame.buffer);
+    } catch (_) {
+      worker.pending = null;
+      stressFailWorker(run, worker);
+    }
+  }
+
+  function finishStressTest(run, aborted) {
+    if (!run || run.finished) return;
+    run.finished = true;
+    run.stopped = true;
+    clearInterval(run.tickTimer);
+    clearTimeout(run.endTimer);
+    for (const worker of run.sockets) {
+      try { if (worker.socket && worker.socket.readyState < WebSocket.CLOSING) worker.socket.close(); } catch (_) { /* ignore */ }
+    }
+    if (stressRun === run) stressRun = null;
+    $('stress-start').disabled = false;
+    $('stress-stop').hidden = true;
+    const elapsed = Math.max(0.001, (performance.now() - run.startedAt) / 1000);
+    const fill = $('stress-progress-fill');
+    const bar = $('stress-progress-bar');
+    if (fill) fill.style.width = '100%';
+    if (bar) bar.setAttribute('aria-valuenow', '100');
+    const state = $('stress-progress-state');
+    if (state) state.textContent = aborted ? 'Stopped' : 'Complete';
+    const progressStats = $('stress-progress-stats');
+    if (progressStats) progressStats.textContent = formatCount(run.completed + run.failed) + ' queries';
+    if (run.completed + run.failed === 0) {
+      $('stress-results').hidden = true;
+      setStressAlert(aborted ? 'Stopped before any query completed.' : 'No queries completed. Check the target domain and try again.');
+      return;
+    }
+    renderStressResults(run, elapsed, aborted);
+  }
+
+  function renderStressResults(run, elapsed, aborted) {
+    const attempts = run.completed + run.failed;
+    const successRate = attempts > 0 ? run.completed / attempts : 0;
+    const qps = run.completed / elapsed;
+    const sorted = run.samples.slice().sort((a, b) => a - b);
+    const p50 = percentileOf(sorted, 0.50);
+    const p95 = percentileOf(sorted, 0.95);
+    const p99 = percentileOf(sorted, 0.99);
+    const avg = run.completed > 0 ? run.totalLatency / run.completed : 0;
+    const reliability = Math.round(successRate * 100);
+    const throughput = Math.min(100, qps / 50);
+    let latencyScore = 0;
+    if (run.completed > 0) {
+      latencyScore = p95 <= 1 ? 100 : Math.max(0, 100 - 30 * Math.log10(Math.max(p95, 0.001)));
+      latencyScore = Math.min(100, latencyScore);
+    }
+    const score = Math.round(0.4 * reliability + 0.35 * throughput + 0.25 * latencyScore);
+    const grade = score >= 90 ? 'A+' : score >= 80 ? 'A' : score >= 70 ? 'B' : score >= 60 ? 'C' : score >= 45 ? 'D' : 'F';
+    const verdict = aborted ? 'Stopped early'
+      : score >= 90 ? 'Excellent'
+      : score >= 80 ? 'Very good'
+      : score >= 70 ? 'Good'
+      : score >= 60 ? 'Fair'
+      : score >= 45 ? 'Poor'
+      : 'Critical';
+    const set = (id, value) => { const element = $(id); if (element) element.textContent = value; };
+    const bar = (id, value) => { const element = $(id); if (element) element.style.width = Math.max(0, Math.min(100, value)) + '%'; };
+    $('stress-results').hidden = false;
+    set('stress-result-target', run.qtypeLabel + ' ' + run.domain + ' \u00b7 ' + formatCount(attempts) + ' attempts in ' + elapsed.toFixed(1) + ' s');
+    set('stress-score', String(score));
+    set('stress-grade', grade);
+    set('stress-verdict', verdict);
+    set('stress-summary', formatCount(run.completed) + ' successful responses, ' + formatCount(run.failed) + ' failed or timed out, ' + formatCount(run.timeouts) + ' timeouts.');
+    set('stress-m-qps', qps.toFixed(qps < 10 ? 2 : qps < 100 ? 1 : 0));
+    set('stress-m-completed', formatCount(run.completed));
+    set('stress-m-success', (successRate * 100).toFixed(successRate === 1 ? 0 : 1) + '%');
+    set('stress-m-failed', formatCount(run.failed));
+    set('stress-m-avg', formatMs(avg));
+    set('stress-m-p50', formatMs(p50));
+    set('stress-m-p95', formatMs(p95));
+    set('stress-m-p99', formatMs(p99));
+    set('stress-sub-reliability', reliability + '/100');
+    set('stress-sub-throughput', throughput.toFixed(0) + '/100');
+    set('stress-sub-latency', latencyScore.toFixed(0) + '/100');
+    bar('stress-bar-reliability', reliability);
+    bar('stress-bar-throughput', throughput);
+    bar('stress-bar-latency', latencyScore);
+  }
+
+  async function startStressTest() {
+    if (stressRun) return;
+    setStressAlert('');
+    const domain = $('stress-domain').value.trim();
+    const qtype = Number($('stress-qtype').value) === 28 ? 28 : 1;
+    const duration = Math.floor(Number($('stress-duration').value));
+    const connections = Math.floor(Number($('stress-concurrency').value));
+    if (!(duration >= 1 && duration <= 300)) {
+      setStressAlert('Duration must be between 1 and 300 seconds.');
+      return;
+    }
+    if (!(connections >= 1 && connections <= 64)) {
+      setStressAlert('Connections must be between 1 and 64.');
+      return;
+    }
+    try {
+      stressDomainLabels(domain);
+    } catch (error) {
+      setStressAlert(error.message);
+      return;
+    }
+    const start = $('stress-start');
+    start.disabled = true;
+    $('stress-stop').hidden = false;
+    $('stress-results').hidden = true;
+    $('stress-progress').hidden = false;
+    const fill = $('stress-progress-fill');
+    if (fill) fill.style.width = '0%';
+    let ticket;
+    try {
+      ticket = await api('/api/stress/ticket', {
+        method: 'POST',
+        body: JSON.stringify({ connections }),
+      });
+      if (!ticket || !ticket.ticket) throw new Error('The server did not issue a stress test ticket.');
+    } catch (error) {
+      start.disabled = false;
+      $('stress-stop').hidden = true;
+      $('stress-progress').hidden = true;
+      setStressAlert(error.message || 'Could not start the stress test.');
+      return;
+    }
+    if (!token) return;
+    const scheme = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const run = {
+      domain: domain.replace(/\.$/, ''),
+      qtype,
+      qtypeLabel: qtype === 28 ? 'AAAA' : 'A',
+      duration,
+      connections,
+      random: $('stress-random').checked,
+      startedAt: performance.now(),
+      stopAt: performance.now() + duration * 1000,
+      wsUrl: scheme + window.location.host + '/api/stress/stream?ticket=' + encodeURIComponent(ticket.ticket),
+      sockets: [],
+      completed: 0,
+      failed: 0,
+      timeouts: 0,
+      totalLatency: 0,
+      samples: [],
+      samplesCount: 0,
+      counter: 0,
+      stopped: false,
+      finished: false,
+      tickTimer: null,
+      endTimer: null,
+    };
+    stressRun = run;
+    run.tickTimer = setInterval(() => stressTick(run), 250);
+    run.endTimer = setTimeout(() => finishStressTest(run, false), duration * 1000);
+    for (let index = 0; index < connections; index += 1) stressOpenSocket(run);
+    stressTick(run);
+  }
+
+  function initStressPage() {
+    if (stressInitialized) return;
+    stressInitialized = true;
+    const input = $('stress-domain');
+    if (!input) return;
+    const serverDomain = (($('lblDnsServerDomain') || {}).textContent || '').trim();
+    if (!input.value) input.value = 'localhost';
+    api('/api/zones').then((zones) => {
+      if (!token || !Array.isArray(zones) || !zones.length) return;
+      const current = input.value.trim();
+      if (current && current !== 'localhost' && current !== serverDomain) return;
+      const preferred = zones.find((zone) => zone && zone.kind === 'primary' && !/\.(in-addr\.arpa|ip6\.arpa)$/i.test(zone.name || ''))
+        || zones.find((zone) => zone && zone.name);
+      if (preferred && preferred.name) input.value = String(preferred.name).replace(/\.$/, '');
+    }).catch(() => { /* zones are optional */ });
   }
 
   function tdText(text, className) {
@@ -6899,6 +7464,9 @@
       setMessage(error.message, 'error');
     }
   });
+
+  $('stress-start').addEventListener('click', () => { startStressTest(); });
+  $('stress-stop').addEventListener('click', () => { if (stressRun) finishStressTest(stressRun, true); });
 
   handleSsoCallback();
   loadHealth();

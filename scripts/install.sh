@@ -288,6 +288,9 @@ if ! user_exists; then
 fi
 
 install -d -m 0750 -o tdns -g tdns "$CONFIG_DIR" "$CONFIG_DIR/zones"
+# Query statistics and the cache snapshot are saved here on clean shutdown
+# and restart, so they survive updates.
+install -d -m 0750 -o tdns -g tdns "$CONFIG_DIR/data"
 install -d -m 0750 -o tdns -g tdns "$CONFIG_DIR/blocklist-cache"
 install -d -m 0750 -o tdns -g tdns "$LOG_DIR"
 
@@ -344,6 +347,13 @@ listen = ["0.0.0.0:53", "[::]:53"]
 mode = "allowOnlyForPrivateNetworks"
 # Upstream resolvers; leave empty for iterative resolution.
 # forwarders = ["1.1.1.1:53", "9.9.9.9:53"]
+
+# Query statistics and the cache snapshot persist to data/stats.json and
+# data/cache.json on a clean stop or restart by default.
+# stats_file = "data/stats.json"
+# [cache]
+# persist = true
+# persist_file = "data/cache.json"
 
 [api]
 enabled = true

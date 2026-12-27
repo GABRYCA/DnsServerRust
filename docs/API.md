@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.9.0** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.10.0** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.9.0` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.10.0` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -48,6 +48,9 @@ Two exceptions exist for compatibility with upstream Technitium (see
   envelopes instead of HTTP status codes.
 - `GET|POST /api/status` answers without a token with a small public object; presenting a token
   (header or `token` parameter) upgrades it to the detailed summary below.
+- `GET /api/stress/stream` is a WebSocket upgrade authenticated by a single-use ticket in the query
+  string (browsers cannot send an `Authorization` header on WebSocket upgrades). The ticket is
+  issued by the bearer-authenticated `POST /api/stress/ticket` route.
 
 Two kinds of token are accepted:
 
@@ -192,6 +195,8 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | POST | `/api/auth/2fa/disable` | Yes | Disable the caller's TOTP after proving a code. |
 | POST | `/api/users/{username}/2fa/disable` | Yes | Administrator reset of a user's TOTP. |
 | GET | `/api/dnsClient/resolve` | Yes | Resolve a name through the server pipeline. |
+| POST | `/api/stress/ticket` | Yes | Issue a short-lived ticket for the browser DNS stress test (Administration MODIFY). |
+| GET | `/api/stress/stream` | Ticket | WebSocket carrying DNS wire queries for the browser DNS stress test. |
 | GET | `/metrics` | Yes | Prometheus metrics. |
 | GET | `/api/zones/{zone}/dnssec` | Yes | DNSSEC signing status of a primary zone. |
 | POST | `/api/zones/{zone}/dnssec/sign` | Yes | Sign a primary zone (generates KSK/ZSK; NSEC or NSEC3). |
@@ -236,7 +241,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{   "status": "ok", "version": "0.9.0", "uptime_secs": 1234 }
+{   "status": "ok", "version": "0.10.0", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -464,7 +469,7 @@ returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `
 
 ```json
 {
-  "version": "0.9.0",
+  "version": "0.10.0",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -509,6 +514,23 @@ Notes on the shape:
   `useSpecifiedNetworkAcl`.
 - `cache` is the same object embedded in `/api/dashboard/stats`, `blocklist` is the same object as
   `/api/blocklist`, and `stats` is the `/api/dashboard/stats` snapshot.
+- `upstreams` is the runtime health of each configured forwarder (`protocol`, `address`, `queries`,
+  `failures`, `avgLatencyUs`, `lastLatencyUs`, `lastUsedUnix`, `lastError`) since the process
+  started; it is empty when no forwarders are configured.
+
+### `POST /api/stress/ticket` and `GET /api/stress/stream`
+
+The browser **DNS Stress Test** page uses these routes. `POST /api/stress/ticket` requires
+Administration MODIFY and a JSON body `{"connections": n}` (`1..=64`, default 16). It returns
+`{"ticket": "...", "expiresInSecs": 30, "connections": n}`. A ticket is bound to the caller's IP,
+expires after 30 seconds and allows at most `connections` WebSocket upgrades.
+
+`GET /api/stress/stream?ticket=<ticket>` upgrades to a WebSocket. Each binary client frame is a
+big-endian `u16` request id followed by one DNS wire query (at most 4094 bytes). Each binary server
+frame is the same two id bytes, a status byte (`0` = response follows, `1` = invalid query, `2` =
+dropped) and, when the status is `0`, the DNS wire response. Queries are resolved through
+`ServerControl::resolve_transport` with the shared query bound and timeout, bypassing QPM limits;
+they are counted in server statistics. At most 64 stress WebSocket connections run at once.
 
 ### `GET /api/dashboard/stats`
 
@@ -1217,7 +1239,7 @@ dual-mode. Everything else uses the native API documented above.
 | `/api/user/session/get` | Flat response; `invalid-token` when the session is missing or expired. |
 | `/api/dashboard/metrics/json` | Lifetime metrics as JSON, including `totalClients`. |
 | `/api/dashboard/metrics/text` | The same metrics as Prometheus-style text (raw body). |
-| `/api/dashboard/stats/get` | `type` = `lastHour` (default), `lastDay`, `lastWeek`, `lastMonth`, `lastYear` or `custom`; `start` and `end` (ISO 8601 date/time, UTC or with `Z`/offset) for `custom`; `utc` (boolean: ISO-8601 chart labels instead of formatted labels); `dontTrimQueryTypeData` (boolean, trims beyond 10 slices to `Others` by default). Returns `stats` (counters, `zones`, `cachedEntries`, `allowedZones`/`blockedZones` manual overrides, `allowListZones`/`blockListZones` loaded rules, and the additive console metrics `avgLatencyUs`, `latencySamples` and `qps1m`), `mainChartData`, `queryResponseChartData`, `queryTypeChartData`, `protocolTypeChartData`, `topClients`, `topDomains`, `topBlockedDomains`. Requires Dashboard VIEW. History is kept at minute/hour/day/month resolutions in memory (persisted with `server.stats_file`); there is no per-query zone/DO/EDNS breakdown. |
+| `/api/dashboard/stats/get` | `type` = `lastHour` (default), `lastDay`, `lastWeek`, `lastMonth`, `lastYear` or `custom`; `start` and `end` (ISO 8601 date/time, UTC or with `Z`/offset) for `custom`; `utc` (boolean: ISO-8601 chart labels instead of formatted labels); `dontTrimQueryTypeData` (boolean, trims beyond 10 slices to `Others` by default). Returns `stats` (counters, `zones`, `cachedEntries`, `allowedZones`/`blockedZones` manual overrides, `allowListZones`/`blockListZones` loaded rules, and the additive console metrics `avgLatencyUs`, `latencySamples`, `qps1m`, `upstreamMode` and `upstreams`), `mainChartData`, `queryResponseChartData`, `queryTypeChartData`, `protocolTypeChartData`, `topClients`, `topDomains`, `topBlockedDomains`. Requires Dashboard VIEW. History is kept at minute/hour/day/month resolutions in memory (persisted with `server.stats_file`); there is no per-query zone/DO/EDNS breakdown. |
 | `/api/dashboard/stats/getTop` | `type` and `start`/`end` as above; `statsType` = `TopClients`, `TopDomains` or `TopBlockedDomains`; `limit` clamped to `1..=1000` (default 1000). `TopClients` accepts `noReverseLookup` (accepted for compatibility; no reverse lookups are performed) and `onlyRateLimitedClients`. Returns `topClients`/`topDomains`/`topBlockedDomains`. Requires Dashboard VIEW. |
 | `/api/settings/get` | Current effective settings in the upstream shape (`version`, `uptimestamp`, server domain/endpoints, default TTLs, UDP payload size, DNSSEC validation, blocking type/TTL/addresses/sources, allow-list domains, recursion mode/ACL/forwarders/EDNS/ECS options, resolver retries/timeout, cache limits and serve-stale/prefetch settings) plus `temporaryDisableBlockingTill` while a temporary disable is active. `forwarders` holds strings in endpoint syntax (`[udp://|tcp://|https://|tls://|doq://]host[:port][/path] [(pinned-ip)]`) and `forwarderProtocol` holds `Udp`, `Tcp`, `Tls`, `Https` or `Doq`. Requires Settings VIEW. Config-file-only settings with no upstream counterpart are not included. |
 | `/api/settings/set` | Accepts the upstream settings parameters returned by `/api/settings/get`. `forwarders` takes one entry per line (or comma-separated plain addresses) using the same endpoint syntax: plain `ip`/`ip:port` keeps the flat list, while URLs, hostnames or pinned IPs become structured upstream endpoints; `forwarderProtocol` sets the transport for entries without a scheme (field order does not matter). Startup-only parameters (`dnsServerDomain`, `defaultRecordTtl`, `defaultNsRecordTtl`, `defaultSoaRecordTtl`, `udpPayloadSize`/`ednsUdpPayloadSize`, `dnssecValidation`, `qnameMinimization`, `saveCache`, `cacheMaximumEntries`, `cacheMaximumBytes`) are persisted into the next configuration; live settings (recursion/forwarders, ACLs, EDNS/ECS including the IPv4/IPv6 overrides, resolver retries/timeout, randomize name, blocking options, block-list update interval, `blockListUrls`/`allowListUrls`/`blockListFilePaths`, allow-list domains, cache TTL bounds, serve-stale and prefetch values, `enableBlocking`) are applied through the runtime overlay; changes to block-list sources reload the lists immediately. Startup-only changes are listed in `response.restartRequired`. Invalid values (including `h3://` upstreams) return an error. Requires Settings MODIFY. |
