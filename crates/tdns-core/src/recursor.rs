@@ -445,28 +445,38 @@ impl Recursor {
                 return Err(Error::Upstream(format!("delegation loop at {child}")));
             }
 
-            let mut addresses = glue_addresses(&response, &ns_records, self.default_port, &child);
+            let mut addresses =
+                glue_addresses(&response, &ns_records, self.default_port, &child, &zone);
             if addresses.is_empty() && depth < MAX_NS_RESOLUTION_DEPTH {
-                for target in ns_records.iter().filter_map(ns_target).take(2) {
+                for target in ns_records.iter().filter_map(ns_target).take(4) {
                     debug!(%target, "resolving nameserver address");
                     // Nameserver addresses are resolved from the root hints,
-                    // even when the caller started at a stub zone.
-                    if let Ok((ns_response, _)) = Box::pin(self.resolve_name(
-                        &target,
-                        RecordType::A,
-                        request,
-                        depth + 1,
-                        &self.root_servers,
-                        &Name::root(),
-                        state,
-                    ))
-                    .await
-                    {
-                        addresses.extend(addresses_for_name(
+                    // even when the caller started at a stub zone. Ask for
+                    // both families so an IPv6-only host still finds a server.
+                    for qtype in [RecordType::A, RecordType::AAAA] {
+                        if let Ok((ns_response, _)) = Box::pin(self.resolve_name(
                             &target,
-                            &ns_response.answers,
-                            self.default_port,
-                        ));
+                            qtype,
+                            request,
+                            depth + 1,
+                            &self.root_servers,
+                            &Name::root(),
+                            state,
+                        ))
+                        .await
+                        {
+                            addresses.extend(addresses_for_name(
+                                &target,
+                                &ns_response.answers,
+                                self.default_port,
+                            ));
+                        }
+                        if !addresses.is_empty() {
+                            break;
+                        }
+                    }
+                    if !addresses.is_empty() {
+                        break;
                     }
                 }
             }
@@ -811,15 +821,14 @@ impl Recursor {
         state: &ResolveState,
     ) -> Result<Message> {
         state.charge()?;
-        let start = if servers.len() > 1 {
-            rand::random_range(0..servers.len())
-        } else {
-            0
-        };
+        // Preferred address family first (randomised inside each family), so
+        // a host without IPv6 connectivity does not spend its query budget
+        // waiting for unreachable IPv6 roots before trying IPv4.
+        let servers = ordered_servers(servers, self.prefer_ipv6);
         let mut last_error = None;
         for _ in 0..=self.retries {
-            for offset in 0..servers.len() {
-                let server = servers[(start + offset) % servers.len()];
+            for server in &servers {
+                let server = *server;
                 let exchange = if state.randomize {
                     client::exchange_udp_strict_case(query, server, self.timeout).await
                 } else {
@@ -1093,17 +1102,23 @@ fn find_delegation(response: &Message, zone: &Name, qname: &Name) -> Option<(Nam
         .max_by_key(|(owner, _)| owner.num_labels())
 }
 
+/// Glue addresses for a delegation. Glue is accepted when the nameserver
+/// name is below the delegated child or below the delegating parent zone
+/// (the root delegating `com.` to `a.gtld-servers.net` is the common case),
+/// and rejected for unrelated out-of-bailiwick names.
 fn glue_addresses(
     response: &Message,
     ns_records: &[Record],
     port: u16,
     child: &Name,
+    parent: &Name,
 ) -> Vec<SocketAddr> {
     let child = child.canonical();
+    let parent = parent.canonical();
     let targets: HashSet<Name> = ns_records
         .iter()
         .filter_map(ns_target)
-        .filter(|target| target.is_subdomain_of(&child))
+        .filter(|target| target.is_subdomain_of(&child) || target.is_subdomain_of(&parent))
         .map(|name| name.canonical())
         .collect();
     response
@@ -1112,6 +1127,33 @@ fn glue_addresses(
         .filter(|record| targets.contains(&record.name.canonical()))
         .filter_map(|record| address_of(record, port))
         .collect()
+}
+
+/// Return `servers` grouped by address family: the preferred family first,
+/// each group shuffled so retries spread over the available servers.
+fn ordered_servers(servers: &[SocketAddr], prefer_ipv6: bool) -> Vec<SocketAddr> {
+    let wants = |address: &SocketAddr| address.is_ipv6() == prefer_ipv6;
+    let mut primary: Vec<SocketAddr> = servers
+        .iter()
+        .copied()
+        .filter(|address| wants(address))
+        .collect();
+    let mut fallback: Vec<SocketAddr> = servers
+        .iter()
+        .copied()
+        .filter(|address| !wants(address))
+        .collect();
+    shuffle(&mut primary);
+    shuffle(&mut fallback);
+    primary.extend(fallback);
+    primary
+}
+
+fn shuffle(items: &mut [SocketAddr]) {
+    for index in (1..items.len()).rev() {
+        let other = rand::random_range(0..=index);
+        items.swap(index, other);
+    }
 }
 
 fn address_of(record: &Record, port: u16) -> Option<SocketAddr> {
@@ -1637,6 +1679,62 @@ mod tests {
             "one fallback to the full name, then no more minimisation"
         );
         task.abort();
+    }
+
+    #[test]
+    fn glue_accepts_parent_bailiwick_and_rejects_unrelated_names() {
+        let query = query("www.example.com.", RecordType::A);
+        let mut response = response_base(&query);
+        let ns = name("a.gtld-servers.net.");
+        response.add_authority(rr::ns(name("com."), 300, ns.clone()));
+        response.add_additional(rr::a(ns.clone(), 300, "192.5.6.30".parse().unwrap()));
+        let unrelated = name("ns.evil.example.");
+        response.add_additional(rr::a(
+            unrelated.clone(),
+            300,
+            "203.0.113.7".parse().unwrap(),
+        ));
+        let ns_records: Vec<Record> = response
+            .authorities
+            .iter()
+            .filter(|record| record.record_type() == RecordType::NS)
+            .cloned()
+            .collect();
+        // Root parent: the .com nameserver address is in-bailiwick of the
+        // delegating zone, so the glue is used without resolving the name.
+        let root_glue = glue_addresses(&response, &ns_records, 53, &name("com."), &Name::root());
+        assert!(
+            root_glue
+                .iter()
+                .any(|address| address.to_string() == "192.5.6.30:53")
+        );
+        // A non-root parent only accepts glue below the child or itself.
+        let com_glue = glue_addresses(
+            &response,
+            &ns_records,
+            53,
+            &name("com."),
+            &name("example.com."),
+        );
+        assert!(com_glue.is_empty());
+        // The unrelated record is never returned, even from the root.
+        assert!(
+            root_glue
+                .iter()
+                .all(|address| address.to_string() != "203.0.113.7:53")
+        );
+    }
+
+    #[test]
+    fn ordered_servers_prefers_the_configured_family() {
+        let v4: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+        let ordered = ordered_servers(&[v6, v4], false);
+        assert!(ordered[0].is_ipv4());
+        assert!(ordered[1].is_ipv6());
+        let ordered = ordered_servers(&[v4, v6], true);
+        assert!(ordered[0].is_ipv6());
+        assert!(ordered[1].is_ipv4());
     }
 
     #[test]

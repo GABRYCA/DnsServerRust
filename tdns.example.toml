@@ -29,6 +29,9 @@ edns_padding_enabled = true
 edns_padding_block_size = 468
 # Persist lifetime query statistics across restarts (env: TDNS_STATS_FILE):
 # stats_file = "data/stats.json"
+# Check GitHub for a newer release in the background (shown in the web console).
+update_check = true
+update_check_interval_secs = 21600
 
 [recursion]
 mode = "allowOnlyForPrivateNetworks"
@@ -87,6 +90,9 @@ enabled = false
 files = []
 urls = []
 allowlist = []
+allowlist_urls = []
+# Downloaded lists are cached here and reused when a download fails.
+# cache_dir = "data/blocklist-cache"
 block_ttl = 30
 mode = "nxDomain"
 block_a = "0.0.0.0"
@@ -141,6 +147,8 @@ level = "info"
 console = true
 format = "text"
 query_log = false
+# Rotated log files older than this many days are deleted (0 = keep forever).
+max_file_days = 30
 
 [dhcp]
 enabled = false

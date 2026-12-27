@@ -20,6 +20,7 @@ pub mod ldap;
 pub mod pipeline;
 pub mod ratelimit;
 pub mod recursor;
+pub mod release;
 pub mod server;
 pub mod stats;
 pub mod totp;

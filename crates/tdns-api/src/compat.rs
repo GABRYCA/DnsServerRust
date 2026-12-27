@@ -1638,7 +1638,7 @@ fn settings_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
         ],
         "blockListUrls": config.blocklist.urls,
         "blockListFilePaths": config.blocklist.files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-        "allowListUrls": [],
+        "allowListUrls": config.blocklist.allowlist_urls,
         "allowListFilePaths": config.blocklist.allowlist,
         "allowListDomains": config.blocklist.allowlist,
         "recursion": match config.recursion.mode {
@@ -1721,6 +1721,18 @@ fn parse_setting_number<T: FromStr>(raw: &str, key: &str) -> Result<T, CompatErr
         .map_err(|_| CompatError::error(format!("Invalid value for '{key}': {raw}")))
 }
 
+/// Whether a settings change touched anything the block-list loader reads.
+pub(crate) fn blocklist_sources_changed(
+    before: &tdns_core::config::BlocklistConfig,
+    after: &tdns_core::config::BlocklistConfig,
+) -> bool {
+    before.urls != after.urls
+        || before.allowlist_urls != after.allowlist_urls
+        || before.files != after.files
+        || before.allowlist != after.allowlist
+        || before.cache_dir != after.cache_dir
+}
+
 fn split_setting_lines(raw: &str) -> Vec<String> {
     raw.lines()
         .map(str::trim)
@@ -1780,7 +1792,7 @@ fn split_setting_words(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
+async fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, CompatError> {
     let principal = authenticate(state, incoming)?;
     require_global(&principal, Section::Settings, Permissions::MODIFY)?;
     ensure_writable(state)?;
@@ -1839,7 +1851,8 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
             }
             "blockingAnswerTtl" => blocklist.block_ttl = parse_setting_number(raw, key)?,
             "allowTxtBlockingReport" => blocklist.txt_report = parse_setting_bool(raw, key)?,
-            "blockListUrls" => blocklist.urls = split_setting_lines(raw),
+            "blockListUrls" => blocklist.urls = split_setting_words(raw),
+            "allowListUrls" => blocklist.allowlist_urls = split_setting_words(raw),
             "blockListFilePaths" => {
                 blocklist.files = split_setting_lines(raw)
                     .into_iter()
@@ -1927,11 +1940,7 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
             }
             "blockListUpdateIntervalHours" => {
                 let hours: u64 = parse_setting_number(raw, key)?;
-                let secs = hours.saturating_mul(3600);
-                if secs != current.blocklist.refresh_interval_secs {
-                    restart_required.push("blockListUpdateIntervalHours".into());
-                }
-                blocklist.refresh_interval_secs = secs;
+                blocklist.refresh_interval_secs = hours.saturating_mul(3600);
             }
             "resolverRetries" => recursion.retries = parse_setting_number(raw, key)?,
             "resolverTimeout" => recursion.timeout_ms = parse_setting_number(raw, key)?,
@@ -2036,11 +2045,25 @@ fn settings_set_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
     next.recursion = recursion;
     next.cache = cache;
     next.blocklist = blocklist;
+    let before = current.blocklist.clone();
     let outcome = control.apply_full_config(next)?;
     if enable_blocking_given {
         control.blocklist().clear_temporary_disable();
     }
     let _ = outcome;
+    let after = control.configured_config().blocklist;
+    let reload_blocklist =
+        after.enabled && (!before.enabled || blocklist_sources_changed(&before, &after));
+    if reload_blocklist {
+        match control.reload_blocklist().await {
+            Ok(stats) => tracing::info!(
+                rules = stats.blocked_rules,
+                errors = stats.errors.len(),
+                "block list reloaded after settings change"
+            ),
+            Err(error) => tracing::warn!(%error, "block list reload after settings change failed"),
+        }
+    }
 
     let mut response = json!({});
     if !restart_required.is_empty() {
@@ -2054,7 +2077,7 @@ async fn settings_set(State(state): State<ApiState>, request: Request) -> Respon
         Ok(incoming) => incoming,
         Err(response) => return response,
     };
-    match settings_set_inner(&state, &incoming) {
+    match settings_set_inner(&state, &incoming).await {
         Ok(value) => wrapped_ok(&state, value),
         Err(error) => compat_error_response(&state, error),
     }

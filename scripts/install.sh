@@ -4,10 +4,12 @@
 # Usage:
 #   sudo sh install.sh                  # latest release
 #   sudo VERSION=v0.6.4 sh install.sh    # specific release
-#   sudo API_LISTEN=0.0.0.0:5380 sh install.sh  # web console on all interfaces
+#   sudo API_LISTEN=127.0.0.1:5380 sh install.sh  # web console on loopback only
 #
 # API_LISTEN sets the [api] listen address written to a new sample config.
-# It defaults to 127.0.0.1:5380 (loopback only).
+# It defaults to 0.0.0.0:5380 so the web console is reachable on the network
+# right after installation. A fresh install also starts the service and prints
+# the generated admin password once.
 #
 # The script downloads the release archive for this machine's architecture,
 # verifies its SHA-256 checksum when the release publishes one, installs the
@@ -27,6 +29,7 @@ REPO="GABRYCA/DnsServerRust"
 BIN_NAME="tdns"
 PREFIX="${PREFIX:-/usr/local}"
 CONFIG_DIR="/etc/tdns"
+ENV_FILE="$CONFIG_DIR/tdns.env"
 LOG_DIR="/var/log/tdns"
 SYSTEMD_DIR="/etc/systemd/system"
 SERVICE_NAME="tdns"
@@ -206,6 +209,10 @@ IS_UPDATE=0
 if [ -e "$PREFIX/bin/$BIN_NAME" ] || [ -e "$SYSTEMD_DIR/tdns.service" ] || [ -e "$CONFIG_DIR/tdns.toml" ]; then
     IS_UPDATE=1
 fi
+HAD_AUTH=0
+if [ -e "$CONFIG_DIR/auth.json" ]; then
+    HAD_AUTH=1
+fi
 
 OLD_VERSION=""
 if [ -x "$PREFIX/bin/$BIN_NAME" ]; then
@@ -281,11 +288,37 @@ if ! user_exists; then
 fi
 
 install -d -m 0750 -o tdns -g tdns "$CONFIG_DIR" "$CONFIG_DIR/zones"
+install -d -m 0750 -o tdns -g tdns "$CONFIG_DIR/blocklist-cache"
 install -d -m 0750 -o tdns -g tdns "$LOG_DIR"
+
+# --- Admin password seed (fresh install only) -------------------------------
+
+# The service seeds the admin account from TDNS_ADMIN_PASSWORD on first start
+# and stores only the Argon2id hash in auth.json. The one-time seed file is
+# removed once the service is up, so later password changes through the API
+# persist across restarts.
+ADMIN_PASSWORD=""
+random_password() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 24
+    else
+        LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24
+    fi
+}
+if [ "$HAD_AUTH" -eq 0 ] && [ ! -e "$ENV_FILE" ]; then
+    ADMIN_PASSWORD=$(random_password || true)
+    if [ -z "$ADMIN_PASSWORD" ]; then
+        die "cannot generate an admin password (install openssl or coreutils)"
+    fi
+    umask 027
+    printf 'TDNS_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD" > "$ENV_FILE"
+    chown root:tdns "$ENV_FILE"
+    chmod 0640 "$ENV_FILE"
+fi
 
 # --- Sample configuration (never overwrite) --------------------------------
 
-API_LISTEN="${API_LISTEN:-127.0.0.1:5380}"
+API_LISTEN="${API_LISTEN:-0.0.0.0:5380}"
 case "$API_LISTEN" in
     *[[:space:]\"\'\\#]*) die "invalid API_LISTEN '$API_LISTEN' (expected IP:port)" ;;
 esac
@@ -314,8 +347,8 @@ mode = "allowOnlyForPrivateNetworks"
 
 [api]
 enabled = true
-# Keep the API on loopback unless it sits behind a reverse proxy or firewall.
-# Use "0.0.0.0:5380" to reach the console from other devices on the LAN.
+# Default: reachable on the LAN (0.0.0.0:5380). Set "127.0.0.1:5380" to keep
+# the console on loopback only, or put it behind a reverse proxy/firewall.
 listen = "$API_LISTEN"
 auth_file = "/etc/tdns/auth.json"
 
@@ -326,9 +359,15 @@ auto_reload = true
 [logging]
 level = "info"
 console = true
-# A directory enables daily log rotation.
+# A directory enables daily log rotation; files older than max_file_days
+# (default 30) are deleted automatically.
 file = "/var/log/tdns"
+max_file_days = 30
 query_log = false
+
+[blocklist]
+# Downloaded block lists are cached here and reused if a download fails.
+cache_dir = "/etc/tdns/blocklist-cache"
 EOF
     chown root:tdns "$CONFIG_DIR/tdns.toml"
     chmod 0640 "$CONFIG_DIR/tdns.toml"
@@ -351,6 +390,20 @@ if command -v systemctl >/dev/null 2>&1; then
             "$TMP_DIR/tdns.service.upstream" || die "cannot download the systemd unit"
         sed "s|/usr/local/bin/tdns|$PREFIX/bin/$BIN_NAME|g" "$TMP_DIR/tdns.service.upstream" > "$TMP_DIR/tdns.service"
     fi
+    # Older release units lack the one-time admin password seed file.
+    if ! grep -q '^EnvironmentFile=' "$TMP_DIR/tdns.service"; then
+        sed "s|^WorkingDirectory=.*|&\nEnvironmentFile=-/etc/tdns/tdns.env|" "$TMP_DIR/tdns.service" > "$TMP_DIR/tdns.service.env"
+        mv "$TMP_DIR/tdns.service.env" "$TMP_DIR/tdns.service"
+    fi
+    # A self-update staged by the web console is installed as root on start.
+    if ! grep -q 'tdns.update' "$TMP_DIR/tdns.service"; then
+        sed "s|^EnvironmentFile=.*|&\nExecStartPre=+/bin/sh -c 'if [ -f /etc/tdns/tdns.update ]; then install -m 0755 -o root -g root /etc/tdns/tdns.update $PREFIX/bin/$BIN_NAME && rm -f /etc/tdns/tdns.update; fi'|" "$TMP_DIR/tdns.service" > "$TMP_DIR/tdns.service.update"
+        mv "$TMP_DIR/tdns.service.update" "$TMP_DIR/tdns.service"
+    fi
+    if grep -q '^ReadWritePaths=/etc/tdns /usr/local/bin' "$TMP_DIR/tdns.service"; then
+        sed "s|^ReadWritePaths=/etc/tdns /usr/local/bin|ReadWritePaths=/etc/tdns $PREFIX/bin|" "$TMP_DIR/tdns.service" > "$TMP_DIR/tdns.service.prefix"
+        mv "$TMP_DIR/tdns.service.prefix" "$TMP_DIR/tdns.service"
+    fi
     if [ -e "$UNIT_FILE" ]; then
         cp -p "$UNIT_FILE" "$TMP_DIR/tdns.service.previous"
         HAD_OLD_UNIT=1
@@ -371,12 +424,36 @@ fi
 # --- Restart the service on an update ---------------------------------------
 
 SERVICE_RESTARTED=0
-if [ "$UNIT_INSTALLED" -eq 1 ] && [ "$HAVE_SYSTEMD" -eq 1 ] && [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
-    info "restarting $SERVICE_NAME with $RELEASE"
-    if systemctl restart "$SERVICE_NAME" && sleep 2 && systemctl is-active --quiet "$SERVICE_NAME"; then
-        SERVICE_RESTARTED=1
-    else
-        rollback_and_die
+SERVICE_STARTED=0
+if [ "$UNIT_INSTALLED" -eq 1 ] && [ "$HAVE_SYSTEMD" -eq 1 ]; then
+    if [ "$IS_UPDATE" -eq 1 ] && [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+        info "restarting $SERVICE_NAME with $RELEASE"
+        if systemctl restart "$SERVICE_NAME" && sleep 2 && systemctl is-active --quiet "$SERVICE_NAME"; then
+            SERVICE_RESTARTED=1
+        else
+            rollback_and_die
+        fi
+    elif [ "$IS_UPDATE" -eq 0 ]; then
+        info "enabling and starting $SERVICE_NAME"
+        if systemctl enable --now "$SERVICE_NAME" && sleep 2 && systemctl is-active --quiet "$SERVICE_NAME"; then
+            SERVICE_STARTED=1
+            SERVICE_RESTARTED=1
+        else
+            warn "$SERVICE_NAME did not start; check: systemctl status $SERVICE_NAME; journalctl -u $SERVICE_NAME -n 50 --no-pager"
+        fi
+    fi
+fi
+
+# On a fresh install the admin hash is now stored: remove the one-time seed so
+# the password can be changed from the console without being reset on restart.
+if [ -n "$ADMIN_PASSWORD" ]; then
+    i=0
+    while [ "$i" -lt 10 ] && [ ! -f "$CONFIG_DIR/auth.json" ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ -f "$CONFIG_DIR/auth.json" ]; then
+        rm -f "$ENV_FILE"
     fi
 fi
 
@@ -409,7 +486,9 @@ else
     info "installed $PREFIX/bin/$BIN_NAME ($RELEASE, $ASSET)"
 fi
 info "configuration: $CONFIG_DIR/tdns.toml"
-if [ "$SERVICE_RESTARTED" -eq 1 ]; then
+if [ "$SERVICE_STARTED" -eq 1 ]; then
+    info "$SERVICE_NAME is enabled and running $RELEASE"
+elif [ "$SERVICE_RESTARTED" -eq 1 ]; then
     info "$SERVICE_NAME was restarted and runs $RELEASE"
     info "check it with: systemctl status tdns; journalctl -u tdns -n 50 --no-pager"
 elif [ "$IS_UPDATE" -eq 1 ]; then
@@ -431,4 +510,14 @@ case "$API_LISTEN" in
         info "the console is reachable on this address; allow port 5380 in the firewall if needed"
         ;;
 esac
+if [ -n "$ADMIN_PASSWORD" ]; then
+    info "admin username: admin"
+    info "admin password: $ADMIN_PASSWORD"
+    info "change this password from the web console after signing in"
+elif [ "$HAD_AUTH" -eq 1 ]; then
+    info "admin password: unchanged (existing auth.json was kept)"
+fi
+if [ "$SERVICE_STARTED" -eq 0 ] && [ "$HAVE_SYSTEMD" -eq 1 ] && [ "$IS_UPDATE" -eq 0 ]; then
+    info "after fixing the problem above, start the service with: systemctl enable --now tdns"
+fi
 info "if it does not answer: systemctl status tdns; journalctl -u tdns -n 50 --no-pager"

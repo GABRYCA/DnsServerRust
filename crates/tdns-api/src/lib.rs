@@ -138,6 +138,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/zones/{zone}/convert", post(zones::convert))
         .route("/api/blocklist", get(admin::blocklist))
         .route("/api/blocklist/reload", post(admin::reload_blocklist))
+        .route("/api/update", get(status::update_info))
+        .route("/api/update/apply", post(status::update_apply))
         .route("/api/apps", get(apps::list))
         .route("/api/apps/reload", post(apps::reload))
         .route("/api/apps/install", post(apps::install))

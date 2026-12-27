@@ -52,15 +52,21 @@ What it does:
    falls back to it automatically.
 4. Installs `/usr/local/bin/tdns`.
 5. Creates the `tdns` system user/group (idempotent) and the directories
-   `/etc/tdns` (with `zones/`) and `/var/log/tdns`.
-6. Writes a sample `/etc/tdns/tdns.toml` **only if it does not exist**. The
-   sample `[api] listen` defaults to `127.0.0.1:5380`; set
-   `API_LISTEN=0.0.0.0:5380` on the first install to write a LAN address
-   instead.
-7. Installs `packaging/systemd/tdns.service` and runs `systemctl daemon-reload`.
-8. On an existing installation, restarts a running `tdns` service so it uses
-   the new binary. If it does not stay active, the previous binary and unit
-   are restored. Existing configuration, auth state, zones and logs stay.
+   `/etc/tdns` (with `zones/` and `blocklist-cache/`) and `/var/log/tdns`.
+6. On a fresh install, generates the admin password once and writes it as a
+   one-time seed to `/etc/tdns/tdns.env` (read by the systemd unit); the seed
+   file is removed after the password hash is stored in `auth.json`.
+7. Writes a sample `/etc/tdns/tdns.toml` **only if it does not exist**. The
+   sample `[api] listen` defaults to `0.0.0.0:5380`, so the web console is
+   reachable on the LAN right away; set `API_LISTEN=127.0.0.1:5380` on the
+   first install to keep it on loopback only. The sample also sets
+   `[blocklist] cache_dir` and `[logging] max_file_days = 30`.
+8. Installs `packaging/systemd/tdns.service` and runs `systemctl daemon-reload`.
+9. On a fresh install, enables and starts the `tdns` service and prints the
+   admin username and generated password at the end of the install. On an
+   existing installation, restarts a running `tdns` service so it uses the new
+   binary. If it does not stay active, the previous binary and unit are
+   restored. Existing configuration, auth state, zones and logs stay.
 
 To update an existing installation, run the same script again:
 
@@ -74,27 +80,25 @@ lost. A running service is restarted automatically; a stopped service stays
 stopped and the script prints how to start it. If the service does not come
 back with the new binary, the script restores the previous binary and unit.
 
-Start it and check the result:
+A fresh install already enables and starts the service and prints the admin
+password. Check the result with:
 
 ```sh
-sudo systemctl enable --now tdns
 systemctl status tdns
 journalctl -u tdns -n 50 --no-pager
 tdns healthcheck --url http://127.0.0.1:5380/health
 ```
 
-The web console/API is at <http://127.0.0.1:5380> by default. It listens on
-loopback only, so another device on the LAN gets `connection refused` until you
-change `[api] listen` in `/etc/tdns/tdns.toml`:
+The web console/API is at `http://<server-ip>:5380` by default (`[api] listen
+= "0.0.0.0:5380"`), so another device on the LAN can open it directly; allow
+tcp/5380 in the firewall if one is active. Sign in as `admin` with the
+password printed at the end of the install. To keep the console on loopback
+only, set `[api] listen = "127.0.0.1:5380"` in `/etc/tdns/tdns.toml` and run
+`sudo systemctl restart tdns`.
 
-```toml
-[api]
-listen = "0.0.0.0:5380"
-```
-
-Then run `sudo systemctl restart tdns` and allow tcp/5380 in the firewall if
-one is active. If no admin password was configured, the generated password is
-printed in the startup logs.
+DNS recursion works from the root servers without forwarders; configure
+forwarders in the console under Settings → Proxy & Forwarders only when you
+want them.
 
 If `systemctl status tdns` shows `cannot bind 0.0.0.0:53: Address already in
 use`, another resolver owns port 53 (often the `systemd-resolved` stub

@@ -125,6 +125,8 @@ enabled = false
 files = []
 urls = []
 allowlist = []
+allowlist_urls = []
+cache_dir = "/etc/tdns/blocklist-cache"  # cached downloads used on failure
 block_ttl = 30
 mode = "nxDomain"                   # nxDomain | address | refused
 block_a = "0.0.0.0"
@@ -145,6 +147,7 @@ console = true
 file = "/var/log/tdns"               # a directory enables daily rotation
 format = "text"                     # text | json
 query_log = false                   # privacy-sensitive
+max_file_days = 30                  # delete rotated logs older than this (0 = keep)
 ```
 
 ### Environment variables
@@ -170,6 +173,8 @@ query_log = false                   # privacy-sensitive
 | `TDNS_BLOCKLIST_ENABLED` | `blocklist.enabled` |
 | `TDNS_BLOCKLIST_FILES` | `blocklist.files` (comma-separated) |
 | `TDNS_BLOCKLIST_URLS` | `blocklist.urls` (comma-separated) |
+| `TDNS_BLOCKLIST_ALLOWLIST_URLS` | `blocklist.allowlist_urls` (comma-separated) |
+| `TDNS_UPDATE_CHECK` | `server.update_check` |
 | `TDNS_API_ENABLED` | `api.enabled` |
 | `TDNS_API_LISTEN` | `api.listen` |
 | `TDNS_LDAP_ENABLED` | `api.ldap.enabled` |
@@ -193,6 +198,7 @@ query_log = false                   # privacy-sensitive
 | `TDNS_SSO_ALLOW_SIGNUP_ONLY_FOR_MAPPED_USERS` | `api.sso.allow_signup_only_for_mapped_users` |
 | `TDNS_SSO_MANAGED_GROUPS` | `api.sso.managed_groups` |
 | `TDNS_LOG_LEVEL` | `logging.level` |
+| `TDNS_LOG_MAX_FILE_DAYS` | `logging.max_file_days` |
 | `TDNS_ADMIN_PASSWORD` | Sets the admin password at startup and persists its hash |
 
 There is no environment override for `api.auth_file` or `logging.file`; edit
@@ -426,7 +432,9 @@ different liveness check.
 - **Console:** stdout/stderr. systemd captures it in the journal
   (`journalctl -u tdns`), Docker in `docker logs tdns`.
 - **File:** set `logging.file`. If it points to a directory such as
-  `/var/log/tdns`, logs rotate daily; a file path writes a single file.
+  `/var/log/tdns`, logs rotate daily and files older than
+  `logging.max_file_days` (default 30) are deleted automatically; a file path
+  writes a single file.
 - **Format:** `text` for humans, `json` for log shippers.
 - **Query log:** `logging.query_log = true` logs every query. It is
   privacy-sensitive and off by default.

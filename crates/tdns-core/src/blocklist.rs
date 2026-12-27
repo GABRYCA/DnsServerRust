@@ -6,6 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
+    path::Path,
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -16,6 +17,7 @@ use std::{
 use arc_swap::ArcSwap;
 use hickory_proto::rr::Name;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tdns_proto::name::NameExt;
 
 use crate::{
@@ -290,10 +292,20 @@ impl BlockList {
         }
 
         for url in &config.urls {
-            match self.fetch(url).await {
+            match self.fetch_cached(url, config.cache_dir.as_deref()).await {
                 Ok(text) => {
                     sources += 1;
                     parse_text(&text, url, &mut data);
+                }
+                Err(error) => errors.push(format!("{url}: {error}")),
+            }
+        }
+
+        for url in &config.allowlist_urls {
+            match self.fetch_cached(url, config.cache_dir.as_deref()).await {
+                Ok(text) => {
+                    sources += 1;
+                    parse_allow_text(&text, &mut data);
                 }
                 Err(error) => errors.push(format!("{url}: {error}")),
             }
@@ -324,6 +336,29 @@ impl BlockList {
         self.data.store(Arc::new(data));
         self.store_stats(stats.clone());
         Ok(stats)
+    }
+
+    /// Fetch a remote list, caching the body in `cache_dir` when configured.
+    /// A failed download falls back to the cached copy so a temporary outage
+    /// (or a restart while offline) keeps the last known list active.
+    async fn fetch_cached(&self, url: &str, cache_dir: Option<&Path>) -> Result<String> {
+        let cache_path = cache_dir.map(|dir| cache_path_for(dir, url));
+        match self.fetch(url).await {
+            Ok(text) => {
+                if let Some(path) = &cache_path {
+                    write_cache(path, &text).await;
+                }
+                Ok(text)
+            }
+            Err(error) => {
+                if let Some(path) = &cache_path
+                    && let Ok(cached) = tokio::fs::read_to_string(path).await
+                {
+                    return Ok(cached);
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn fetch(&self, url: &str) -> Result<String> {
@@ -367,6 +402,48 @@ impl BlockList {
     fn store_stats(&self, stats: BlocklistStats) {
         if let Ok(mut guard) = self.stats.write() {
             *guard = stats;
+        }
+    }
+}
+
+fn cache_path_for(cache_dir: &Path, url: &str) -> std::path::PathBuf {
+    let digest = Sha256::digest(url.as_bytes());
+    cache_dir.join(format!("{}.txt", hex::encode(digest)))
+}
+
+async fn write_cache(path: &Path, text: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if tokio::fs::write(&tmp, text).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+}
+
+/// Parse an allow list (plain domains, hosts format or Adblock `@@||...^`)
+/// and add every valid entry to the allow set.
+fn parse_allow_text(text: &str, data: &mut BlocklistData) {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        let candidate = if let Some(rest) = line.strip_prefix("@@||") {
+            rest.trim_end_matches(['^', '$'])
+        } else if let Some(rest) = line.strip_prefix("||") {
+            rest.trim_end_matches(['^', '$'])
+        } else {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            match tokens.as_slice() {
+                [first, second, ..] if first.parse::<IpAddr>().is_ok() => *second,
+                [first, ..] => *first,
+                [] => continue,
+            }
+        };
+        let candidate = candidate.strip_prefix("*.").unwrap_or(candidate);
+        if let Some(domain) = normalize_domain(candidate) {
+            data.allow_suffix.insert(domain);
         }
     }
 }
@@ -610,6 +687,78 @@ mod tests {
         let stats = list.reload().await.unwrap();
         assert_eq!(stats.blocked_rules, 1);
         assert!(list.check(&name("remote.example.")).is_some());
+    }
+
+    #[tokio::test]
+    async fn caches_remote_lists_and_uses_cache_when_download_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let body = "||cached.example^\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = BlocklistConfig {
+            enabled: true,
+            urls: vec![format!("http://{address}/list.txt")],
+            cache_dir: Some(dir.path().to_path_buf()),
+            ..BlocklistConfig::default()
+        };
+        let list = blocklist(config.clone());
+        let stats = list.reload().await.unwrap();
+        assert_eq!(stats.blocked_rules, 1);
+        assert!(stats.errors.is_empty());
+        server.await.unwrap();
+        // The server is gone: a fresh list (for example after a restart)
+        // falls back to the cached copy.
+        let fresh = blocklist(config);
+        let stats = fresh.reload().await.unwrap();
+        assert_eq!(stats.blocked_rules, 1);
+        assert!(stats.errors.is_empty());
+        assert!(fresh.check(&name("cached.example.")).is_some());
+    }
+
+    #[tokio::test]
+    async fn downloads_allowlist_urls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for body in [
+                "||blocked.example^\n",
+                "0.0.0.0 good.example.com\nplain.example.org\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let list = blocklist(BlocklistConfig {
+            enabled: true,
+            urls: vec![format!("http://{address}/block.txt")],
+            allowlist_urls: vec![format!("http://{address}/allow.txt")],
+            ..BlocklistConfig::default()
+        });
+        let stats = list.reload().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(stats.allowed_rules, 2);
+        assert!(stats.errors.is_empty());
+        assert!(list.check(&name("blocked.example.")).is_some());
+        assert!(list.check(&name("good.example.com.")).is_none());
+        assert!(list.check(&name("plain.example.org.")).is_none());
     }
 
     #[tokio::test]

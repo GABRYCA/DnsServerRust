@@ -1,5 +1,7 @@
 //! Server status, settings and metrics.
 
+use std::path::PathBuf;
+
 use axum::{
     Json,
     extract::{Extension, State},
@@ -278,7 +280,94 @@ pub async fn update_settings(
     ApiJson(patch): ApiJson<Value>,
 ) -> Result<Json<Value>, ApiError> {
     require(&principal, Section::Settings, Permissions::MODIFY)?;
-    apply_settings_patch(state.control(), &patch).map(Json)
+    let before = state.control().configured_config().blocklist;
+    let result = apply_settings_patch(state.control(), &patch)?;
+    let after = state.control().configured_config().blocklist;
+    reload_blocklist_if_needed(state.control(), &before, &after).await;
+    Ok(Json(result))
+}
+
+/// Re-download block lists right away when a settings change touched the
+/// list sources (URLs, files, allow-list) while blocking is enabled, instead
+/// of waiting for the next refresh interval.
+async fn reload_blocklist_if_needed(
+    control: &tdns_core::control::ServerControl,
+    before: &tdns_core::config::BlocklistConfig,
+    after: &tdns_core::config::BlocklistConfig,
+) {
+    if !after.enabled {
+        return;
+    }
+    if before.enabled && !crate::compat::blocklist_sources_changed(before, after) {
+        return;
+    }
+    match control.reload_blocklist().await {
+        Ok(stats) => tracing::info!(
+            rules = stats.blocked_rules,
+            errors = stats.errors.len(),
+            "block list reloaded after settings change"
+        ),
+        Err(error) => tracing::warn!(%error, "block list reload after settings change failed"),
+    }
+}
+
+/// `GET /api/update` - cached result of the GitHub release check (runs a
+/// check on demand when none has completed yet).
+pub async fn update_info(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<tdns_core::release::ReleaseInfo>, ApiError> {
+    require(&principal, Section::Dashboard, Permissions::VIEW)?;
+    let control = state.control();
+    if let Some(info) = control.update_info() {
+        return Ok(Json(info));
+    }
+    let info = tdns_core::release::check_latest(env!("CARGO_PKG_VERSION"))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    control.set_update_info(info.clone());
+    Ok(Json(info))
+}
+
+/// `POST /api/update/apply` - download, verify and install the latest release,
+/// then exit so the service manager restarts the server with the new binary.
+pub async fn update_apply(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Settings, Permissions::MODIFY)?;
+    let control = state.control();
+    let info = match control.update_info() {
+        Some(info) => info,
+        None => {
+            let info = tdns_core::release::check_latest(env!("CARGO_PKG_VERSION"))
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            control.set_update_info(info.clone());
+            info
+        }
+    };
+    if !info.update_available {
+        return Err(ApiError::bad_request("the server is already up to date"));
+    }
+    let fallback_dir = control
+        .config_path()
+        .and_then(|path| path.parent().map(PathBuf::from));
+    tdns_core::release::apply_update(&info, fallback_dir.as_deref())
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Let the HTTP response reach the client, then exit non-zero so the
+    // systemd unit (Restart=on-failure) and the Windows service restart with
+    // the new binary.
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        std::process::exit(1);
+    });
+    Ok(Json(json!({
+        "status": "ok",
+        "latestVersion": info.latest_version,
+        "message": "Update installed; the server is restarting.",
+    })))
 }
 
 /// `GET /api/settings/backup` - the effective configuration as a downloadable
@@ -328,7 +417,10 @@ pub async fn settings_restore(
     preserve_secrets(&mut restored, &current);
     // Run the same checks the server performs at startup, so a restored
     // document cannot install a configuration the server would refuse.
+    let before = current.blocklist.clone();
     let outcome = control.apply_full_config(restored)?;
+    let after = control.configured_config().blocklist;
+    reload_blocklist_if_needed(control, &before, &after).await;
 
     Ok(Json(json!({
         "status": "ok",

@@ -265,20 +265,31 @@ async fn serve(
         });
     }
 
-    let refresh = control.config().blocklist.refresh_interval_secs;
-    if control.blocklist().enabled() && refresh > 0 {
+    // Block-list refresh loop. The interval and enabled flag are read on
+    // every cycle, so changing them in the console takes effect without a
+    // restart. A short sleep while disabled keeps the loop cheap.
+    {
         let control = Arc::clone(&control);
         tasks.spawn(async move {
             let shutdown = control.shutdown().clone();
-            let mut ticker = tokio::time::interval(Duration::from_secs(refresh));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // The first tick completes immediately; the initial load already
-            // happened during startup.
-            ticker.tick().await;
+            let mut first = true;
             loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = ticker.tick() => {}
+                if !first {
+                    let secs = control.effective_config().blocklist.refresh_interval_secs;
+                    let wait = if secs == 0 {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(secs)
+                    };
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+                first = false;
+                let secs = control.effective_config().blocklist.refresh_interval_secs;
+                if secs == 0 || !control.blocklist().enabled() {
+                    continue;
                 }
                 match control.reload_blocklist().await {
                     Ok(stats) => info!(
@@ -287,6 +298,63 @@ async fn serve(
                         "block list refreshed"
                     ),
                     Err(error) => error!(%error, "block list refresh failed"),
+                }
+            }
+            Ok(())
+        });
+    }
+
+    // Delete old rotated log files (daily rotation is done by the writer).
+    if let Some(dir) = log_directory(&control.config().logging) {
+        let max_days = control.config().logging.max_file_days;
+        let shutdown = control.shutdown().clone();
+        tasks.spawn(async move {
+            if max_days == 0 {
+                shutdown.cancelled().await;
+                return Ok(());
+            }
+            let mut ticker = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                cleanup_old_logs(&dir, max_days);
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+            }
+            Ok(())
+        });
+    }
+
+    // Background release check: the console shows a banner with an update
+    // button when a newer GitHub release exists.
+    if control.config().server.update_check {
+        let control = Arc::clone(&control);
+        tasks.spawn(async move {
+            let shutdown = control.shutdown().clone();
+            let interval =
+                Duration::from_secs(control.config().server.update_check_interval_secs.max(60));
+            loop {
+                match tdns_core::release::check_latest(env!("CARGO_PKG_VERSION")).await {
+                    Ok(info) => {
+                        if info.update_available {
+                            info!(
+                                current = %info.current_version,
+                                latest = %info.latest_version,
+                                "a newer release is available"
+                            );
+                        } else {
+                            tracing::debug!(latest = %info.latest_version, "server is up to date");
+                        }
+                        control.set_update_info(info);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "update check failed");
+                    }
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => {}
                 }
             }
             Ok(())
@@ -421,6 +489,53 @@ fn init_logging(config: &LoggingConfig) -> Result<Option<WorkerGuard>> {
         (false, None) => {}
     }
     Ok(guard)
+}
+
+/// Directory used for rotated daily log files, when logging goes to a
+/// directory (a path without an extension).
+fn log_directory(config: &LoggingConfig) -> Option<PathBuf> {
+    config
+        .file
+        .as_ref()
+        .filter(|path| path.extension().is_none())
+        .cloned()
+}
+
+/// Remove rotated `tdns.log*` files whose modification time is older than
+/// `max_days`. The active log is never removed.
+fn cleanup_old_logs(dir: &Path, max_days: u32) {
+    if max_days == 0 {
+        return;
+    }
+    let Some(cutoff) =
+        std::time::SystemTime::now().checked_sub(Duration::from_secs(u64::from(max_days) * 86_400))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("tdns.log") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if modified < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Snapshot of zone files (path, size, mtime) used to detect on-disk changes.

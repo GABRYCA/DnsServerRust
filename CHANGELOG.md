@@ -6,6 +6,54 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Added
+
+- Auto-update check: the server polls GitHub releases in the background
+  (`server.update_check`, `server.update_check_interval_secs`, env
+  `TDNS_UPDATE_CHECK`) and the web console shows a banner with an **Update
+  now** button when a newer release exists. `GET /api/update` returns the
+  cached release check and `POST /api/update/apply` downloads the archive for
+  the current platform, verifies its SHA-256 checksum, checks that the new
+  binary runs, replaces the executable (or stages it in `/etc/tdns` for the
+  systemd unit to install as root on restart) and restarts the server.
+- Remote allow lists: `blocklist.allowlist_urls` (settings `allowListUrls`,
+  env `TDNS_BLOCKLIST_ALLOWLIST_URLS`) downloads allow-list URLs in plain
+  domain, hosts or Adblock format. Remote block lists and allow lists can be
+  cached on disk (`blocklist.cache_dir`); a failed download falls back to the
+  cached copy, so lists keep working during an outage and after a restart.
+- Log cleanup: `logging.max_file_days` (default 30, env
+  `TDNS_LOG_MAX_FILE_DAYS`) deletes rotated daily log files older than the
+  configured number of days (0 keeps them).
+- Systemd unit: optional `/etc/tdns/tdns.env` for the one-time admin password
+  seed, and a root pre-start helper that installs a staged self-update.
+
+### Changed
+
+- Saving block list URLs, file paths, allow lists or the Enable Blocking
+  switch in Settings now reloads the block list immediately instead of waiting
+  for the next refresh interval. The refresh interval itself applies live
+  without a restart.
+- `scripts/install.sh` now defaults to `API_LISTEN=0.0.0.0:5380` so the web
+  console is reachable on the network right after install, enables and starts
+  the service on a fresh install, generates the admin password once, prints it
+  at the end of the install and removes the one-time seed file after the hash
+  is stored in `auth.json`. The sample configuration enables the block-list
+  cache in `/etc/tdns/blocklist-cache` and sets `max_file_days = 30`.
+
+### Fixed
+
+- Recursor: root glue for TLD delegations (for example `com.` to
+  `a.gtld-servers.net`) is now accepted as in-bailiwick of the delegating
+  zone, so resolving no longer fails with "delegation for com. has no usable
+  nameserver addresses" when no forwarders are configured.
+- Recursor: nameserver addresses are looked up for both A and AAAA, and
+  upstream queries try the preferred address family first (IPv4 by default)
+  before the other family. This stops unreachable IPv6 root servers from
+  consuming the whole query timeout on IPv4-only or broken-IPv6 networks,
+  which caused repeated `query timed out` warnings.
+
 ## [0.6.4] - 2026-12-27
 
 ### Changed

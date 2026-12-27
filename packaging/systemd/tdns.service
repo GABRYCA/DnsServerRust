@@ -11,6 +11,12 @@ Type=simple
 User=tdns
 Group=tdns
 WorkingDirectory=/etc/tdns
+# Optional one-time admin password seed written by install.sh.
+EnvironmentFile=-/etc/tdns/tdns.env
+# Install a staged self-update binary (written by the web console update
+# button) as root before the new server starts. The "+" prefix runs this
+# helper with root privileges while the server itself stays unprivileged.
+ExecStartPre=+/bin/sh -c 'if [ -f /etc/tdns/tdns.update ]; then install -m 0755 -o root -g root /etc/tdns/tdns.update /usr/local/bin/tdns && rm -f /etc/tdns/tdns.update; fi'
 ExecStartPre=/usr/local/bin/tdns check-config --config /etc/tdns/tdns.toml
 ExecStart=/usr/local/bin/tdns serve --config /etc/tdns/tdns.toml
 Restart=on-failure
@@ -30,7 +36,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/etc/tdns
+ReadWritePaths=/etc/tdns /usr/local/bin
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectClock=yes

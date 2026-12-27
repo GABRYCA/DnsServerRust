@@ -415,6 +415,8 @@ pub struct ServerControl {
     apps: Arc<AppRegistry>,
     /// EDNS cookie issuer/verifier (secret fixed at startup).
     cookies: Arc<crate::cookies::CookieService>,
+    /// Latest release information from the background update check.
+    update_info: RwLock<Option<crate::release::ReleaseInfo>>,
 }
 
 impl ServerControl {
@@ -569,6 +571,7 @@ impl ServerControl {
             notify_rx: Mutex::new(Some(notify_rx)),
             apps: Arc::new(apps),
             cookies,
+            update_info: RwLock::new(None),
         }))
     }
 
@@ -584,6 +587,22 @@ impl ServerControl {
     /// The EDNS cookie issuer/verifier.
     pub fn cookies(&self) -> &crate::cookies::CookieService {
         &self.cookies
+    }
+
+    /// Latest release information from the background update check.
+    pub fn update_info(&self) -> Option<crate::release::ReleaseInfo> {
+        self.update_info
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Store the latest release information (called by the update checker).
+    pub fn set_update_info(&self, info: crate::release::ReleaseInfo) {
+        *self
+            .update_info
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(info);
     }
 
     pub fn zones(&self) -> &ZoneStore {

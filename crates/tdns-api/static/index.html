@@ -708,6 +708,10 @@
       <h3 class="panel-title">DNS Server<span id="lblDnsServerDomain"></span></h3>
     </div>
     <div class="panel-body">
+      <div id="update-banner" class="alert alert-success" role="status" hidden>
+        <span id="update-banner-text"></span>
+        <button type="button" id="update-apply" class="primary btn-small">Update now</button>
+      </div>
       <div class="nav-tabs" role="tablist" aria-label="Console sections">
         <button type="button" class="tab active" id="tab-btn-dashboard" role="tab" aria-selected="true" aria-controls="tab-dashboard" data-tab="dashboard">Dashboard</button>
         <button type="button" class="tab" id="tab-btn-zones" role="tab" aria-selected="false" aria-controls="tab-zones" data-tab="zones" tabindex="-1">Zones</button>
@@ -1311,7 +1315,8 @@
               <div class="field field-full"><label for="set-blockListUrls">Block List URLs (one per line)</label><textarea id="set-blockListUrls" rows="3"></textarea></div>
               <div class="field field-full"><label for="set-blockListFilePaths">Block List File Paths (one per line)</label><textarea id="set-blockListFilePaths" rows="3"></textarea></div>
               <div class="field field-full"><label for="set-allowListDomains">Allow List Domains (one per line, never blocked)</label><textarea id="set-allowListDomains" rows="3"></textarea></div>
-              <div class="field"><label for="set-blockListUpdateIntervalHours">Block List Update Interval (hours, restart)</label><input type="number" id="set-blockListUpdateIntervalHours" min="0"></div>
+              <div class="field field-full"><label for="set-allowListUrls">Allow List URLs (one per line, downloaded like block lists)</label><textarea id="set-allowListUrls" rows="2"></textarea></div>
+              <div class="field"><label for="set-blockListUpdateIntervalHours">Block List Update Interval (hours, 0 = never)</label><input type="number" id="set-blockListUpdateIntervalHours" min="0"></div>
             </div>
             <div class="btn-row" style="margin-top:12px">
               <input type="number" id="temp-disable-minutes" min="0" max="525600" value="5" style="width:110px" aria-label="Temporary disable minutes">
@@ -2299,12 +2304,32 @@
     loadBlocklistInfo();
     loadServerDomain();
     loadSecurityStatus();
+    checkForUpdate();
     if (!statsTimer) {
       statsTimer = setInterval(() => {
         if (!token) return;
         if (currentTab === 'dashboard' && selectedStatsType() === 'lastHour') refreshDashboard(true);
         loadUptime();
       }, 60000);
+    }
+  }
+
+  async function checkForUpdate() {
+    const banner = $('update-banner');
+    if (!banner) return;
+    try {
+      const info = await api('/api/update');
+      if (!token || !info) return;
+      if (info.update_available) {
+        banner.hidden = false;
+        $('update-banner-text').textContent =
+          'Version ' + info.latest_version + ' is available (running ' + info.current_version + ').';
+        $('update-apply').hidden = false;
+      } else {
+        banner.hidden = true;
+      }
+    } catch (_) {
+      banner.hidden = true;
     }
   }
 
@@ -4458,6 +4483,7 @@
     ['set-blockListUrls', 'blockListUrls', 'lines'],
     ['set-blockListFilePaths', 'blockListFilePaths', 'lines'],
     ['set-allowListDomains', 'allowListDomains', 'lines'],
+    ['set-allowListUrls', 'allowListUrls', 'lines'],
   ];
 
   function fillInfoList(id, rows) {
@@ -5608,6 +5634,22 @@
   // ---------------------------------------------------------------------
 
   $('login-form').addEventListener('submit', submitLogin);
+  $('update-apply').addEventListener('click', async () => {
+    if (!confirm('Download and install the latest release? The server restarts after the update.')) return;
+    const button = $('update-apply');
+    const text = $('update-banner-text');
+    button.disabled = true;
+    text.textContent = 'Downloading and verifying the update…';
+    try {
+      const result = await api('/api/update/apply', { method: 'POST', body: JSON.stringify({}) });
+      if (!token) return;
+      text.textContent = (result && result.message) ? result.message : 'Update installed; the server is restarting.';
+      button.hidden = true;
+    } catch (error) {
+      button.disabled = false;
+      text.textContent = 'Update failed: ' + error.message;
+    }
+  });
 
   $('sso-login').addEventListener('click', () => {
     location.assign('/api/sso/login');

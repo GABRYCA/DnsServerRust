@@ -179,6 +179,12 @@ impl Config {
         if let Some(value) = env_str("TDNS_BLOCKLIST_URLS") {
             self.blocklist.urls = split_csv(&value);
         }
+        if let Some(value) = env_str("TDNS_BLOCKLIST_ALLOWLIST_URLS") {
+            self.blocklist.allowlist_urls = split_csv(&value);
+        }
+        if let Some(value) = env_str("TDNS_UPDATE_CHECK") {
+            self.server.update_check = parse_value(&value, "TDNS_UPDATE_CHECK")?;
+        }
         if let Some(value) = env_str("TDNS_API_ENABLED") {
             self.api.enabled = parse_value(&value, "TDNS_API_ENABLED")?;
         }
@@ -257,6 +263,9 @@ impl Config {
         }
         if let Some(value) = env_str("TDNS_LOG_LEVEL") {
             self.logging.level = value;
+        }
+        if let Some(value) = env_str("TDNS_LOG_MAX_FILE_DAYS") {
+            self.logging.max_file_days = parse_value(&value, "TDNS_LOG_MAX_FILE_DAYS")?;
         }
         if let Some(value) = env_str("TDNS_DOT_ENABLED") {
             self.transports.dot_enabled = parse_value(&value, "TDNS_DOT_ENABLED")?;
@@ -355,6 +364,11 @@ impl Config {
         if self.server.query_timeout_ms == 0 {
             return Err(Error::Config(
                 "server.query_timeout_ms must be greater than zero".into(),
+            ));
+        }
+        if self.server.update_check && self.server.update_check_interval_secs == 0 {
+            return Err(Error::Config(
+                "server.update_check_interval_secs must be greater than zero".into(),
             ));
         }
         if let Some(secret) = &self.server.cookie_secret
@@ -591,6 +605,11 @@ pub struct ServerConfig {
     /// `None` disables stats persistence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats_file: Option<PathBuf>,
+    /// Check GitHub for a newer release in the background and show it in the
+    /// web console (`TDNS_UPDATE_CHECK`).
+    pub update_check: bool,
+    /// How often the release check runs, in seconds.
+    pub update_check_interval_secs: u64,
 }
 
 /// One query-per-minute limit tuple.
@@ -647,6 +666,8 @@ impl Default for ServerConfig {
             edns_padding_enabled: true,
             edns_padding_block_size: 468,
             stats_file: None,
+            update_check: true,
+            update_check_interval_secs: 21_600,
         }
     }
 }
@@ -1373,6 +1394,12 @@ pub struct BlocklistConfig {
     pub refresh_interval_secs: u64,
     /// Return a TXT record explaining the block for TXT queries.
     pub txt_report: bool,
+    /// Remote allow-list URLs (plain domain lists or hosts format).
+    pub allowlist_urls: Vec<String>,
+    /// Directory where downloaded block lists are cached. A cached copy is
+    /// used when a download fails and survives restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for BlocklistConfig {
@@ -1388,6 +1415,8 @@ impl Default for BlocklistConfig {
             block_aaaa: Ipv6Addr::UNSPECIFIED,
             refresh_interval_secs: 86_400,
             txt_report: false,
+            allowlist_urls: Vec::new(),
+            cache_dir: None,
         }
     }
 }
@@ -1684,6 +1713,9 @@ pub struct LoggingConfig {
     pub format: LogFormat,
     /// Log every DNS query (privacy-sensitive, off by default).
     pub query_log: bool,
+    /// Rotated log files older than this many days are deleted by the
+    /// background cleanup (0 keeps every file).
+    pub max_file_days: u32,
 }
 
 impl Default for LoggingConfig {
@@ -1694,6 +1726,7 @@ impl Default for LoggingConfig {
             file: None,
             format: LogFormat::Text,
             query_log: false,
+            max_file_days: 30,
         }
     }
 }
