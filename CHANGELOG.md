@@ -6,6 +6,25 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-27
+
+### Changed
+
+- CI: the macOS test job is now an optional job (`continue-on-error`), so an
+  unavailable or capacity-cancelled `macos-latest` runner no longer fails the
+  whole workflow; Linux and Windows still gate the build. Release builds keep
+  publishing the other platforms when a macOS runner is unavailable, and the
+  release run is not marked failed by it.
+- CI: the Docker job no longer waits for the MSRV check, and pull requests
+  build `linux/amd64` only; master pushes and tags build both architectures.
+  The unused QEMU setup step is gone (the Dockerfile cross-compiles arm64).
+- CI and Release: Cargo caches are saved even when a job fails, and
+  `CARGO_INCREMENTAL=0` keeps CI build artifacts smaller.
+- README: updated version and test counts, install/update instructions, the
+  configuration example, the API route table, the crate layout, the testing
+  commands and the security notes (auto-update, remote allow lists, cache
+  persistence, 12-tab console, installer API listen address).
+
 ## [0.7.1] - 2026-12-27
 
 ### Fixed

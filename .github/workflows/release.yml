@@ -22,6 +22,10 @@ jobs:
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # A failed or unavailable macOS runner (macos-latest is often cancelled for
+    # capacity) must not mark the release run as failed: the release job still
+    # publishes the assets that were built and the next master push retries.
+    continue-on-error: ${{ startsWith(matrix.os, 'macos') }}
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +73,7 @@ jobs:
         if: ${{ !matrix.docker }}
         with:
           key: ${{ matrix.target }}
+          cache-on-failure: true
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
         uses: step-security/setup-nasm@v1

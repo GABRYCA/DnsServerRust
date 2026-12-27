@@ -3,21 +3,21 @@
 [![CI](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml/badge.svg)](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
-[![Version 0.6.1](https://img.shields.io/badge/version-0.6.1-informational.svg)](Cargo.toml)
+[![Version 0.7.2](https://img.shields.io/badge/version-0.7.2-informational.svg)](Cargo.toml)
 
 A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer),
 built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
 authoritative + recursive DNS server with DNSSEC signing and validation, a block-list engine, a
 response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP server, encrypted
-transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system and
-a small web console.
+transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system, an
+embedded 12-tab web console and automatic update checks with in-place self-update.
 
-> **Status: 0.6.1.** Covered by 590+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
+> **Status: 0.7.2.** Covered by 600+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
 > DoT/DoQ/DoH3, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
 > serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC with TOTP, LDAP and
 > OpenID Connect SSO, EDNS ECS, QNAME minimisation, 0x20, catalog-zone clustering with user,
-> settings and DNSSEC key sync plus explicit promotion/step-down, dynamic app loading and
-> per-zone APP records. Remaining gaps are listed in
+> settings and DNSSEC key sync plus explicit promotion/step-down, dynamic app loading,
+> per-zone APP records and self-update. Remaining gaps are listed in
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked automatically, see
@@ -63,12 +63,13 @@ The image is multi-arch (`linux/amd64`, `linux/arm64`). Ports 53/udp, 53/tcp and
 ### Ubuntu / Debian (including ARM64)
 
 ```sh
-VERSION=v0.6.4 sh scripts/install.sh
-systemctl enable --now tdns
+sh scripts/install.sh            # latest release, or VERSION=v0.7.2 for a specific one
 ```
 
 The installer supports x86_64 and aarch64, verifies the release checksum when published, creates the
-`tdns` user and a hardened systemd unit. Details: [docs/INSTALL.md](docs/INSTALL.md).
+`tdns` user and a hardened systemd unit, starts the service and prints the generated admin password
+once. Running it again updates an existing installation (binary, unit and restart). Details:
+[docs/INSTALL.md](docs/INSTALL.md).
 
 ## Features
 
@@ -79,9 +80,10 @@ The installer supports x86_64 and aarch64, verifies the release checksum when pu
 | Iterative recursion from root hints (embedded hints, bailiwick filtering, loop/depth limits, DNSSEC validation, QNAME minimisation, 0x20) | Implemented |
 | Forwarding over UDP/TCP/DoT/DoH/DoQ with TCP + EDNS fallback, upstream failover and optional outbound proxy | Implemented |
 | Response cache: positive/negative, TTL ageing, DO/CD-aware keys, TTL clamping | Implemented |
-| Block lists: hosts/plain/wildcard/Adblock subset, allowlist, remote sources, hot reload | Implemented |
+| Block lists: hosts/plain/wildcard/Adblock subset, allowlist, remote sources and allow-list URLs, disk cache, hot reload | Implemented |
 | Recursion policy ACL and zone-transfer ACL | Implemented |
-| HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded web console | Implemented |
+| HTTP JSON API, DoH (`/dns-query`), Prometheus metrics, embedded 12-tab web console (system/light/dark/amber themes) | Implemented |
+| Auto-update: background GitHub release check, web-console banner, SHA-256 verified in-place self-update | Implemented |
 | Argon2id admin auth, sessions, API token, login lockout, TOTP 2FA | Implemented |
 | LDAP and OpenID Connect SSO auth backends | Implemented |
 | DNSSEC signing (Ed25519/ECDSAP256, NSEC + NSEC3) and validation (chain + NSEC/NSEC3 proofs, AD bit) | Implemented |
@@ -110,6 +112,8 @@ tcp_max_connections = 1024
 tcp_max_connections_per_ip = 32
 max_udp_payload = 1232
 query_timeout_ms = 10000
+update_check = true                    # background GitHub release check
+update_check_interval_secs = 21600
 
 [recursion]
 mode = "allowOnlyForPrivateNetworks"   # allow | deny | allowOnlyForPrivateNetworks | useSpecifiedNetworkAcl
@@ -122,6 +126,7 @@ max_entries = 100000
 max_bytes = 268435456
 serve_stale = true              # RFC 8767, upstream defaults (259200s retention)
 prefetch_enabled = true
+persist = false                 # persist cache entries across restarts
 
 [zones]
 dir = "data/zones"
@@ -132,6 +137,7 @@ allow_axfr_from = []                  # empty denies all transfers
 enabled = false
 files = []
 urls = []
+allowlist_urls = []             # remote allow lists (see tdns.example.toml)
 
 [transports]
 dot_enabled = false             # DNS-over-TLS on dot_listen (default 853/tcp, PEM cert/key)
@@ -163,6 +169,7 @@ auth_file = "data/auth.json"
 
 [logging]
 level = "info"
+max_file_days = 30              # delete rotated logs older than this (0 = keep)
 ```
 
 `TDNS_ADMIN_PASSWORD` sets the admin password at startup (its hash is persisted).
@@ -187,15 +194,21 @@ cookies or query-string tokens. Full reference with request/response examples:
 | GET/POST/DELETE | `/api/zones/{zone}/records` | List / add / remove records (BIND line syntax) |
 | GET | `/api/zones/{zone}/export` | Export a zone file |
 | POST | `/api/zones/{zone}/import` | Import a new zone |
+| POST | `/api/zones/{zone}/disable`, `/enable`, `/resync`, `/clone`, `/convert` | Zone lifecycle operations |
 | POST | `/api/cache/flush` | Flush the response cache |
 | GET | `/api/blocklist` | Block-list stats |
 | POST | `/api/blocklist/reload` | Reload block lists |
+| GET/POST | `/api/settings/backup`, `/api/settings/restore` | Download / restore a redacted settings backup |
+| GET | `/api/update` | Cached release check |
+| POST | `/api/update/apply` | Download, verify and install the latest release |
 | POST/DELETE | `/api/auth/token` | Create / revoke the API token |
 | POST | `/api/auth/password` | Change a password (own, or admin reset) |
 | GET/POST | `/api/auth/2fa…` | TOTP status / initialize / enable / disable |
 | GET/POST/DELETE | `/api/users…` | RBAC user management (Administration section) |
 | GET/POST | `/api/zones/{zone}/dnssec…` | DNSSEC signing status / sign / unsigned |
-| GET | `/api/dhcp/scopes`, `/api/dhcp/leases` | DHCP scopes and leases |
+| GET/POST/DELETE | `/api/zones/{zone}/dnssec/rollover…` | Manual ZSK pre-publish rollover (status / start / switch / retire / abort) |
+| GET/POST/PUT/DELETE | `/api/dhcp/scopes…` | DHCP scope management |
+| GET | `/api/dhcp/leases` | DHCP leases |
 | POST | `/api/dhcp/leases/release` | Release a DHCP lease |
 | GET | `/api/apps` | Loaded DNS apps |
 | GET/POST | `/api/cluster/…` | Cluster state / config transfer / notify (when enabled) |
@@ -209,10 +222,12 @@ cookies or query-string tokens. Full reference with request/response examples:
 crates/
   tdns-proto   wire helpers over hickory-proto (request/response views, EDNS, truncation, TTL ageing)
   tdns-core    engine: config, ACL, zones (+secondary/stub/forwarder, XFR, TSIG), DNSSEC
-               signing/validation, cache (serve-stale/prefetch), block list, forwarder, recursor,
-               DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server
-  tdns-api     axum HTTP API, DoH/DoH3, Prometheus endpoint and embedded dashboard
+               signing/validation, cache (serve-stale/prefetch/persist), block list, forwarder,
+               recursor, DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server
+  tdns-api     axum HTTP API, DoH/DoH3, Prometheus endpoint and embedded 12-tab console
   tdns         the `tdns` CLI binary
+  tdns-app-abi dependency-free C ABI for cdylib DNS plugins
+  tdns-app-*   example and builtin plugins (autoptr, nodata, whatismydns, wildip, example)
 xtask          upstream synchronization and dev automation
 ```
 
@@ -224,16 +239,19 @@ semaphores. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Testing
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo build -p tdns-app-example    # plugin tests skip without the cdylib
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
+cargo deny check
 cargo bench -p tdns-core --no-run
 ```
 
 Unit tests sit next to the code; `crates/tdns-core/tests/server.rs` runs real UDP/TCP queries against
 an ephemeral server, `crates/tdns-api/tests/api.rs` drives the HTTP router, and
-`crates/tdns/tests/cli.rs` covers the CLI. Benchmarks and current numbers are in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+`crates/tdns/tests/cli.rs` covers the CLI. Plugin suites in `crates/tdns-core/tests/apps.rs` need
+the plugin cdylibs built for the same target dir (see `AGENTS.md`). Benchmarks and current numbers
+are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Project layout
 
@@ -242,9 +260,10 @@ Cargo.toml            workspace manifest
 crates/               Rust crates (see above)
 docs/                 architecture, compatibility, install, operations, upstream sync
 packaging/systemd/    hardened systemd unit
-scripts/install.sh    Ubuntu/Debian installer
+scripts/install.sh    Ubuntu/Debian installer and updater
 scripts/uninstall.sh  Ubuntu/Debian uninstaller
 Dockerfile            multi-arch container image
+.github/workflows/    CI, release, tag and upstream-sync workflows
 upstream.lock.json    tracked Technitium upstream revision
 .upstream/            local C# reference checkout (git-ignored, never committed)
 ```
@@ -256,7 +275,9 @@ firewall/reverse proxy with a strong password), and grant AXFR only to trusted s
 
 - Recursion defaults to private networks; use `recursion.mode` deliberately.
 - `zones.allow_axfr_from = []` denies all transfers.
-- The container API listens on `0.0.0.0:5380` so the published port works; firewall it.
+- The API listens on loopback (`127.0.0.1:5380`) with the default config; the container image and
+the install script's sample config listen on `0.0.0.0:5380` so the console is reachable. Firewall
+it or terminate TLS in a reverse proxy.
 - Report vulnerabilities privately per [SECURITY.md](SECURITY.md).
 
 ## License
