@@ -1687,6 +1687,7 @@ fn settings_get_inner(state: &ApiState, incoming: &Incoming) -> Result<Value, Co
         "cacheMinimumRecordTtl": config.cache.min_ttl,
         "cacheMaximumRecordTtl": config.cache.max_ttl,
         "cacheNegativeRecordTtl": config.cache.negative_ttl,
+        "maxLogFileDays": config.logging.max_file_days,
     });
     if let Some(until) = temporary_until {
         value["temporaryDisableBlockingTill"] = json!(iso_utc(until));

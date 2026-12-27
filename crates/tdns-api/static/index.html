@@ -145,14 +145,22 @@
     white-space: nowrap; border: 0;
   }
   code {
-    display: block;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12.5px;
+    font-size: .92em;
     background: var(--control-bg);
     border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    overflow-wrap: anywhere;
+  }
+  .copy-row code, #token-box code {
+    display: block;
+    flex: 1;
+    width: 100%;
+    font-size: 12.5px;
     border-radius: 7px;
     padding: 8px 10px;
-    overflow-wrap: anywhere;
+    margin: 0;
     user-select: all;
   }
   #token-box { margin-top: 12px; }
@@ -587,6 +595,25 @@
   .perm-row { display: grid; grid-template-columns: 160px repeat(3, 72px); gap: 6px; align-items: center; font-size: 12.5px; margin-bottom: 4px; }
   .perm-row .label { color: var(--muted); }
   .section-note { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
+  .example-details { margin: 0 0 12px; font-size: 12px; color: var(--muted); }
+  .example-details summary {
+    cursor: pointer;
+    width: fit-content;
+    padding: 3px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    background: var(--button-bg);
+    user-select: none;
+  }
+  .example-details summary:hover { border-color: var(--button-border-hover); background: var(--button-hover); }
+  .example-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .example-details[open] summary { margin-bottom: 8px; }
+  .example-details ul { margin: 0 0 8px; padding-left: 20px; }
+  .example-details li { margin-bottom: 4px; }
+  .example-details p { margin: 0; }
+  #update-banner { align-items: center; }
+  #update-banner #update-apply { margin-left: auto; flex: none; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
   .pill.ok { color: var(--ok); border-color: rgba(87, 201, 139, .5); }
   .pill.off { color: var(--danger); border-color: rgba(229, 100, 110, .45); }
@@ -707,8 +734,8 @@
     <div class="panel-heading">
       <h3 class="panel-title">DNS Server<span id="lblDnsServerDomain"></span></h3>
     </div>
-    <div class="panel-body">
-      <div id="update-banner" class="alert alert-success" role="status" hidden>
+            <div class="panel-body">
+      <div id="update-banner" class="alert alert-info" role="status" hidden>
         <span id="update-banner-text"></span>
         <button type="button" id="update-apply" class="primary btn-small">Update now</button>
       </div>
@@ -1270,14 +1297,24 @@
           </div>
 
           <div id="settings-proxy" class="sub-pane" hidden>
-            <p class="section-note">Forwarders used when recursion receives no answer from the root servers. Leave empty to recurse from root hints. Enter one entry per line: an IP, hostname or URL with an optional pinned IP in parentheses. Examples: <code>9.9.9.9</code>, <code>https://dns.quad9.net/dns-query (149.112.112.10)</code>, <code>tls://cloudflare-dns.com (1.1.1.1)</code>, <code>doq://dns.adguard-dns.com (94.140.15.15)</code>. Supported schemes: <code>https://</code>, <code>tls://</code>, <code>doq://</code>, <code>tcp://</code>. DoH3 (<code>h3://</code>) upstreams are not supported.</p>
+            <p class="section-note">Forwarders used when recursion receives no answer from the root servers. Leave empty to recurse from root hints. Enter one entry per line: an IP, hostname or URL with an optional pinned IP in parentheses. DoH3 (<code>h3://</code>) upstreams are not supported.</p>
+            <details class="example-details">
+              <summary>Examples and supported schemes</summary>
+              <ul>
+                <li><code>9.9.9.9</code></li>
+                <li><code>https://dns.quad9.net/dns-query (149.112.112.10)</code></li>
+                <li><code>tls://cloudflare-dns.com (1.1.1.1)</code></li>
+                <li><code>doq://dns.adguard-dns.com (94.140.15.15)</code></li>
+              </ul>
+              <p>Supported schemes: <code>https://</code>, <code>tls://</code>, <code>doq://</code>, <code>tcp://</code>.</p>
+            </details>
             <div class="field field-full"><label for="set-forwarders">Forwarders (one IP, hostname or URL per line, optional pinned IP in parentheses)</label><textarea id="set-forwarders" rows="4" placeholder="9.9.9.9&#10;https://dns.quad9.net/dns-query (149.112.112.10)&#10;tls://cloudflare-dns.com (1.1.1.1)&#10;doq://dns.adguard-dns.com (94.140.15.15)"></textarea></div>
             <div class="settings-grid" style="margin-top:12px">
               <div class="field"><label for="set-forwarderProtocol">Forwarder Protocol (entries without a scheme)</label><select id="set-forwarderProtocol"><option value="Udp">UDP</option><option value="Tcp">TCP</option><option value="Tls">DNS-over-TLS</option><option value="Https">DNS-over-HTTPS</option><option value="Doq">DNS-over-QUIC</option></select></div>
               <div class="field"><label for="set-resolverRetries">Resolver Retries</label><input type="number" id="set-resolverRetries" min="0" max="10"></div>
               <div class="field"><label for="set-resolverTimeout">Resolver Timeout (ms)</label><input type="number" id="set-resolverTimeout" min="100"></div>
             </div>
-            <p class="section-note" style="margin-top:14px">Outbound proxy for upstream traffic. Supported URL schemes: http://, https://, socks5://, socks5h://. Changes to the proxy take effect after a server restart.</p>
+            <p class="section-note" style="margin-top:14px">Outbound proxy for upstream traffic. Supported URL schemes: <code>http://</code>, <code>https://</code>, <code>socks5://</code>, <code>socks5h://</code>. Changes to the proxy take effect after a server restart.</p>
             <div class="settings-grid">
               <label class="check"><input type="checkbox" id="set-proxyEnabled"> Enable Outbound Proxy</label>
               <div class="field"><label for="set-proxyUrl">Proxy URL</label><input id="set-proxyUrl" placeholder="socks5://127.0.0.1:1080"></div>
@@ -1370,7 +1407,8 @@
               <div class="field"><label for="set-loggingFormat">Log Format</label><select id="set-loggingFormat"><option value="text">text</option><option value="json">json</option></select></div>
               <label class="check"><input type="checkbox" id="set-loggingConsole"> Log to Console</label>
               <label class="check"><input type="checkbox" id="set-loggingQueryLog"> Log All Queries</label>
-              <div class="field"><label for="set-loggingFile">Log File (optional)</label><input id="set-loggingFile" placeholder="data/tdns.log"></div>
+              <div class="field"><label for="set-loggingFile">Log File (optional)</label><input id="set-loggingFile" placeholder="data/tdns.log"><p class="hint muted">A file path writes one file; a directory (for example <code>/var/log/tdns</code>) rotates daily.</p></div>
+              <div class="field"><label for="set-loggingMaxFileDays">Log Retention (days, 0 = keep)</label><input type="number" id="set-loggingMaxFileDays" min="0"></div>
             </div>
           </div>
         </div>
@@ -4619,6 +4657,7 @@
       setInputChecked('set-loggingConsole', log.console);
       setInputChecked('set-loggingQueryLog', log.query_log);
       setInputValue('set-loggingFile', log.file || '');
+      setInputValue('set-loggingMaxFileDays', log.max_file_days ?? 30);
       const tbody = $('tsig-rows');
       tbody.replaceChildren();
       for (const key of ((config.zones && config.zones.tsig_keys) || [])) {
@@ -4701,6 +4740,7 @@
     patch.logging.console = $('set-loggingConsole').checked;
     patch.logging.query_log = $('set-loggingQueryLog').checked;
     patch.logging.file = optionalText('set-loggingFile');
+    patch.logging.max_file_days = formNumber('set-loggingMaxFileDays');
     $('settings-alert').replaceChildren();
     try {
       const result = await compatPost('/api/settings/set', params);

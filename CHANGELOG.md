@@ -6,6 +6,21 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-27
+
+### Fixed
+
+- Web console: inline `code` examples are no longer rendered as full-width
+  bordered blocks (`code` had a global block rule intended only for copyable
+  token boxes). The forwarder examples and supported schemes are now inside a
+  collapsible **Examples and supported schemes** dropdown, and copyable token
+  fields keep their block layout.
+- Web console: the Logging subtab exposes `logging.max_file_days` as **Log
+  Retention** with a hint that a directory path enables daily rotation; the
+  `/api/settings/get` compat response now includes `maxLogFileDays`.
+- Web console: the update banner uses the info style and aligns its update
+  button to the right.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added
