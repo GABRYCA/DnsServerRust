@@ -52,6 +52,9 @@ struct UpstreamMetrics {
 
 impl UpstreamMetrics {
     /// Record one completed attempt (success when `error` is `None`).
+    ///
+    /// A success clears any previous error so a recovered upstream does not
+    /// keep showing a stale failure message.
     fn record(&self, micros: u64, error: Option<String>) {
         self.queries.fetch_add(1, Ordering::Relaxed);
         self.total_micros.fetch_add(micros, Ordering::Relaxed);
@@ -61,12 +64,15 @@ impl UpstreamMetrics {
             .unwrap_or_default()
             .as_secs();
         self.last_used_unix.store(now.max(1), Ordering::Relaxed);
+        let mut last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(error) = error {
             self.failures.fetch_add(1, Ordering::Relaxed);
-            *self
-                .last_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            *last_error = Some(error);
+        } else {
+            *last_error = None;
         }
     }
 
@@ -759,6 +765,8 @@ fn is_retryable(response: &Message) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use hickory_proto::rr::rdata::opt::EdnsCode;
     use tdns_proto::{
         dns::{Name, Query, RecordType},
@@ -975,6 +983,44 @@ mod tests {
         assert!(after[1].last_error.is_none());
         assert!(after[1].last_used_unix.is_some());
         bad_task.abort();
+        good_task.abort();
+    }
+
+    #[tokio::test]
+    async fn clears_last_error_after_next_success() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let (flaky, flaky_task) = spawn_udp(move |query| {
+            if handler_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+                for question in &query.queries {
+                    response.add_query(question.clone());
+                }
+                response.metadata.response_code = ResponseCode::ServFail;
+                Some(response)
+            } else {
+                Some(answer_for(query))
+            }
+        })
+        .await;
+        let (good, good_task) = spawn_udp(|query| Some(answer_for(query))).await;
+        let forwarder = Forwarder::new(&config(vec![flaky, good], 2000)).unwrap();
+
+        // First query: the flaky upstream returns ServFail, so the forwarder
+        // fails over to the healthy one and records the error.
+        forwarder.resolve(&client_query()).await.unwrap();
+        let stats = forwarder.upstream_stats();
+        assert_eq!(stats[0].queries, 1);
+        assert_eq!(stats[0].failures, 1);
+        assert!(stats[0].last_error.is_some());
+
+        // Second query: the flaky upstream answers, which clears its error.
+        forwarder.resolve(&client_query()).await.unwrap();
+        let recovered = forwarder.upstream_stats();
+        assert_eq!(recovered[0].queries, 2);
+        assert_eq!(recovered[0].failures, 1);
+        assert!(recovered[0].last_error.is_none());
+        flaky_task.abort();
         good_task.abort();
     }
 

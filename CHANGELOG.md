@@ -6,6 +6,27 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-29
+
+### Changed
+
+- Web console: reworked the **Stress Test** page with a compact settings form,
+  a score ring that shows the grade at a glance, colour-coded score breakdown
+  bars and shorter labels and help text.
+- Version bumped to 0.10.1.
+
+### Fixed
+
+- Web console: removed horizontal page overflow on phones across tabs and
+  subtabs. Inline forms and two-factor fields can shrink, grid sections use a
+  minimum that fits the viewport, permission rows stack on small screens, the
+  header brand truncates, fixed-width inputs respect their panel, and the
+  dashboard top lists scroll inside their panels.
+- Web console/Upstreams: the **Last error** message on a forwarder row now
+  clears after the next successful reply instead of staying until restart.
+  `lastError` in the dashboard stats response and `/api/status` reports only the
+  most recent failed exchange.
+
 ## [0.10.0] - 2026-12-27
 
 ### Added

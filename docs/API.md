@@ -516,7 +516,8 @@ Notes on the shape:
   `/api/blocklist`, and `stats` is the `/api/dashboard/stats` snapshot.
 - `upstreams` is the runtime health of each configured forwarder (`protocol`, `address`, `queries`,
   `failures`, `avgLatencyUs`, `lastLatencyUs`, `lastUsedUnix`, `lastError`) since the process
-  started; it is empty when no forwarders are configured.
+  started. `lastError` holds the most recent failed exchange and clears after the next
+  successful exchange on that upstream; it is empty when no forwarders are configured.
 
 ### `POST /api/stress/ticket` and `GET /api/stress/stream`
 
