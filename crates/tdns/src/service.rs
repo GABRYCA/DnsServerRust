@@ -202,9 +202,9 @@ mod platform {
     use windows_service::{
         define_windows_service,
         service::{
-            ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl,
-            ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
-            ServiceType,
+            ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+            ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+            ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
         },
         service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
         service_dispatcher,
@@ -372,6 +372,32 @@ mod platform {
             .map_err(|error| with_elevation_hint("create", name, error))?;
         service
             .set_description(description)
+            .map_err(|error| with_elevation_hint("configure", name, error))?;
+        // Restart on failure, including a clean non-zero exit after a console
+        // restart or self-update, so `POST /api/restart` comes back up.
+        service
+            .set_failure_actions_on_non_crash_failures(true)
+            .map_err(|error| with_elevation_hint("configure", name, error))?;
+        service
+            .update_failure_actions(ServiceFailureActions {
+                reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+                reboot_msg: None,
+                command: None,
+                actions: Some(vec![
+                    ServiceAction {
+                        action_type: ServiceActionType::Restart,
+                        delay: Duration::from_secs(5),
+                    },
+                    ServiceAction {
+                        action_type: ServiceActionType::Restart,
+                        delay: Duration::from_secs(5),
+                    },
+                    ServiceAction {
+                        action_type: ServiceActionType::Restart,
+                        delay: Duration::from_secs(10),
+                    },
+                ]),
+            })
             .map_err(|error| with_elevation_hint("configure", name, error))?;
 
         println!("installed service {name:?} ({display_name})");

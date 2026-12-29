@@ -27,6 +27,7 @@ const PASSWORD: &str = "correct horse battery";
 
 struct TestServer {
     app: Router,
+    control: Arc<ServerControl>,
     _dir: tempfile::TempDir,
 }
 
@@ -44,7 +45,8 @@ impl TestServer {
         let control = ServerControl::new(config, Arc::new(init.service)).expect("control");
 
         Self {
-            app: router(ApiState::new(control)),
+            app: router(ApiState::new(Arc::clone(&control))),
+            control,
             _dir: dir,
         }
     }
@@ -684,6 +686,47 @@ async fn viewer_can_read_dashboard_but_not_modify_zones() {
 
     // The administrator is not affected by the viewer's denial.
     create_zone(&server, &admin, "blocked.example").await;
+}
+
+#[tokio::test]
+async fn restart_requires_settings_modify_and_stops_server() {
+    let server = TestServer::new();
+    let admin = server.login().await;
+    server
+        .create_user(&admin, "viewer", "viewer password", json!(["Everyone"]))
+        .await;
+    let viewer = server.login_as(Some("viewer"), "viewer password").await;
+
+    let (status, _, _) = server
+        .send(json_request(Method::POST, "/api/restart", json!({})))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(Method::POST, "/api/restart", json!({})),
+            &viewer,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert!(!server.control.shutdown().is_cancelled());
+
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(Method::POST, "/api/restart", json!({})),
+            &admin,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body_json(&body)["status"], "ok");
+
+    // The response is sent first; the delayed shutdown then stops the server.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !server.control.shutdown().is_cancelled() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(server.control.shutdown().is_cancelled());
+    assert!(server.control.restart_requested());
 }
 
 #[tokio::test]

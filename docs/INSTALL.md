@@ -200,7 +200,9 @@ tdns service uninstall
   `TechnitiumDNSRust`) with start type `auto`, running as `LocalSystem`.
   Use `--name`, `--display-name`, `--description` and
   `--start manual|disabled` to customise it. The configuration path is
-  stored as an absolute path in the service command line.
+  stored as an absolute path in the service command line. The SCM failure
+  recovery actions restart the service after 5 seconds when it stops with
+  an error, including a restart requested from the web console.
 - The service starts in the configuration file's directory, so relative
   paths in the config (`zones.dir`, `api.auth_file`, `server.stats_file`,
   `cache.persist_file`, app folders) resolve next to the configuration file
@@ -212,6 +214,12 @@ tdns service uninstall
   stopped. `service restart` stops then starts it. `service status` prints
   the state and process id. `service uninstall` stops the service when
   running and removes it from the SCM.
+- Settings that need a restart show a **Restart server** button in the web
+  console (`POST /api/restart`). The server stops cleanly and the service
+  manager starts it again: systemd `Restart=on-failure`, Windows service
+  recovery, or the Docker restart policy. Sessions are kept in memory, so
+  sign in again after a restart. A foreground `tdns serve` run exits and
+  must be started again by hand.
 - `tdns service run` is the internal entry point launched by the SCM; it
   refuses to run outside the Service Control Manager — use `tdns serve` for
   a foreground server.

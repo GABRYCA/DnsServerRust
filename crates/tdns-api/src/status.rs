@@ -1,6 +1,7 @@
 //! Server status, settings and metrics.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -371,6 +372,28 @@ pub async fn update_apply(
         "status": "ok",
         "latestVersion": info.latest_version,
         "message": "Update installed; the server is restarting.",
+    })))
+}
+
+/// `POST /api/restart` - stop the server cleanly so its service manager starts
+/// it again with the saved configuration (systemd `Restart=on-failure`, Windows
+/// service recovery, Docker restart policy). Sessions live in memory, so the
+/// caller signs in again after the restart.
+pub async fn restart(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    require(&principal, Section::Settings, Permissions::MODIFY)?;
+    // Let the HTTP response reach the client, then ask the server to stop.
+    let control = state.control_arc();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        control.request_restart();
+        control.shutdown().cancel();
+    });
+    Ok(Json(json!({
+        "status": "ok",
+        "message": "The server is restarting.",
     })))
 }
 

@@ -6,6 +6,39 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
+### Added
+
+- Web console: restart the server from the console with the new
+  `POST /api/restart` endpoint (Settings MODIFY). Restart server buttons sit on
+  the Dashboard, Settings, and the top bar, and alerts that report a pending
+  restart now include a Restart now action. A restart overlay waits for
+  `/health`, explains when the server is still running or did not return, and
+  returns to sign-in because sessions live in memory. The update flow uses the
+  same reconnect overlay.
+- Windows service: `tdns service install` now sets SCM failure recovery
+  actions (restart after 5 s, then 5 s, then 10 s) and enables failure actions
+  for non-crash exits, so `POST /api/restart` and the self-update restart come
+  back up automatically on Windows too.
+
+### Changed
+
+- Web console: the main sidebar and the Settings and Administration sub-tab
+  bars now show a pill that glides smoothly to the selected tab. Active tabs
+  keep the same text weight so the labels do not reflow.
+
+### Fixed
+
+- Web console: the sidebar no longer shifts sideways when moving between pages
+  of different heights. The page reserves the scrollbar gutter, and the
+  sidebar reserves its own scrollbar slot.
+- Web console: the Settings and Administration sub-tabs now update
+  `aria-selected` and expose the tab role for assistive technology.
+- Web console: the sidebar server-domain value no longer shows extra
+  parentheses and a leading space.
+- Version bumped to 0.11.0.
+
 ## [0.10.1] - 2026-12-29
 
 ### Changed

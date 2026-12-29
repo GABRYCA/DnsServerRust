@@ -54,6 +54,7 @@
 
   * { box-sizing: border-box; }
   html, body { margin: 0; }
+  html { scrollbar-gutter: stable; }
   body {
     min-height: 100vh;
     background:
@@ -201,6 +202,7 @@
     border-radius: 18px;
     box-shadow: var(--shadow);
     scrollbar-width: thin;
+    scrollbar-gutter: stable;
   }
   .sidebar-footer {
     margin-top: auto;
@@ -393,12 +395,14 @@
   .field-full { grid-column: 1 / -1; }
 
   /* ---------------------------------------------------------------- Navigation */
-  .nav-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; border: 0; background: transparent; }
+  .nav-tabs { position: relative; display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; border: 0; background: transparent; }
   .primary-nav { flex-direction: column; gap: 0; }
   .nav-group { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
   .nav-group + .nav-group { border-top: 1px solid var(--border-soft); margin-top: 4px; padding-top: 10px; }
   .nav-group-label { padding: 4px 12px 5px; font-size: 10.5px; font-weight: 600; color: var(--faint); letter-spacing: .02em; }
   .tab {
+    position: relative;
+    z-index: 1;
     display: inline-flex;
     align-items: center;
     gap: 10px;
@@ -415,13 +419,22 @@
     box-shadow: none;
   }
   .tab:hover { color: var(--text); background: var(--hover-bg); border-color: transparent; }
-  .tab.active {
-    color: var(--text);
+  .tab.active { color: var(--text); }
+  .nav-pill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+    border-radius: 10px;
+    pointer-events: none;
+    opacity: 0;
     background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 17%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
-    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-    font-weight: 600;
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
     box-shadow: inset 2px 0 0 var(--accent);
+    transition: transform .32s cubic-bezier(.22, 1, .36, 1), width .32s cubic-bezier(.22, 1, .36, 1), height .32s cubic-bezier(.22, 1, .36, 1), opacity .18s ease;
+    will-change: transform, width, height;
   }
+  .nav-pill.ready { opacity: 1; }
   .primary-nav .tab { width: 100%; justify-content: flex-start; text-align: left; }
   .nav-icon { display: inline-flex; width: 16px; height: 16px; flex: none; opacity: .82; }
   .nav-icon svg { width: 16px; height: 16px; display: block; }
@@ -438,9 +451,11 @@
     background: var(--panel-2);
   }
   .sub-tabs .tab { padding: 7px 13px; font-size: 12.5px; border-radius: 8px; }
-  .sub-tabs .tab.active {
+  .sub-tabs .tab.active { color: var(--text); }
+  .sub-tabs .nav-pill {
+    border-radius: 8px;
     background: var(--button-bg);
-    border-color: var(--border);
+    border: 1px solid var(--border);
     box-shadow: 0 2px 8px rgba(0, 0, 0, .22), 0 1px 0 rgba(255, 255, 255, .04) inset;
   }
   .tab-pane { padding-top: 0; }
@@ -767,6 +782,16 @@
   .toast-container .alert { margin: 0; pointer-events: auto; background-color: var(--toast-bg); box-shadow: 0 16px 40px -10px rgba(0, 0, 0, .55); }
   #update-banner { align-items: center; margin-bottom: 14px; }
   #update-banner #update-apply { margin-left: auto; flex: none; }
+  .alert button[data-restart-server] { margin-left: auto; flex: none; height: 30px; font-size: 12px; padding: 0 11px; border-radius: 8px; }
+  .alert button[data-restart-server] + .alert-close { margin-left: 6px; }
+  .restart-overlay { position: fixed; inset: 0; z-index: 500; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(3, 6, 12, .72); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .restart-card { width: min(420px, 100%); padding: 26px 24px 22px; margin: 0; text-align: center; }
+  .restart-card .spinner { margin: 0 auto 14px; }
+  .restart-card h2 { margin: 0 0 6px; }
+  .restart-card p { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+  .restart-card[data-state="error"] .spinner { display: none; }
+  html.light .restart-overlay { background: rgba(15, 23, 42, .36); }
+  html.amber .restart-overlay { background: rgba(0, 0, 0, .72); }
 
   /* ---------------------------------------------------------------- Query logs */
   .logs-filter-card { background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
@@ -945,8 +970,8 @@
   html.light body { background: radial-gradient(1100px 520px at 10% -12%, #dce9fb 0%, transparent 58%), radial-gradient(900px 460px at 100% -8%, #d8f3ef 0%, transparent 52%), var(--bg); }
   html.light .panel, html.light .sidebar { background: var(--panel); }
   html.light .panel .panel { background: var(--panel-2); }
-  html.light .primary-nav .tab.active { color: var(--accent-strong); background: linear-gradient(180deg, rgba(37, 99, 235, .12), rgba(37, 99, 235, .06)); border-color: rgba(37, 99, 235, .28); }
-  html.light .sub-tabs .tab.active { background: var(--button-bg); border-color: var(--border); color: var(--text); }
+  html.light .primary-nav .tab.active { color: var(--accent-strong); }
+  html.light .sub-tabs .tab.active { color: var(--text); }
   html.light .panel, html.light .tab-pane > .panel { background-color: var(--panel); }
   html.light .qr { background: #ffffff; }
   html.light .modal-backdrop { background: rgba(15, 23, 42, .36); }
@@ -1001,8 +1026,8 @@
   html.amber body { background: radial-gradient(1100px 520px at 10% -12%, #241a00 0%, transparent 58%), var(--bg); }
   html.amber .panel, html.amber .sidebar { background: var(--panel); }
   html.amber .panel .panel { background: var(--panel-2); }
-  html.amber .primary-nav .tab.active { background: linear-gradient(180deg, rgba(255, 192, 77, .16), rgba(255, 192, 77, .07)); border-color: rgba(255, 192, 77, .34); }
-  html.amber .sub-tabs .tab.active { background: var(--button-bg); border-color: var(--border); color: var(--text); }
+  html.amber .primary-nav .tab.active { color: var(--text); }
+  html.amber .sub-tabs .tab.active { color: var(--text); }
   html.amber .modal-backdrop { background: rgba(0, 0, 0, .72); }
   html.amber .modal-content { background: var(--panel); }
   html.amber .brand-mark { background: linear-gradient(145deg, #6b4a00, #3d2c00); color: #ffd47a; }
@@ -1033,7 +1058,7 @@
     .nav-group + .nav-group { border-top: 0; margin-top: 0; padding-top: 0; border-left: 1px solid var(--border-soft); margin-left: 4px; padding-left: 6px; }
     .nav-group-label { display: none; }
     .primary-nav .tab { width: auto; flex: none; padding: 8px 11px; }
-    .tab.active { box-shadow: none; }
+    .primary-nav .nav-pill { border-radius: 8px; box-shadow: inset 0 -2px 0 var(--accent); }
     .sidebar-footer { display: none; }
   }
   @media (max-width: 680px) {
@@ -1076,6 +1101,7 @@
   <div class="topbar-session" id="session" hidden>
     <span class="server-chip"><span class="status-dot" aria-hidden="true"></span><span id="server-domain"></span></span>
     <span class="uptime-chip" id="uptime"></span>
+    <button class="ghost" type="button" data-restart-server title="Restart the server to apply saved settings">Restart</button>
     <button class="ghost" id="theme-toggle" type="button" title="Change console theme" aria-haspopup="menu" aria-expanded="false">Theme</button>
     <button class="ghost" id="logout" type="button">Log out</button>
   </div>
@@ -1150,6 +1176,9 @@
           <div>
             <h1>Dashboard</h1>
             <p class="page-sub">Traffic, response mix and server health for the selected range.</p>
+          </div>
+          <div class="page-head-actions">
+            <button type="button" data-restart-server>Restart server</button>
           </div>
         </header>
         <div class="dashboard-toolbar">
@@ -1705,9 +1734,10 @@
         <header class="page-head">
           <div>
             <h1>Settings</h1>
-            <p class="page-sub">Server configuration. Changes marked restart apply after a server restart.</p>
+            <p class="page-sub">Server configuration. Changes marked restart apply after a server restart; use Restart server to restart it here.</p>
           </div>
           <div class="page-head-actions">
+            <button type="button" data-restart-server>Restart server</button>
             <button id="settings-reload" type="button">Reload</button>
             <button id="btnSaveSettings" class="primary" type="button">Save settings</button>
           </div>
@@ -2827,6 +2857,14 @@
 </div>
 
 <div id="rowMenu" class="dropdown-menu row-menu" role="menu" hidden></div>
+<div id="restart-overlay" class="restart-overlay" role="status" aria-live="polite" hidden>
+  <div class="panel restart-card" id="restart-card" data-state="busy">
+    <div class="spinner" aria-hidden="true"></div>
+    <h2 id="restart-overlay-title">Restarting server</h2>
+    <p id="restart-overlay-text">Waiting for the server to come back. This can take a few seconds.</p>
+    <button type="button" id="restart-overlay-close" hidden>Sign in</button>
+  </div>
+</div>
 <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
 <script>
@@ -2889,6 +2927,7 @@
   let queryLogsRequestSeq = 0;
   let topStatsRequestSeq = 0;
   let resizeFrame = null;
+  let restartInProgress = false;
 
   // Move the legacy Query Logs and DNS Client modals into their tabs.
   (function adoptLegacyModals() {
@@ -3070,11 +3109,12 @@
     box.append(strong, span, close);
     if (placeholder) {
       placeholder.replaceChildren(box);
-      return;
+      return box;
     }
     const toast = $('toast-container');
     toast.append(box);
     if (kind !== 'error') setTimeout(() => box.remove(), 6000);
+    return box;
   }
 
   async function copyText(text) {
@@ -3092,6 +3132,156 @@
     try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
     area.remove();
     return ok;
+  }
+
+  // ---------------------------------------------------------------------
+  // Sliding selection pill for tab lists
+  // ---------------------------------------------------------------------
+
+  const navPills = new Map();
+
+  function positionNavPill(container) {
+    const state = navPills.get(container);
+    if (!state) return;
+    const active = container.querySelector('.tab.active');
+    if (!active) return;
+    const containerRect = container.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    if (activeRect.width === 0 || activeRect.height === 0) return;
+    const x = activeRect.left - containerRect.left - container.clientLeft + container.scrollLeft;
+    const y = activeRect.top - containerRect.top - container.clientTop + container.scrollTop;
+    if (!state.ready) state.pill.style.transition = 'none';
+    state.pill.style.width = activeRect.width + 'px';
+    state.pill.style.height = activeRect.height + 'px';
+    state.pill.style.transform = 'translate(' + x + 'px, ' + y + 'px)';
+    if (!state.ready) {
+      // Flush the first placement before enabling transitions so it does not
+      // fly in from the top-left corner when the console appears.
+      void state.pill.offsetWidth;
+      state.pill.style.transition = '';
+      state.ready = true;
+      state.pill.classList.add('ready');
+    }
+  }
+
+  function enhanceNav(container) {
+    if (navPills.has(container)) return;
+    if (!container.querySelector('.tab')) return;
+    const pill = document.createElement('span');
+    pill.className = 'nav-pill';
+    pill.setAttribute('aria-hidden', 'true');
+    container.insertBefore(pill, container.firstChild);
+    container.classList.add('has-pill');
+    const state = { pill, ready: false, observer: null };
+    navPills.set(container, state);
+    positionNavPill(container);
+    if (window.ResizeObserver) {
+      state.observer = new ResizeObserver(() => positionNavPill(container));
+      state.observer.observe(container);
+      for (const tab of container.querySelectorAll('.tab')) state.observer.observe(tab);
+    }
+  }
+
+  function refreshNavPills() {
+    for (const container of navPills.keys()) positionNavPill(container);
+  }
+
+  function initNavPills() {
+    document.querySelectorAll('.nav-tabs').forEach(enhanceNav);
+  }
+
+  // ---------------------------------------------------------------------
+  // Server restart and reconnect
+  // ---------------------------------------------------------------------
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function restartButton(label) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn-small';
+    button.setAttribute('data-restart-server', '');
+    button.textContent = label || 'Restart now';
+    return button;
+  }
+
+  function appendRestartAction(box, label) {
+    if (!box) return;
+    const button = restartButton(label);
+    const close = box.querySelector('.alert-close');
+    if (close) box.insertBefore(button, close);
+    else box.append(button);
+  }
+
+  function setRestartButtonsDisabled(disabled) {
+    document.querySelectorAll('[data-restart-server]').forEach((button) => {
+      button.disabled = disabled;
+    });
+  }
+
+  function showRestartOverlay(state, title, message) {
+    const overlay = $('restart-overlay');
+    const card = $('restart-card');
+    if (!overlay) return;
+    overlay.hidden = false;
+    if (card) card.dataset.state = state || 'busy';
+    $('restart-overlay-title').textContent = title || 'Restarting server';
+    $('restart-overlay-text').textContent = message || 'Waiting for the server to come back. This can take a few seconds.';
+    $('restart-overlay-close').hidden = state !== 'error';
+  }
+
+  async function followServerRestart() {
+    showRestartOverlay('busy', 'Restarting server', 'Waiting for the server to come back. This can take a few seconds.');
+    const startedDownWait = Date.now();
+    let wentDown = false;
+    while (Date.now() - startedDownWait < 10000) {
+      await sleep(400);
+      try {
+        const response = await fetch('/health', { cache: 'no-store' });
+        if (!response.ok) wentDown = true;
+      } catch (_) {
+        wentDown = true;
+      }
+      if (wentDown) break;
+    }
+    if (!wentDown) {
+      restartInProgress = false;
+      setRestartButtonsDisabled(false);
+      showRestartOverlay('error', 'Server is still running', 'The restart request was accepted, but the server still answers. Check the service manager and try again.');
+      return;
+    }
+    const deadline = Date.now() + 120000;
+    while (Date.now() < deadline) {
+      await sleep(1000);
+      try {
+        const response = await fetch('/health', { cache: 'no-store' });
+        if (response.ok) {
+          restartInProgress = false;
+          setRestartButtonsDisabled(false);
+          $('restart-overlay').hidden = true;
+          signOut('Server restarted. Sign in again.');
+          return;
+        }
+      } catch (_) { /* still down */ }
+    }
+    restartInProgress = false;
+    setRestartButtonsDisabled(false);
+    showRestartOverlay('error', 'Server did not come back', 'Start the service again from your service manager or terminal, then sign in.');
+  }
+
+  async function restartServer() {
+    if (restartInProgress) return;
+    if (!confirm('Restart the server now? Active sessions end and you must sign in again.')) return;
+    restartInProgress = true;
+    setRestartButtonsDisabled(true);
+    try {
+      await api('/api/restart', { method: 'POST', body: JSON.stringify({}) });
+      await followServerRestart();
+    } catch (error) {
+      restartInProgress = false;
+      setRestartButtonsDisabled(false);
+      if (token) showAlert('error', 'Restart failed', error.message);
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -3149,6 +3339,7 @@
     $('login-view').hidden = false;
     $('app-view').hidden = true;
     $('session').hidden = true;
+    $('restart-overlay').hidden = true;
     if (stressRun) finishStressTest(stressRun, true);
     if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
     closeAllModals();
@@ -3163,6 +3354,7 @@
     setMessage('');
     updateRangeButtons();
     selectTab('dashboard');
+    refreshNavPills();
     loadUptime();
     loadZones();
     loadBlocklistInfo();
@@ -3227,6 +3419,7 @@
     document.querySelectorAll('.tab-pane').forEach((pane) => {
       pane.hidden = pane.id !== 'tab-' + name;
     });
+    refreshNavPills();
     if (!token) return;
     if (name === 'dashboard') {
       if (dashboardLoaded) drawAllCharts();
@@ -5206,7 +5399,7 @@
       if (!token || !settings) return;
       const domain = typeof settings.dnsServerDomain === 'string' ? settings.dnsServerDomain : '';
       if (domain) {
-        $('lblDnsServerDomain').textContent = ' (' + domain + ')';
+        $('lblDnsServerDomain').textContent = domain;
         $('server-domain').textContent = domain;
       }
     } catch (_) { /* viewers without Settings view still see the dashboard */ }
@@ -6175,7 +6368,8 @@
         }
       }
       if (restart.length) {
-        showAlert('warning', 'Saved with restart required', 'Settings saved to the configuration file. Restart the server to apply: ' + restart.join(', ') + '.', $('settings-alert'));
+        const box = showAlert('warning', 'Saved with restart required', 'Settings saved to the configuration file. Restart the server to apply: ' + restart.join(', ') + '.', $('settings-alert'));
+        appendRestartAction(box, 'Restart now');
       } else {
         showAlert('success', 'Saved!', 'Settings saved and applied.', $('settings-alert'));
       }
@@ -6409,7 +6603,8 @@
       const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ dhcp: { enabled: $('dhcp-enabled').checked } }) });
       if (!token) return;
       const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
-      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'DHCP setting saved. Restart the server to apply.' : 'DHCP setting saved.', $('dhcp-alert'));
+      const box = showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'DHCP setting saved. Restart the server to apply.' : 'DHCP setting saved.', $('dhcp-alert'));
+      if (restart.length) appendRestartAction(box, 'Restart now');
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, $('dhcp-alert'));
       $('dhcp-enabled').checked = !$('dhcp-enabled').checked;
@@ -6429,7 +6624,8 @@
       }
       closeModal('modalDhcpScope');
       const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
-      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'Scope saved. Restart the server to apply DHCP changes.' : 'Scope saved.', $('dhcp-alert'));
+      const box = showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'Scope saved. Restart the server to apply DHCP changes.' : 'Scope saved.', $('dhcp-alert'));
+      if (restart.length) appendRestartAction(box, 'Restart now');
       await loadDhcp();
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, $('dhcp-scope-alert'));
@@ -6859,7 +7055,8 @@
       const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ api: { ldap } }) });
       if (!token) return;
       const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
-      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'LDAP settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'LDAP settings saved.', $('ldap-alert'));
+      const box = showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'LDAP settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'LDAP settings saved.', $('ldap-alert'));
+      if (restart.length) appendRestartAction(box, 'Restart now');
       await loadLdapAndSso();
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, $('ldap-alert'));
@@ -6886,7 +7083,8 @@
       const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ api: { sso } }) });
       if (!token) return;
       const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
-      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'SSO settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'SSO settings saved.', $('sso-alert'));
+      const box = showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'SSO settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'SSO settings saved.', $('sso-alert'));
+      if (restart.length) appendRestartAction(box, 'Restart now');
       await loadLdapAndSso();
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, $('sso-alert'));
@@ -6917,7 +7115,8 @@
       const result = await api('/api/settings', { method: 'POST', body: JSON.stringify({ cluster }) });
       if (!token) return;
       const restart = (result && Array.isArray(result.restartRequired)) ? result.restartRequired : [];
-      showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'Cluster settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'Cluster settings saved.', $('cluster-alert'));
+      const box = showAlert(restart.length ? 'warning' : 'success', 'Saved!', restart.length ? 'Cluster settings saved. Restart the server to apply: ' + restart.join(', ') + '.' : 'Cluster settings saved.', $('cluster-alert'));
+      if (restart.length) appendRestartAction(box, 'Restart now');
       await loadLdapAndSso();
     } catch (error) {
       if (token) showAlert('error', 'Error!', error.message, $('cluster-alert'));
@@ -6993,20 +7192,34 @@
   }
 
   document.querySelectorAll('[data-subtab]').forEach((button) => {
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-selected', button.classList.contains('active') ? 'true' : 'false');
     button.addEventListener('click', () => {
-      document.querySelectorAll('[data-subtab]').forEach((b) => b.classList.toggle('active', b === button));
+      document.querySelectorAll('[data-subtab]').forEach((b) => {
+        const active = b === button;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
       document.querySelectorAll('.sub-pane').forEach((pane) => {
         if (pane.id.startsWith('settings-')) pane.hidden = pane.id !== 'settings-' + button.dataset.subtab;
       });
+      refreshNavPills();
     });
   });
   document.querySelectorAll('[data-admintab]').forEach((button) => {
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-selected', button.classList.contains('active') ? 'true' : 'false');
     button.addEventListener('click', () => {
-      document.querySelectorAll('[data-admintab]').forEach((b) => b.classList.toggle('active', b === button));
+      document.querySelectorAll('[data-admintab]').forEach((b) => {
+        const active = b === button;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
       for (const pane of ['users', 'groups', 'sessions', 'security', 'ldap', 'sso', 'cluster']) {
         const el = $('admin-' + pane);
         if (el) el.hidden = pane !== button.dataset.admintab;
       }
+      refreshNavPills();
       if (button.dataset.admintab === 'cluster') loadClusterStatus();
     });
   });
@@ -7108,6 +7321,9 @@
       if (!token) return;
       text.textContent = (result && result.message) ? result.message : 'Update installed; the server is restarting.';
       button.hidden = true;
+      restartInProgress = true;
+      setRestartButtonsDisabled(true);
+      await followServerRestart();
     } catch (error) {
       button.disabled = false;
       text.textContent = 'Update failed: ' + error.message;
@@ -7125,6 +7341,14 @@
 
   document.querySelectorAll('.nav-tabs [data-tab]').forEach((button) => {
     button.addEventListener('click', () => selectTab(button.dataset.tab));
+  });
+  document.addEventListener('click', (event) => {
+    const button = event.target && event.target.closest ? event.target.closest('[data-restart-server]') : null;
+    if (button && !button.disabled && !restartInProgress) restartServer();
+  });
+  $('restart-overlay-close').addEventListener('click', () => {
+    $('restart-overlay').hidden = true;
+    signOut('Sign in again.');
   });
 
   // Dashboard range controls
@@ -7223,6 +7447,7 @@
   }
 
   window.addEventListener('resize', () => {
+    refreshNavPills();
     if (!token || currentTab !== 'dashboard' || !dashboardLoaded) return;
     if (resizeFrame) cancelAnimationFrame(resizeFrame);
     resizeFrame = requestAnimationFrame(() => {
@@ -7504,6 +7729,7 @@
   $('stress-start').addEventListener('click', () => { startStressTest(); });
   $('stress-stop').addEventListener('click', () => { if (stressRun) finishStressTest(stressRun, true); });
 
+  initNavPills();
   handleSsoCallback();
   loadHealth();
   loadSsoStatus();

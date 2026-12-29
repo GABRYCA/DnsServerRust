@@ -3496,7 +3496,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tdns"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "tdns-api"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3550,11 +3550,11 @@ dependencies = [
 
 [[package]]
 name = "tdns-app-abi"
-version = "0.10.1"
+version = "0.11.0"
 
 [[package]]
 name = "tdns-app-autoptr"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "tdns-app-abi",
@@ -3562,14 +3562,14 @@ dependencies = [
 
 [[package]]
 name = "tdns-app-example"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "tdns-app-abi",
 ]
 
 [[package]]
 name = "tdns-app-nodata"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "tdns-app-abi",
@@ -3577,14 +3577,14 @@ dependencies = [
 
 [[package]]
 name = "tdns-app-whatismydns"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "tdns-app-abi",
 ]
 
 [[package]]
 name = "tdns-app-wildip"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "ipnet",
  "serde_json",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "tdns-core"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "tdns-proto"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "hickory-proto",
  "proptest",
@@ -4551,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "serde",

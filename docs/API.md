@@ -186,6 +186,7 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | POST | `/api/blocklist/reload` | Yes | Reload block lists. |
 | GET | `/api/update` | Yes | Cached GitHub release check (`current_version`, `latest_version`, `update_available`, `asset_url`, `checked_at`). |
 | POST | `/api/update/apply` | Yes | Download, verify and install the latest release, then restart the server. |
+| POST | `/api/restart` | Yes | Stop the server cleanly so its service manager starts it again with the saved settings. Requires Settings MODIFY. Returns `{ "status": "ok", "message": ... }`; sessions are in memory and end on restart. |
 | POST | `/api/auth/token` | Yes | Create/rotate the API token. |
 | DELETE | `/api/auth/token` | Yes | Revoke the API token. |
 | POST | `/api/auth/password` | Yes | Change a password (own, or admin reset). |
