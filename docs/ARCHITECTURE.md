@@ -9,8 +9,8 @@ document describes how the code is organized and how a query flows through the s
 | --- | --- |
 | `tdns-proto` | Thin, safe layer over `hickory-proto`: `RequestView`/`ResponseBuilder` wrappers, EDNS helpers, truncation-aware encoding, TTL ageing. |
 | `tdns-core` | The engine: configuration, ACLs, authoritative zones, cache, block list, forwarder, authentication, statistics, the resolution pipeline, and the UDP/TCP server. |
-| `tdns-api` | axum HTTP API, DoH endpoint, Prometheus endpoint and embedded dashboard. |
-| `tdns` | The `tdns` CLI binary: serve, check-config, config-init, healthcheck. |
+| `tdns-api` | axum HTTP API, DoH/DoH3 endpoints, Prometheus endpoint and embedded console. |
+| `tdns` | The `tdns` CLI binary: serve, check-config, config-init, healthcheck, service. |
 | `xtask` | Development automation, including upstream synchronization. |
 
 ### Module map (`tdns-core`)
@@ -81,7 +81,7 @@ DoH requests enter at the same `ServerControl::resolve` through
 
 Key properties:
 
-- One pipeline for every transport (UDP, TCP and DoH).
+- One pipeline for every transport (UDP, TCP, DoT, DoQ, DoH and DoH3).
 - Replies are never sent to messages that are themselves responses, which avoids reflection loops.
 - Forwarders take precedence when configured; otherwise the iterative recursor resolves from the root
   hints. Recursive responses are cached under the (name, type, class, DO, CD) key.
@@ -132,7 +132,7 @@ primary changes and accepted to trigger a refresh; TSIG keys protect transfers a
 | Upstream trust | The forwarder only accepts responses that match the query ID, question and source socket; malformed or spoofed datagrams are ignored until the deadline. |
 | Admin access | Argon2id password hashes; 256-bit session tokens and API token stored as SHA-256 hashes; session TTL; lockout after repeated failures; bearer-token middleware on every management route. |
 | Untrusted input | All wire parsing goes through hickory-proto; zone files and block lists are parsed with explicit size/rule caps; unknown TOML keys are rejected. |
-| DNSSEC | Not validated, so the AD bit is never set. DNSSEC records are passed through when the client asks (DO bit) and filtered otherwise. |
+| DNSSEC | Validated on recursion (DS→DNSKEY→RRSIG chain with NSEC/NSEC3 proofs); the AD bit is set only for fully Secure answers when CD is not set. Bogus answers return SERVFAIL and are not cached. DNSSEC records are passed through when the client asks (DO bit) and filtered otherwise. |
 
 Recursion is a policy decision per client address (`ServerControl::recursion_allowed`), not a global
 flag, so a single instance can serve authority publicly while recursing only for LAN clients.
@@ -143,7 +143,10 @@ flag, so a single instance can serve authority publicly while recursing only for
   (temporary file, fsync, rename) and bump the SOA serial.
 - **Auth state:** `api.auth_file` (default `data/auth.json`) stores the password hash, the API
   token hash, SSO subject identifiers and TOTP secrets, written with restrictive permissions.
-- There is no database. Runtime counters and the cache are in memory and lost on restart.
+- **Stats and cache:** query statistics (`server.stats_file`, default `data/stats.json`) and
+  unexpired cache entries (`cache.persist`, default on) are written on clean shutdown and restored
+  at startup. The recent-queries ring and other runtime state stay in memory.
+- There is no database.
 
 ## Testing strategy
 
@@ -158,7 +161,7 @@ Run everything with `cargo test --workspace`; lint with `cargo clippy --workspac
 
 ## Extension points
 
-- **New transports** (DoT, DoQ): feed decoded messages into `ServerControl::resolve` and reuse
+- **New transports:** feed decoded messages into `ServerControl::resolve` and reuse
   `tdns_proto::message` for response construction (DoH already does this).
 - **New pipeline stages:** add a branch in `pipeline::resolve_after_builtin` and a `QuerySource`
   variant so stats stay meaningful.

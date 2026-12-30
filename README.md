@@ -29,10 +29,10 @@ Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked aut
   workspace contains no `unsafe` DNS parsing.
 - **One query pipeline.** Authoritative answers, block lists, cache, forwarding and recursion share
   the same code path for UDP, TCP and DoH, so policy is applied consistently.
-- **Honest, conservative defaults.** Recursion is limited to private networks, zone transfers are
+- **Conservative defaults.** Recursion is limited to private networks, zone transfers are
   denied, the API binds to loopback and requires a bearer token.
-- **Fast by construction.** Lock-free snapshot reads for zones and block lists, a bounded concurrent
-  cache, per-query semaphores and no blocking I/O on the query path.
+- **Fast on the hot path.** Zones and block lists use lock-free snapshot reads, the cache is bounded
+  and concurrent, and per-query semaphores cap concurrency without blocking I/O on the query path.
 
 ## Quick start
 

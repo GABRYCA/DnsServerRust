@@ -33,7 +33,7 @@ The host validates a plugin before using it:
 
 ## Ownership and memory rules
 
-These rules are part of the ABI contract, not suggestions:
+These rules are part of the ABI contract:
 
 1. **The host never frees plugin memory. The plugin never frees host
    memory.** Strings and buffers stay owned by whoever created them.

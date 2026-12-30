@@ -45,7 +45,7 @@ upstream changes it opens a pull request containing the updated
 
 ## Why not merge upstream directly?
 
-The upstream tree is C#/.NET and GPL-3.0. This project is a clean Rust
+The upstream tree is C#/.NET and GPL-3.0. This project is an independent Rust
 implementation with a different architecture; merging would make the tree
 unbuildable. Tracking commits plus a parity matrix gives the benefit of
 "staying current" without the merge cost.

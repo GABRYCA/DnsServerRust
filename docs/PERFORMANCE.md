@@ -1,8 +1,7 @@
 # Performance
 
-TechnitiumDNSRust is designed for low-latency, high-concurrency query handling,
-but performance is a measured property, not a slogan. This page records what
-has been measured so far and how to reproduce it.
+TechnitiumDNSRust is built for low-latency, high-concurrency query handling.
+This page records what has been measured so far and how to reproduce it.
 
 ## Micro-benchmarks
 
@@ -126,14 +125,13 @@ Environment:
 | Light load (1000 QPS, 1 outstanding) | **~90 µs** avg | ~113 µs avg |
 | Memory, idle | **84 MiB** | 132 MiB |
 
-Honest reading of the numbers:
+Reading the numbers:
 
-- **Throughput is comparable, and Technitium is not slower.** At saturation
-  both servers exceed what the single load-generator container can reliably
-  drive; with a heavier client Technitium sustains more QPS than tdns while
-  tdns sheds a few more queries (its concurrency cap bounds queueing instead of
-  letting latency grow).
-- **Latency at a given offered load is where tdns wins**: 6x lower average
+- **Throughput is comparable.** At saturation both servers exceed what the
+  single load-generator container can reliably drive; with a heavier client
+  Technitium sustains more QPS than tdns while tdns sheds a few more queries
+  (its concurrency cap bounds queueing instead of letting latency grow).
+- **Latency at a given offered load is lower for tdns**: 6x lower average
   latency at a fixed 100k QPS and roughly 10x lower at saturation. Technitium
   trades latency for throughput by queueing more aggressively
   (`maxConcurrentResolutionsPerCore`), tdns caps in-flight queries and drops

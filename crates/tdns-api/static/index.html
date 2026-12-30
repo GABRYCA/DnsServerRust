@@ -2508,7 +2508,7 @@
             </div>
           </div>
           <dl class="info-list" id="about-info"></dl>
-          <p class="about-note">Licensed under GPL-3.0-or-later. This console is fully self-hosted and runs without external assets.</p>
+          <p class="about-note">Licensed under GPL-3.0-or-later. The console has no external assets.</p>
         </div>
       </section>
     </div>
@@ -4988,7 +4988,7 @@
   async function blockDomain(domain, alertPlaceholder) {
     try {
       await compatCall('/api/blocked/add', { domain });
-      showAlert('success', 'Blocked!', "Domain '" + domain + "' was added to Blocked Zone successfully.", alertPlaceholder);
+      showAlert('success', 'Blocked!', "Domain '" + domain + "' was added to the Blocked zone.", alertPlaceholder);
       refreshDashboard(true);
     } catch (error) {
       if (!token) return;
@@ -4999,7 +4999,7 @@
   async function allowDomain(domain, alertPlaceholder) {
     try {
       await compatCall('/api/allowed/add', { domain });
-      showAlert('success', 'Allowed!', "Domain '" + domain + "' was added to Allowed Zone successfully.", alertPlaceholder);
+      showAlert('success', 'Allowed!', "Domain '" + domain + "' was added to the Allowed zone.", alertPlaceholder);
       refreshDashboard(true);
     } catch (error) {
       if (!token) return;
@@ -7397,7 +7397,7 @@
         if (!confirm('Are you sure you want to enable blocking?')) return;
         try {
           await compatCall('/api/settings/set', { enableBlocking: 'true' });
-          showAlert('success', 'Blocking Enabled!', 'Blocking was enabled successfully.');
+          showAlert('success', 'Blocking Enabled!', 'Blocking is enabled.');
           refreshDashboard(true);
         } catch (error) {
           if (token) showAlert('error', 'Error!', error.message);
@@ -7406,7 +7406,7 @@
         if (!confirm('Are you sure you want to disable blocking?')) return;
         try {
           await compatCall('/api/settings/set', { enableBlocking: 'false' });
-          showAlert('success', 'Blocking Disabled!', 'Blocking was disabled successfully.');
+          showAlert('success', 'Blocking Disabled!', 'Blocking is disabled.');
           refreshDashboard(true);
         } catch (error) {
           if (token) showAlert('error', 'Error!', error.message);
@@ -7416,7 +7416,7 @@
         if (!confirm('Are you sure to temporarily disable blocking for ' + minutes + ' minute(s)?')) return;
         try {
           await compatCall('/api/settings/temporaryDisableBlocking', { minutes: String(minutes) });
-          showAlert('success', 'Blocking Disabled!', 'Blocking was successfully disabled temporarily for ' + minutes + ' minute(s).');
+          showAlert('success', 'Blocking Disabled!', 'Blocking is disabled for ' + minutes + ' minute(s).');
           refreshDashboard(true);
         } catch (error) {
           if (token) showAlert('error', 'Error!', error.message);

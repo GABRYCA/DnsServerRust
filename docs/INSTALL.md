@@ -27,7 +27,7 @@ sudo sh install.sh
 Install a specific release instead of the latest:
 
 ```sh
-sudo VERSION=v0.6.4 sh install.sh
+sudo VERSION=v0.11.1 sh install.sh
 ```
 
 Release archives are built automatically by GitHub Actions. A push to `master`
@@ -45,7 +45,7 @@ What it does:
 2. Resolves the release (latest via the GitHub API, falling back to the
    `releases/latest` redirect when the API is rate limited, or `VERSION`).
 3. Downloads `tdns-<version>-<platform>.tar.gz` (for example
-   `tdns-v0.6.4-linux-x86_64.tar.gz`) from GitHub Releases and verifies its
+   `tdns-v0.11.1-linux-x86_64.tar.gz`) from GitHub Releases and verifies its
    SHA-256 checksum (refuses to install unverified unless
    `ALLOW_UNVERIFIED=1`). Releases before 0.6.4 use the Rust target name
    (for example `tdns-v0.6.3-x86_64-unknown-linux-gnu.tar.gz`); the script
@@ -72,7 +72,7 @@ To update an existing installation, run the same script again:
 
 ```sh
 sudo sh install.sh               # latest release
-sudo VERSION=v0.6.4 sh install.sh  # or a specific release
+sudo VERSION=v0.11.1 sh install.sh  # or a specific release
 ```
 
 The script keeps `/etc/tdns`, so configuration, users, zones and logs are not

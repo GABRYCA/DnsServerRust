@@ -6,6 +6,12 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Docs and web console text: tightened wording across README, docs and console
+  messages, removed filler phrases, and updated stale notes (DNSSEC validation,
+  stats/cache persistence, API version, install examples).
+
 ## [0.11.1] - 2026-12-30
 
 ### Fixed
