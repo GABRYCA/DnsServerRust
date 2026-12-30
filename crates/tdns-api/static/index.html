@@ -70,7 +70,7 @@
   }
 
   /* ---------------------------------------------------------------- Top bar */
-  header {
+  header.topbar {
     position: sticky;
     top: 0;
     z-index: 120;
@@ -84,7 +84,10 @@
     background: linear-gradient(180deg, color-mix(in srgb, var(--bg) 88%, transparent) 55%, transparent);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
+    transition: transform .22s ease;
+    will-change: transform;
   }
+  header.topbar.is-hidden { transform: translateY(-110%); }
   .brand { display: flex; align-items: center; gap: 11px; min-width: 0; font-weight: 650; letter-spacing: -.015em; font-size: 15px; }
   .brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .brand-mark {
@@ -1062,8 +1065,8 @@
     .sidebar-footer { display: none; }
   }
   @media (max-width: 680px) {
-    header, main { padding-left: 14px; padding-right: 14px; }
-    header { padding-top: 12px; align-items: center; }
+    header.topbar, main { padding-left: 14px; padding-right: 14px; }
+    header.topbar { padding-top: 12px; align-items: center; }
     .brand { font-size: 13.5px; }
     .brand .version { display: none; }
     .topbar-session { gap: 6px; flex-wrap: nowrap; flex: none; }
@@ -1093,7 +1096,7 @@
 </style>
 </head>
 <body>
-<header>
+<header class="topbar">
   <div class="brand">
     <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
     <span class="brand-name">TechnitiumDNSRust</span> <span class="version" id="version"></span>
@@ -7446,7 +7449,39 @@
     $(canvasId).addEventListener('mouseleave', () => clearPieHover(canvasId));
   }
 
+  // Top bar auto-hides while scrolling down and returns on scroll up.
+  const topbar = document.querySelector('header.topbar');
+  let lastScrollY = window.scrollY || 0;
+  let topbarTicking = false;
+  let topbarHidden = false;
+  function setTopbarHidden(hidden) {
+    if (!topbar || hidden === topbarHidden) return;
+    if (hidden && topbar.contains(document.activeElement)) return;
+    topbarHidden = hidden;
+    topbar.classList.toggle('is-hidden', hidden);
+    if (hidden) closeRowMenu();
+  }
+  function updateTopbar() {
+    topbarTicking = false;
+    const y = Math.max(0, window.scrollY || 0);
+    const delta = y - lastScrollY;
+    if (y <= 8) setTopbarHidden(false);
+    else if (delta > 4 && y > topbar.offsetHeight) setTopbarHidden(true);
+    else if (delta < -4) setTopbarHidden(false);
+    lastScrollY = y;
+  }
+  window.addEventListener('scroll', () => {
+    if (rowMenuState) closeRowMenu();
+    if (blockingMenuOpen) setBlockingMenu(false);
+    if (!topbarTicking) {
+      topbarTicking = true;
+      requestAnimationFrame(updateTopbar);
+    }
+  }, { passive: true });
+  if (topbar) topbar.addEventListener('focusin', () => setTopbarHidden(false));
+
   window.addEventListener('resize', () => {
+    closeRowMenu();
     refreshNavPills();
     if (!token || currentTab !== 'dashboard' || !dashboardLoaded) return;
     if (resizeFrame) cancelAnimationFrame(resizeFrame);

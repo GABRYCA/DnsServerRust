@@ -6,6 +6,19 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-30
+
+### Fixed
+
+- Web console: page titles no longer stick to the top and overlap the top bar.
+  The sticky/backdrop styles now apply only to the top bar, not to every page
+  header.
+- Web console: the top bar hides while scrolling down and returns when you
+  scroll up or reach the top, on desktop and mobile. Open row menus and the
+  blocking-options menu close when the page scrolls, and row menus close on
+  window resize.
+- Version bumped to 0.11.1.
+
 ## [0.11.0] - 2026-12-29
 
 ### Added
