@@ -174,11 +174,33 @@ fn parse_release(body: &serde_json::Value, current_version: &str) -> Result<Rele
 /// The current process keeps its old executable mapping; the new binary
 /// takes over when the service restarts (the API handler schedules the
 /// restart after the response is sent).
+/// Parse the release asset URL and make sure the download stays on HTTPS and
+/// on GitHubs release hosts, so a tampered API response cannot redirect the
+/// update (and its checksum) to another server.
+fn validate_asset_url(asset_url: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(asset_url)
+        .map_err(|error| Error::Config(format!("invalid release asset URL: {error}")))?;
+    if parsed.scheme() != "https" {
+        return Err(Error::Config("release archive URL must use https".into()));
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "github-releases.githubusercontent.com"
+    ) {
+        return Err(Error::Config(format!(
+            "release archive URL host {host:?} is not a GitHub release host"
+        )));
+    }
+    Ok(parsed)
+}
+
 pub async fn apply_update(info: &ReleaseInfo, fallback_dir: Option<&Path>) -> Result<()> {
     let asset_url = info
         .asset_url
         .as_deref()
         .ok_or_else(|| Error::Config("no release archive for this platform".into()))?;
+    validate_asset_url(asset_url)?;
     let client = client()?;
     let response = client
         .get(asset_url)
@@ -230,10 +252,20 @@ pub async fn apply_update(info: &ReleaseInfo, fallback_dir: Option<&Path>) -> Re
         ));
     }
 
-    let temp = std::env::temp_dir().join(format!("tdns-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&temp);
-    std::fs::create_dir_all(&temp)
+    // A random directory prevents another local user from pre-creating or
+    // racing the unpack directory in a shared temp folder.
+    let temp = std::env::temp_dir().join(format!(
+        "tdns-update-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&temp)
         .map_err(|error| Error::Config(format!("cannot create update directory: {error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700));
+    }
     let archive_path = temp.join("release.archive");
     std::fs::write(&archive_path, &archive)
         .map_err(|error| Error::Config(format!("cannot write update archive: {error}")))?;
@@ -358,6 +390,25 @@ mod tests {
             std::cmp::Ordering::Greater
         );
         assert_eq!(compare_versions("0.6.4", "0.7.0"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn release_asset_url_must_be_https_on_github() {
+        assert!(
+            validate_asset_url(
+                "https://github.com/GABRYCA/DnsServerRust/releases/download/v0.12.0/tdns.tar.gz"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_asset_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/1"
+            )
+            .is_ok()
+        );
+        assert!(validate_asset_url("http://github.com/asset").is_err());
+        assert!(validate_asset_url("https://evil.example/asset").is_err());
+        assert!(validate_asset_url("file:///etc/passwd").is_err());
     }
 
     #[test]

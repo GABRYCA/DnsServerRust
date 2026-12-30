@@ -20,7 +20,7 @@ use std::{
     io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -832,6 +832,9 @@ impl AuthService {
         }
 
         let Some(user) = self.user(&username) else {
+            // Spend the same Argon2 work as a real account so the response
+            // time does not reveal whether the user name exists.
+            dummy_password_check(password);
             return self.ldap_signup(&username, password, totp, &key).await;
         };
         if user.disabled {
@@ -851,7 +854,12 @@ impl AuthService {
                 }
             }
             UserType::Ldap => {
-                self.ldap_reauthenticate(&user, password).await?;
+                if let Err(error) = self.ldap_reauthenticate(&user, password).await {
+                    // Wrong directory credentials must count toward the same
+                    // lockout as local password failures.
+                    self.record_failure(&key);
+                    return Err(error);
+                }
             }
             UserType::Sso => {
                 // SSO accounts have no local credentials.
@@ -892,6 +900,26 @@ impl AuthService {
         }
         steps.insert(username, step);
         true
+    }
+
+    /// Verify a TOTP code for an already-authenticated action, applying the
+    /// same per-client and per-user failure lockout as login so the second
+    /// factor cannot be brute-forced through a stolen session.
+    pub fn verify_totp_limited(&self, username: &str, code: &str, client: IpAddr) -> Result<()> {
+        let username = username.trim().to_ascii_lowercase();
+        let key = (client, username.clone());
+        if let Some(retry_after) = self.retry_after(&key) {
+            return Err(Error::Auth(format!(
+                "too many failed attempts, retry in {} seconds",
+                retry_after.as_secs().max(1)
+            )));
+        }
+        if !self.verify_totp(&username, code) {
+            self.record_failure(&key);
+            return Err(Error::Auth("invalid two-factor authentication code".into()));
+        }
+        self.clear_failures(&key);
+        Ok(())
     }
 
     /// Enforce TOTP at login: a missing code when one is required is
@@ -2214,6 +2242,16 @@ fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+/// Run one Argon2 verification against a throwaway hash so an unknown
+/// account costs the same time as a wrong password.
+fn dummy_password_check(password: &str) {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    let hash = DUMMY_HASH.get_or_init(|| hash_password(&random_token()).unwrap_or_default());
+    if !hash.is_empty() {
+        let _ = verify_password(password, hash);
+    }
+}
+
 fn random_token() -> String {
     let mut bytes = [0u8; TOKEN_BYTES];
     for chunk in bytes.chunks_mut(8) {
@@ -2343,6 +2381,42 @@ mod tests {
 
         service.revoke_api_token().unwrap();
         assert!(!service.api_token_valid(&token));
+    }
+
+    #[tokio::test]
+    async fn ldap_login_failures_count_toward_lockout() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        // Seed an LDAP account while LDAP is disabled, so every directory bind
+        // fails with a credential error.
+        let file = serde_json::json!({
+            "version": AUTH_FILE_VERSION,
+            "users": [{
+                "username": "ldapuser",
+                "disabled": false,
+                "groups": [EVERYONE],
+                "user_type": "ldap"
+            }]
+        });
+        std::fs::write(&config.auth_file, file.to_string()).unwrap();
+        let service = AuthService::load(&config).unwrap().service;
+        let client: IpAddr = "192.0.2.5".parse().unwrap();
+        for _ in 0..MAX_FAILURES {
+            assert!(
+                service
+                    .login(Some("ldapuser"), "wrong", None, client)
+                    .await
+                    .is_err()
+            );
+        }
+        let error = service
+            .login(Some("ldapuser"), "wrong", None, client)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too many failed attempts"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2863,6 +2937,39 @@ mod tests {
         service.disable_totp("admin").unwrap();
         assert_eq!(service.totp_status("admin"), Some(false));
         assert!(service.login(None, &password, None, client).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn authenticated_totp_checks_lock_out_after_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        let setup = service.initialize_totp("admin", "dns-server").unwrap();
+        let code = code_at(&setup.secret, 0);
+        service.enable_totp("admin", &code).unwrap();
+        let client: IpAddr = "192.0.2.9".parse().unwrap();
+        for _ in 0..MAX_FAILURES {
+            let error = service
+                .verify_totp_limited("admin", "000000", client)
+                .unwrap_err();
+            assert!(error.to_string().contains("two-factor"));
+        }
+        let error = service
+            .verify_totp_limited("admin", &code_at(&setup.secret, 1), client)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too many failed attempts"),
+            "{error}"
+        );
+        // Other clients are not locked out.
+        assert!(
+            service
+                .verify_totp_limited(
+                    "admin",
+                    &code_at(&setup.secret, 1),
+                    "192.0.2.10".parse().unwrap()
+                )
+                .is_ok()
+        );
     }
 
     #[test]

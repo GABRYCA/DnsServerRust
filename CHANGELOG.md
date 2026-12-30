@@ -6,11 +6,31 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-30
+
+### Security
+
+- Failed LDAP directory logins now count toward the per-client, per-user login
+  lockout. Before, wrong directory passwords never locked out, so LDAP accounts
+  could be brute-forced without limit.
+- Login responses for unknown user names now run one Argon2 verification, so the
+  response time no longer reveals whether an account exists.
+- Changing your password and turning off two-factor authentication now apply
+  the login failure lockout to wrong TOTP codes. Before, a stolen session could
+  guess TOTP codes without a limit.
+- `GET /api/cluster/transferConfig` now requires Administration modify instead
+  of Administration view, because its snapshot contains password hashes, TOTP
+  secrets, TSIG secrets and DNSSEC private keys.
+- The self-update download now rejects asset URLs that are not HTTPS on a
+  GitHub release host, and unpacks into a random private temporary directory
+  instead of a predictable one.
+
 ### Changed
 
 - Docs and web console text: tightened wording across README, docs and console
   messages, removed filler phrases, and updated stale notes (DNSSEC validation,
   stats/cache persistence, API version, install examples).
+- Version bumped to 0.11.2.
 
 ## [0.11.1] - 2026-12-30
 

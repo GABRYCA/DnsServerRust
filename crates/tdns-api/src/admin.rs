@@ -74,6 +74,7 @@ pub struct PasswordChange {
 pub async fn change_password(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
+    ClientIp(ip): ClientIp,
     ApiJson(body): ApiJson<PasswordChange>,
 ) -> Result<Json<Value>, ApiError> {
     let auth = state.control().auth();
@@ -95,11 +96,8 @@ pub async fn change_password(
         }
         if auth.totp_status(&target) == Some(true) {
             let code = body.totp.as_deref().unwrap_or_default();
-            if !auth.verify_totp(&target, code) {
-                return Err(ApiError::unauthorized(
-                    "invalid two-factor authentication code",
-                ));
-            }
+            auth.verify_totp_limited(&target, code, ip)
+                .map_err(|error| ApiError::unauthorized(error.to_string()))?;
         }
     }
     auth.set_user_password(&target, &body.new_password)?;
@@ -168,6 +166,7 @@ pub async fn enable_two_factor(
 pub async fn disable_two_factor(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
+    ClientIp(ip): ClientIp,
     ApiJson(body): ApiJson<TotpCode>,
 ) -> Result<Json<Value>, ApiError> {
     let auth = state.control().auth();
@@ -176,11 +175,8 @@ pub async fn disable_two_factor(
             "two-factor authentication is not enabled",
         ));
     }
-    if !auth.verify_totp(principal.username(), &body.totp) {
-        return Err(ApiError::unauthorized(
-            "invalid two-factor authentication code",
-        ));
-    }
+    auth.verify_totp_limited(principal.username(), &body.totp, ip)
+        .map_err(|error| ApiError::unauthorized(error.to_string()))?;
     auth.disable_totp(principal.username())?;
     Ok(Json(json!({ "status": "ok" })))
 }

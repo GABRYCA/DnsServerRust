@@ -2,8 +2,8 @@
 //!
 //! Mounted only when `[cluster] enabled = true` (see [`routes`]). The read
 //! endpoints and the role transitions are part of the authenticated API: a
-//! session with Administration access or the API token principal may use
-//! them. The peer endpoints ([`notify_routes`]) authenticate themselves
+//! session with Administration modify access or the API token principal may
+//! use them. The peer endpoints ([`notify_routes`]) authenticate themselves
 //! because the configured cluster token is shared between nodes and is not
 //! part of the local auth file.
 
@@ -108,14 +108,15 @@ fn cluster_status(control: &ServerControl) -> Value {
 ///
 /// The full configuration snapshot. It contains TSIG secrets (needed by a
 /// secondary to transfer zones) and the API user table (password hashes and
-/// TOTP secrets) and therefore requires an authenticated cluster member; the
-/// cluster token itself is never included. Prefer TLS: the cluster token
-/// authenticates the peers but does not encrypt the transfer.
+/// TOTP secrets, which are second-factor credentials) and therefore requires
+/// Administration modify access; a read-only administrator must not receive
+/// them. The cluster token itself is never included. Prefer TLS: the cluster
+/// token authenticates the peers but does not encrypt the transfer.
 pub async fn transfer_config(
     State(state): State<ApiState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<ClusterSnapshot>, ApiError> {
-    require(&principal, Section::Administration, Permissions::VIEW)?;
+    require(&principal, Section::Administration, Permissions::MODIFY)?;
     Ok(Json(build_snapshot(state.control())?))
 }
 

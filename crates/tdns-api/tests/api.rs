@@ -51,6 +51,27 @@ impl TestServer {
         }
     }
 
+    fn new_cluster() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.zones.dir = dir.path().join("zones");
+        config.api.auth_file = dir.path().join("auth.json");
+        config.recursion.mode = RecursionMode::Deny;
+        config.cluster.enabled = true;
+        config.cluster.role = tdns_core::config::ClusterRole::Primary;
+        config.cluster.state_file = Some(dir.path().join("cluster-state.json"));
+
+        let init = AuthService::load(&config.api).expect("auth service");
+        init.service.set_password(PASSWORD).expect("password");
+        let control = ServerControl::new(config, Arc::new(init.service)).expect("control");
+
+        Self {
+            app: router(ApiState::new(Arc::clone(&control))),
+            control,
+            _dir: dir,
+        }
+    }
+
     async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, Bytes) {
         let response = self.app.clone().oneshot(request).await.expect("response");
         let status = response.status();
@@ -686,6 +707,47 @@ async fn viewer_can_read_dashboard_but_not_modify_zones() {
 
     // The administrator is not affected by the viewer's denial.
     create_zone(&server, &admin, "blocked.example").await;
+}
+
+#[tokio::test]
+async fn cluster_snapshot_requires_administration_modify() {
+    let server = TestServer::new_cluster();
+    let admin = server.login().await;
+    let (status, _, body) = server
+        .send(with_token(
+            json_request(
+                Method::POST,
+                "/api/groups",
+                json!({
+                    "name": "auditors",
+                    "description": "Read-only administrators",
+                    "permissions": { "administration": 1 }
+                }),
+            ),
+            &admin,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    server
+        .create_user(&admin, "auditor", "auditor password", json!(["auditors"]))
+        .await;
+    let auditor = server.login_as(Some("auditor"), "auditor password").await;
+
+    let (status, _, body) = server
+        .send(with_token(
+            request(Method::GET, "/api/cluster/transferConfig"),
+            &auditor,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+
+    let (status, _, body) = server
+        .send(with_token(
+            request(Method::GET, "/api/cluster/transferConfig"),
+            &admin,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.11.1** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.11.2** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 
@@ -21,7 +21,7 @@ for example `http://127.0.0.1:5380`.
 | `api.auth_file` | `data/auth.json` | Stores the Argon2id password hash and the SHA-256 hash of the API token. |
 | `api.trusted_proxies` | `[]` | Peers whose `X-Forwarded-For` header is trusted. |
 
-Server version: `0.11.1` (compiled in from the workspace version and returned by `/health` and
+Server version: `0.11.2` (compiled in from the workspace version and returned by `/health` and
 `/api/status`).
 
 ## Authentication
@@ -221,7 +221,7 @@ Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY
 | GET | `/api/apps` | Yes | Loaded DNS apps. |
 | GET | `/api/cluster/state` | Cluster only | Cluster role, config hash (ETag), zone count. |
 | GET | `/api/cluster/status` | Cluster only | Runtime role, primary URL, last sync/error, generation. |
-| GET | `/api/cluster/transferConfig` | Cluster only | Configuration snapshot for secondaries. |
+| GET | `/api/cluster/transferConfig` | Administration modify | Configuration snapshot for secondaries (contains credential material). |
 | POST | `/api/cluster/promote` | Cluster only | Promote this secondary to primary. |
 | POST | `/api/cluster/notify` | Cluster only | Wake a secondary's sync loop (optionally repoint it). |
 | POST | `/api/cluster/stepDown` | Cluster only | Demote this primary and point it at another primary. |
@@ -242,7 +242,7 @@ same API with a bearer token.
 Liveness probe. No authentication.
 
 ```json
-{   "status": "ok", "version": "0.11.1", "uptime_secs": 1234 }
+{   "status": "ok", "version": "0.11.2", "uptime_secs": 1234 }
 ```
 
 ### `POST /api/login`
@@ -470,7 +470,7 @@ returns the detailed summary below plus `hasDefaultCredentials`, `ssoEnabled`, `
 
 ```json
 {
-  "version": "0.11.1",
+  "version": "0.11.2",
   "domain": "dns-server",
   "started_at_unix": 1766400000,
   "uptime_secs": 3600,
@@ -1144,7 +1144,7 @@ Returns `{ "role", "primary_url", "cluster_domain", "self_url", "last_sync_unix"
 
 ### `GET /api/cluster/transferConfig`
 
-Returns the configuration snapshot (v3: zones with text, metadata and DNSSEC signing key files,
+Administration modify (or the cluster API token). Returns the configuration snapshot (v3: zones with text, metadata and DNSSEC signing key files,
 global settings, AXFR/UPDATE ACLs, TSIG keys and the API user table) that secondaries apply.
 Sessions, the API token, the cluster section itself and DHCP scopes are not included. The
 snapshot carries credential material (password hashes, TOTP secrets, TSIG secrets, DNSSEC
