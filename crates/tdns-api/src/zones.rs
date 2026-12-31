@@ -756,7 +756,7 @@ pub async fn dnssec_sign(
         None | Some("") => DnssecAlgorithm::Ed25519,
         Some(value) => DnssecAlgorithm::parse(value).ok_or_else(|| {
             ApiError::bad_request(format!(
-                "unknown DNSSEC algorithm {value:?}; use ed25519 or ecdsa-p256"
+                "unknown DNSSEC algorithm {value:?}; use ed25519, ecdsa-p256, ecdsa-p384 or rsa-sha256"
             ))
         })?,
     };

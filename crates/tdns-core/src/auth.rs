@@ -43,6 +43,9 @@ use crate::{
 const TOKEN_BYTES: usize = 32;
 const MAX_SESSIONS: usize = 1024;
 const MAX_FAILURES: u32 = 5;
+/// Upper bound on tracked `(client, username)` failure keys, so a flood of
+/// random user names cannot grow the map without bound.
+const MAX_FAILURE_KEYS: usize = 4096;
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const AUTH_FILE_VERSION: u32 = 4;
 const DEFAULT_USER: &str = "admin";
@@ -838,6 +841,14 @@ impl AuthService {
             return self.ldap_signup(&username, password, totp, &key).await;
         };
         if user.disabled {
+            // Spend the same Argon2 work as an enabled account so the response
+            // time does not reveal that the account exists but is disabled.
+            match user.password_hash.as_deref() {
+                Some(hash) if user.user_type == UserType::Local => {
+                    let _ = verify_password(password, hash);
+                }
+                _ => dummy_password_check(password),
+            }
             self.record_failure(&key);
             return Err(Error::Auth("invalid credentials".into()));
         }
@@ -845,6 +856,7 @@ impl AuthService {
         match user.user_type {
             UserType::Local => {
                 let Some(hash) = user.password_hash.as_deref() else {
+                    dummy_password_check(password);
                     self.record_failure(&key);
                     return Err(Error::Auth("invalid credentials".into()));
                 };
@@ -863,6 +875,7 @@ impl AuthService {
             }
             UserType::Sso => {
                 // SSO accounts have no local credentials.
+                dummy_password_check(password);
                 self.record_failure(&key);
                 return Err(Error::Auth(
                     "this account signs in through single sign-on".into(),
@@ -1581,16 +1594,32 @@ impl AuthService {
         })
     }
 
+    /// Enable or disable an account. Disabling the last enabled administrator
+    /// is refused, so the server can never be locked out of its own API.
     pub fn set_user_disabled(&self, username: &str, disabled: bool) -> Result<UserView> {
         let username = normalize_username(username)?;
         self.mutate(|file| {
-            let user = file
+            let index = file
                 .users
-                .iter_mut()
-                .find(|user| user.username == username)
+                .iter()
+                .position(|user| user.username == username)
                 .ok_or_else(|| Error::Auth(format!("user {username} not found")))?;
-            user.disabled = disabled;
-            Ok(UserView::from(&*user))
+            let target = &file.users[index];
+            if disabled && !target.disabled && target.is_administrator(&file.groups) {
+                let other_admins = file
+                    .users
+                    .iter()
+                    .enumerate()
+                    .filter(|(candidate, user)| {
+                        *candidate != index && !user.disabled && user.is_administrator(&file.groups)
+                    })
+                    .count();
+                if other_admins == 0 {
+                    return Err(Error::Auth("cannot disable the last administrator".into()));
+                }
+            }
+            file.users[index].disabled = disabled;
+            Ok(UserView::from(&file.users[index]))
         })
     }
 
@@ -1899,6 +1928,17 @@ impl AuthService {
         };
         let now = Instant::now();
         failures.retain(|_, failure| now.duration_since(failure.last) < FAILURE_WINDOW);
+        if !failures.contains_key(key) && failures.len() >= MAX_FAILURE_KEYS {
+            // Evict the least recently active key instead of clearing the map,
+            // so active lockouts stay in force.
+            if let Some(oldest) = failures
+                .iter()
+                .min_by_key(|(_, failure)| failure.last)
+                .map(|(candidate, _)| candidate.clone())
+            {
+                failures.remove(&oldest);
+            }
+        }
         let failure = failures.entry(key.clone()).or_insert(Failure {
             count: 0,
             last: now,
@@ -3072,5 +3112,33 @@ mod tests {
             ..SsoIdentity::default()
         };
         assert!(service.sso_provision(&identity).is_err());
+    }
+
+    #[test]
+    fn disabling_the_last_administrator_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        assert!(service.set_user_disabled("admin", true).is_err());
+        assert!(!service.user_view("admin").unwrap().disabled);
+
+        service
+            .create_user("admin2", "password123", &[ADMINISTRATORS.to_owned()], false)
+            .unwrap();
+        // Disabling one of two administrators is fine; the last one is not.
+        service.set_user_disabled("admin2", true).unwrap();
+        assert!(service.set_user_disabled("admin", true).is_err());
+        assert!(!service.user_view("admin").unwrap().disabled);
+    }
+
+    #[test]
+    fn failure_map_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AuthService::load(&config(dir.path())).unwrap().service;
+        let client: IpAddr = "192.0.2.10".parse().unwrap();
+        for index in 0..MAX_FAILURE_KEYS + 128 {
+            service.record_failure(&(client, format!("user{index}")));
+        }
+        let tracked = service.failures.lock().unwrap().len();
+        assert!(tracked <= MAX_FAILURE_KEYS, "tracked {tracked} keys");
     }
 }

@@ -60,6 +60,44 @@ fn client() -> Result<reqwest::Client> {
         .map_err(|error| Error::Config(format!("cannot create HTTP client: {error}")))
 }
 
+/// Hosts GitHub uses to serve release assets.
+const UPDATE_HOSTS: [&str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+/// True when `url` is an HTTPS URL on a GitHub release host.
+fn is_allowed_update_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    url.host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|host| UPDATE_HOSTS.contains(&host.as_str()))
+}
+
+/// HTTP client for update downloads. Every redirect hop must stay on HTTPS
+/// and on a GitHub release host, so a redirect cannot move the download away
+/// from the checked origin.
+fn download_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("TechnitiumDNSRust/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects while downloading the update");
+            }
+            if is_allowed_update_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("update download redirected away from GitHub")
+            }
+        }))
+        .build()
+        .map_err(|error| Error::Config(format!("cannot create HTTP client: {error}")))
+}
+
 /// Archive name for this build platform, matching the release workflow.
 pub fn platform_asset_name(tag: &str) -> Option<String> {
     let platform = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -183,11 +221,8 @@ fn validate_asset_url(asset_url: &str) -> Result<reqwest::Url> {
     if parsed.scheme() != "https" {
         return Err(Error::Config("release archive URL must use https".into()));
     }
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if !matches!(
-        host.as_str(),
-        "github.com" | "objects.githubusercontent.com" | "github-releases.githubusercontent.com"
-    ) {
+    if !is_allowed_update_url(&parsed) {
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
         return Err(Error::Config(format!(
             "release archive URL host {host:?} is not a GitHub release host"
         )));
@@ -201,7 +236,7 @@ pub async fn apply_update(info: &ReleaseInfo, fallback_dir: Option<&Path>) -> Re
         .as_deref()
         .ok_or_else(|| Error::Config("no release archive for this platform".into()))?;
     validate_asset_url(asset_url)?;
-    let client = client()?;
+    let client = download_client()?;
     let response = client
         .get(asset_url)
         .send()
@@ -409,6 +444,22 @@ mod tests {
         assert!(validate_asset_url("http://github.com/asset").is_err());
         assert!(validate_asset_url("https://evil.example/asset").is_err());
         assert!(validate_asset_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn redirect_hops_must_stay_on_https_github_hosts() {
+        let parse = |value| reqwest::Url::parse(value).unwrap();
+        assert!(is_allowed_update_url(&parse(
+            "https://github.com/GABRYCA/DnsServerRust/releases/download/v1/x.tar.gz"
+        )));
+        assert!(is_allowed_update_url(&parse(
+            "https://objects.githubusercontent.com/github-production-release-asset/1"
+        )));
+        assert!(!is_allowed_update_url(&parse("http://github.com/asset")));
+        assert!(!is_allowed_update_url(&parse("https://evil.example/asset")));
+        assert!(!is_allowed_update_url(&parse(
+            "https://api.github.com/repos/x"
+        )));
     }
 
     #[test]

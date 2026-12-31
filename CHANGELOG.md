@@ -6,6 +6,29 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-31
+
+### Security
+
+- Disabling the last enabled administrator account is now refused. Before,
+  an API token or a delegated account with Administration modify access could
+  disable every administrator and lock the server out of its own API.
+- Login timing no longer reveals disabled, credential-less and SSO accounts:
+  the response path runs one Argon2 verification, like an enabled local
+  account with a wrong password.
+- The failed-login map is capped at 4096 `(client, user name)` entries and
+  evicts the least recently active entry, so a flood of random user names
+  cannot grow memory without bound. Active lockouts stay in force.
+- Self-update downloads now reject every redirect hop that leaves HTTPS or a
+  GitHub release host, and stop after five redirects. Before, only the first
+  asset URL was checked and the HTTP client followed redirects anywhere.
+
+### Fixed
+
+- The DNSSEC sign error for an unknown algorithm now lists all four supported
+  algorithms (`ed25519`, `ecdsa-p256`, `ecdsa-p384`, `rsa-sha256`).
+- Version bumped to 0.11.3.
+
 ## [0.11.2] - 2026-12-30
 
 ### Security
