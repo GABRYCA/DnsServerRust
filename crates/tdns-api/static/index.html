@@ -732,6 +732,16 @@
   .cell-mono { font-family: var(--mono); font-size: 12.5px; }
   .cell-strong { font-weight: 600; color: var(--text); }
   .cell-muted { color: var(--muted); font-size: 12px; }
+  .trunc { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; cursor: pointer; }
+  .trunc:hover, .trunc:focus-visible { text-decoration: underline dotted; text-underline-offset: 2px; }
+  .trunc.expanded { white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; }
+  .trunc-sm { max-width: 22ch; }
+  .trunc-md { max-width: 34ch; }
+  .trunc-lg { max-width: 56ch; }
+  .record-list .trunc { max-width: min(100%, 56ch); }
+  .record-list .record-name.trunc { max-width: min(100%, 34ch); }
+  .upstream-address.trunc { max-width: min(100%, 56ch); }
+  .upstream-error.trunc { max-width: min(100%, 72ch); }
 
   /* ---------------------------------------------------------------- Dropdowns */
   .dropdown { position: relative; display: inline-block; }
@@ -1035,7 +1045,7 @@
   html.amber .modal-content { background: var(--panel); }
   html.amber .brand-mark { background: linear-gradient(145deg, #6b4a00, #3d2c00); color: #ffd47a; }
 
-  #divCacheZones button { border-radius: 999px; height: 28px; font-family: var(--mono); font-size: 11.5px; }
+  #divCacheZones button { border-radius: 999px; height: 28px; font-family: var(--mono); font-size: 11.5px; max-width: 32ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #divCacheZones:empty { display: none; }
   .data-table td input, .data-table td select { height: 34px; font-size: 12.5px; }
   .panel .data-table td:first-child { border-top-left-radius: 0; }
@@ -4345,9 +4355,7 @@
       const id = document.createElement('div');
       id.className = 'upstream-id';
       id.append(makeBadge(String(upstream.protocol || 'DNS'), 'accent'));
-      const address = document.createElement('span');
-      address.className = 'upstream-address';
-      address.textContent = String(upstream.address || '');
+      const address = truncSpan(String(upstream.address || ''), 'upstream-address', 'lg', false);
       id.append(address);
       const side = document.createElement('div');
       side.className = 'upstream-side';
@@ -4371,9 +4379,11 @@
       row.append(id, side);
       if (failures > 0 && upstream.lastError) {
         row.classList.add('has-error');
+        const errorText = 'Last error: ' + upstream.lastError;
         const error = document.createElement('div');
-        error.className = 'upstream-error';
-        error.textContent = 'Last error: ' + upstream.lastError;
+        error.className = 'upstream-error trunc trunc-lg';
+        error.textContent = errorText;
+        error.title = errorText;
         row.append(error);
       }
       list.append(row);
@@ -4838,6 +4848,37 @@
     return td;
   }
 
+  function truncSpan(text, className, size, interactive) {
+    const span = document.createElement('span');
+    const value = text === undefined || text === null ? '' : String(text);
+    span.className = 'trunc' + (size ? ' trunc-' + size : '') + (className ? ' ' + className : '');
+    span.textContent = value;
+    span.title = value;
+    if (interactive !== false) {
+      const toggle = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const expanded = span.classList.toggle('expanded');
+        span.title = expanded ? '' : value;
+        span.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      };
+      span.tabIndex = 0;
+      span.setAttribute('aria-expanded', 'false');
+      span.addEventListener('click', toggle);
+      span.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') toggle(event);
+      });
+    }
+    return span;
+  }
+
+  function tdTrunc(text, className, size) {
+    const td = document.createElement('td');
+    td.append(truncSpan(text, '', size));
+    if (className) td.className = className;
+    return td;
+  }
+
   function makeBadge(text, tone, extraClass) {
     const badge = document.createElement('span');
     badge.className = 'badge' + (tone ? ' badge-' + tone : '') + (extraClass ? ' ' + extraClass : '');
@@ -4870,11 +4911,12 @@
       if (kind === 'clients') {
         if (item.rateLimited) tr.className = 'rate-limited';
         const tdName = document.createElement('td');
-        tdName.append(document.createTextNode(String(item.name || '')));
+        tdName.append(truncSpan(String(item.name || ''), '', 'md'));
         if (item.rateLimited) tdName.append(document.createTextNode(' (rate limited)'));
-        tdName.append(document.createElement('br'));
-        const domain = typeof item.domain === 'string' && item.domain ? item.domain : '.';
-        tdName.append(document.createTextNode(domain));
+        const domain = typeof item.domain === 'string' ? item.domain.trim() : '';
+        if (domain && domain !== '.') {
+          tdName.append(document.createElement('br'), truncSpan(domain, '', 'md'));
+        }
         tr.append(tdName);
         tr.append(tdText(formatCount(item.hits)));
       } else {
@@ -4882,7 +4924,7 @@
         const display = typeof item.nameIdn === 'string' && item.nameIdn
           ? item.nameIdn
           : (item.name ? String(item.name) : '.');
-        tdName.textContent = display;
+        tdName.append(truncSpan(display, '', 'md'));
         tr.append(tdName);
         tr.append(tdText(formatCount(item.hits)));
       }
@@ -5130,7 +5172,7 @@
         tr.append(tdBadge(responseType || '\u2014', responseTypeTone(responseType)));
         const rcode = String(entry.rcode || '');
         tr.append(tdBadge(rcode || '\u2014', rcodeTone(rcode)));
-        const domainCell = tdText(entry.qname ? String(entry.qname) : '.', 'wrap cell-mono cell-strong');
+        const domainCell = tdTrunc(entry.qname ? String(entry.qname) : '.', 'cell-mono cell-strong', 'md');
         tr.append(domainCell);
         tr.append(tdBadge(String(entry.qtype || '\u2014'), 'mono'));
         tr.append(tdText(String(entry.qclass || ''), 'cell-muted'));
@@ -5486,9 +5528,7 @@
         button.className = 'zone' + (zone.name === selectedZone ? ' active' : '');
         const main = document.createElement('span');
         main.className = 'zone-row-main';
-        const name = document.createElement('span');
-        name.className = 'zone-row-name';
-        name.textContent = zone.name;
+        const name = truncSpan(zone.name, 'zone-row-name', 'md', false);
         const badges = document.createElement('span');
         badges.className = 'zone-row-meta';
         badges.append(makeBadge(zone.type || 'zone', zone.disabled ? 'danger' : 'accent'));
@@ -5613,9 +5653,9 @@
         const type = tokens[3].toUpperCase();
         item.append(
           makeBadge(type, recordTypeTone(type), 'record-type'),
-          Object.assign(document.createElement('span'), { className: 'record-name', textContent: tokens[0] }),
+          truncSpan(tokens[0], 'record-name', 'md'),
           Object.assign(document.createElement('span'), { className: 'record-ttl', textContent: tokens[1] + 's' }),
-          Object.assign(document.createElement('span'), { className: 'record-data', textContent: tokens.slice(4).join(' ') })
+          truncSpan(tokens.slice(4).join(' '), 'record-data', 'lg')
         );
       } else {
         item.textContent = record;
@@ -5789,6 +5829,7 @@
         button.type = 'button';
         button.className = 'btn-small';
         button.textContent = zone;
+        button.title = zone;
         button.addEventListener('click', () => { $('txtCacheDomain').value = zone; loadCache(); });
         zonesEl.append(button);
       }
@@ -5801,14 +5842,14 @@
       tbody.replaceChildren();
       for (const entry of entries) {
         const tr = document.createElement('tr');
-        tr.append(tdText(entry.name || '.', 'cell-mono cell-strong'));
+        tr.append(tdTrunc(entry.name || '.', 'cell-mono cell-strong', 'md'));
         const type = String(entry.type || '');
         tr.append(tdBadge(type || '\u2014', type ? recordTypeTone(type.toUpperCase()) : ''));
         tr.append(tdText(String(entry['class'] || 'IN'), 'cell-muted'));
         const ttl = Number(entry.ttl) || 0;
         tr.append(tdBadge(ttl < 0 ? 'stale' : ttl + 's', ttl < 0 ? 'warn' : ''));
         tr.append(tdText(String(entry.security || '\u2014'), 'cell-muted'));
-        const recordsCell = tdText((entry.records || []).join(' ; '), 'wrap cell-mono cell-muted');
+        const recordsCell = tdTrunc((entry.records || []).join(' ; '), 'cell-mono cell-muted', 'lg');
         tr.append(recordsCell);
         const tdMenu = document.createElement('td');
         tdMenu.className = 'menu-col';
@@ -5851,7 +5892,7 @@
       tbody.replaceChildren();
       for (const domain of domains) {
         const tr = document.createElement('tr');
-        tr.append(tdText(domain, 'cell-mono cell-strong'));
+        tr.append(tdTrunc(domain, 'cell-mono cell-strong', 'md'));
         const tdMenu = document.createElement('td');
         tdMenu.className = 'menu-col';
         const entries = [];
@@ -6001,9 +6042,7 @@
       for (const app of apps) {
         const tr = document.createElement('tr');
         const tdName = document.createElement('td');
-        const name = document.createElement('span');
-        name.className = 'cell-strong';
-        name.textContent = String(app.displayName || app.name || '');
+        const name = truncSpan(String(app.displayName || app.name || ''), 'cell-strong', 'md');
         tdName.append(name);
         if (app.builtin) {
           tdName.append(document.createTextNode(' '));
@@ -6016,13 +6055,17 @@
         const tdDns = document.createElement('td');
         const paths = dnsApps.map((item) => item.classPath || item.name || '').filter(Boolean);
         if (paths.length) {
-          for (const path of paths) tdDns.append(makeBadge(path, 'mono'));
+          for (const path of paths) {
+            const badge = makeBadge('', 'mono');
+            badge.append(truncSpan(path, '', 'md'));
+            tdDns.append(badge);
+          }
         } else {
           tdDns.textContent = '\u2014';
           tdDns.className = 'cell-muted';
         }
         tr.append(tdDns);
-        tr.append(tdText(String(app.description || ''), 'cell-muted'));
+        tr.append(tdTrunc(String(app.description || ''), 'cell-muted', 'lg'));
         const tdMenu = document.createElement('td');
         tdMenu.className = 'menu-col';
         const entries = [];
@@ -6540,8 +6583,8 @@
           tr.append(tdText((scope.starting_address || '') + ' \u2013 ' + (scope.ending_address || ''), 'cell-mono'));
           tr.append(tdText(scope.subnet_mask || '', 'cell-mono'));
           tr.append(tdText(String(scope.lease_time_secs === undefined ? '' : scope.lease_time_secs)));
-          tr.append(tdText(scope.router || '', 'cell-mono'));
-          tr.append(tdText((scope.dns_servers || []).join(', '), 'cell-mono'));
+          tr.append(tdTrunc(scope.router || '', 'cell-mono', 'md'));
+          tr.append(tdTrunc((scope.dns_servers || []).join(', '), 'cell-mono', 'md'));
           tr.append(tdBadge(scope.enabled ? 'enabled' : 'disabled', scope.enabled ? 'ok' : 'mono'));
           const tdMenu = document.createElement('td');
           tdMenu.className = 'menu-col';
@@ -6576,8 +6619,8 @@
         const tr = document.createElement('tr');
         tr.append(tdText(lease.ip || '', 'cell-mono cell-strong'));
         tr.append(tdText(lease.mac || '', 'cell-mono'));
-        tr.append(tdText(lease.hostname || '', 'cell-strong'));
-        tr.append(tdText(String(lease.client_key || ''), 'cell-mono cell-muted'));
+        tr.append(tdTrunc(lease.hostname || '', 'cell-strong', 'sm'));
+        tr.append(tdTrunc(String(lease.client_key || ''), 'cell-mono cell-muted', 'md'));
         tr.append(tdText(lease.expires_unix ? new Date(lease.expires_unix * 1000).toLocaleString() : 'never', 'cell-muted'));
         const tdMenu = document.createElement('td');
         tdMenu.className = 'menu-col';
@@ -6675,7 +6718,7 @@
         const tr = document.createElement('tr');
         tr.append(tdText(user.username, 'cell-strong'));
         tr.append(tdBadge(user.user_type || 'user', 'accent'));
-        tr.append(tdText((user.groups || []).join(', ') || '\u2014', 'cell-muted'));
+        tr.append(tdTrunc((user.groups || []).join(', ') || '\u2014', 'cell-muted', 'md'));
         tr.append(tdBadge(user.totp_enabled ? 'enabled' : 'off', user.totp_enabled ? 'ok' : 'mono'));
         tr.append(tdBadge(user.disabled ? 'disabled' : 'active', user.disabled ? 'danger' : 'ok'));
         const tdMenu = document.createElement('td');

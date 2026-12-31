@@ -6,6 +6,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The dashboard Top Clients table no longer shows a lone `.` on a second line
+  below a client address. The reverse-DNS line now appears only when the
+  console has a domain for the client.
+- Long names and values in the web console tables and lists now truncate to
+  one line with an ellipsis. Hover the value to see it in full, or click it to
+  expand it inline. This covers Top Clients, Top Domains, Top Blocked Domains,
+  cache entries and their records list, zone names and records, allowed and
+  blocked overrides, apps, DHCP scopes and leases, users, query logs and the
+  dashboard forwarders panel.
+
 ## [0.11.3] - 2026-12-31
 
 ### Security
