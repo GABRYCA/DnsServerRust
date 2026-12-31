@@ -1,6 +1,6 @@
 # HTTP API
 
-This document describes the HTTP API of **TechnitiumDNSRust 0.11.3** as implemented by the
+This document describes the HTTP API of **TechnitiumDNSRust 0.11.4** as implemented by the
 `tdns-api` crate. The same listener serves the JSON management API (`/api`), the DNS-over-HTTPS
 endpoint (`/dns-query`), Prometheus metrics (`/metrics`) and the embedded web console (`/`).
 

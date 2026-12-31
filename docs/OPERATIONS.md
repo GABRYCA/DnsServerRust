@@ -316,10 +316,12 @@ the Release workflow again (unless one is already queued or running). When the
 release is complete, the workflow does nothing, so merging other commits never
 re-tags an old version. To release, bump the version, update `CHANGELOG.md` and
 merge to `master`; no manual `git tag` or `git push --tags` is needed. The
-Linux ARM64 archive is built on a native arm64 runner, and the macOS Intel
-archive on an Intel runner; if one platform fails, the Release workflow still
-publishes the artifacts that were built and the next push retries the missing
-ones.
+Linux ARM64 archive is built on a native arm64 runner. Releases build Linux
+(amd64 and arm64) and Windows only, so an unavailable runner does not mark the
+release as failed. The macOS archives (`macos-aarch64` and `macos-x86_64`) are
+opt-in: start the Release workflow manually with `include_macos=true` when a
+macOS runner is available. The same switch exists for the CI workflow, whose
+macOS test job runs only on manual dispatch.
 
 Images are published to GHCR by the release workflow (`ghcr.io/gabryca/dnsserverrust`,
 tagged `latest` and with the git tag, e.g. `v0.6.1`). A Docker Hub mirror is optional:

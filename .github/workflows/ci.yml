@@ -5,6 +5,7 @@ on:
     branches: [master]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -78,10 +79,12 @@ jobs:
         run: cargo test --workspace --locked
 
   test-macos:
-    # macOS runners are often unavailable or cancelled for capacity. Keep the
-    # test as an optional signal so an unavailable runner does not fail the
-    # whole workflow; Linux and Windows still gate the build.
-    name: Test (macos-latest, optional)
+    # macOS runners are often unavailable or cancelled for capacity, and a
+    # queued runner delays the whole workflow. Run this job only on a manual
+    # dispatch (Actions > CI > Run workflow); Linux and Windows gate pushes
+    # and pull requests.
+    if: github.event_name == 'workflow_dispatch'
+    name: Test (macos-latest, manual)
     runs-on: macos-latest
     timeout-minutes: 45
     continue-on-error: true

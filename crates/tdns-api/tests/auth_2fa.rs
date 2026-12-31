@@ -225,9 +225,14 @@ async fn totp_codes_cannot_be_replayed_to_disable() {
         secret
     };
 
+    // Capture both codes once: recomputing the time later could cross a 30 s
+    // step boundary and turn the replay attempt into a fresh valid code.
+    let current_code = code_at(&secret, 0);
+    let next_code = code_at(&secret, 1);
+
     // Log in with the current step's code.
     let (status, value) = server
-        .login(json!({ "password": PASSWORD, "totp": code_at(&secret, 0) }))
+        .login(json!({ "password": PASSWORD, "totp": current_code }))
         .await;
     assert_eq!(status, StatusCode::OK, "{value:?}");
     let session = value["token"].as_str().unwrap().to_owned();
@@ -237,7 +242,7 @@ async fn totp_codes_cannot_be_replayed_to_disable() {
         json_request(
             Method::POST,
             "/api/auth/2fa/disable",
-            json!({ "totp": code_at(&secret, 0) }),
+            json!({ "totp": current_code }),
         ),
         &session,
     );
@@ -247,7 +252,7 @@ async fn totp_codes_cannot_be_replayed_to_disable() {
         json_request(
             Method::POST,
             "/api/auth/2fa/disable",
-            json!({ "totp": code_at(&secret, 1) }),
+            json!({ "totp": next_code }),
         ),
         &session,
     );

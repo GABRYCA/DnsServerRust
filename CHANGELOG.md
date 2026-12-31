@@ -6,6 +6,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-31
+
 ### Fixed
 
 - The dashboard Top Clients table no longer shows a lone `.` on a second line
@@ -17,6 +19,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cache entries and their records list, zone names and records, allowed and
   blocked overrides, apps, DHCP scopes and leases, users, query logs and the
   dashboard forwarders panel.
+- The TOTP replay API test now computes its time-step codes once, so a clock
+  step boundary during the test no longer turns the replay check into a fresh
+  valid code and fails the suite on CI.
+
+### Changed
+
+- CI: the macOS test job runs only on manual `workflow_dispatch` runs, so a
+  queued or unavailable `macos-latest` runner no longer delays or flags the
+  workflow on pushes and pull requests.
+- Release: macOS archives (`macos-aarch64`, `macos-x86_64`) are opt-in on
+  manual Release dispatches (`include_macos=true`). Automatic releases build
+  Linux amd64/arm64 and Windows only, so an unavailable macOS runner no longer
+  blocks or fails a release run.
+- Version bumped to 0.11.4.
 
 ## [0.11.3] - 2026-12-31
 
