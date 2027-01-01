@@ -26,6 +26,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Version bumped to 0.11.4 in the README status line.
+- Showcase and documentation site layout: editorial style with serif
+  headings, hairline rules and flat surfaces. Text across the site, README and
+  `llms*.txt` now avoids em dashes, middle-dot separators and `vs.`.
 
 ## [0.11.4] - 2026-12-31
 

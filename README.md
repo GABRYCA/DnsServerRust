@@ -27,7 +27,7 @@ Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked aut
 
 ## Website and docs
 
-- Documentation site: <https://gabryca.github.io/DnsServerRust/> — overview, real console screenshots, install snippets, and a searchable `tdns.toml` reference.
+- Documentation site: <https://gabryca.github.io/DnsServerRust/>: overview, real console screenshots, install snippets, and a searchable `tdns.toml` reference.
 - Docs hub: <https://gabryca.github.io/DnsServerRust/docs/> (install, configuration, operations, clustering, compatibility, HTTP API).
 - For AI agents: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt) in the repository root, also served from the docs site.
 - Published images: [`anonymousgca/dnsserverrust`](https://hub.docker.com/r/anonymousgca/dnsserverrust) on Docker Hub and `ghcr.io/gabryca/dnsserverrust` on GHCR.
@@ -43,10 +43,10 @@ themes, typed badges and a responsive layout down to phone widths.
 | --- | --- | --- |
 | ![Dashboard in dark theme](site/assets/shots/dashboard-dark.png) | ![Dashboard in light theme](site/assets/shots/dashboard-light.png) | ![Dashboard in amber theme](site/assets/shots/dashboard-amber.png) |
 
-More screenshots: [Zones](site/assets/shots/zones-dark.png) · [DNS Client (amber)](site/assets/shots/dnsclient-amber.png).
+More screenshots: [Zones](site/assets/shots/zones-dark.png) and [DNS Client (amber)](site/assets/shots/dnsclient-amber.png).
 All screenshots come from a local `tdns 0.11.4` instance with a demo zone.
 
-## DnsServerRust vs. Technitium DNS Server
+## DnsServerRust vs Technitium DNS Server
 
 | Area | DnsServerRust (tdns) 0.11.4 | Technitium DNS Server 15.6.2 |
 | --- | --- | --- |

@@ -1,4 +1,4 @@
-# DnsServerRust (tdns) — full reference for AI agents
+# DnsServerRust (tdns): full reference for AI agents
 
 DnsServerRust (binary name `tdns`) is an independent, memory-safe Rust rewrite of Technitium DNS Server with a compatibility target of upstream version 15.6.2. Current version: 0.11.4. License: GPL-3.0-or-later. Not affiliated with or endorsed by Technitium; the Technitium name is used only to describe compatibility.
 
@@ -11,7 +11,7 @@ DnsServerRust (binary name `tdns`) is an independent, memory-safe Rust rewrite o
 ## Workspace layout
 
 - `crates/tdns-proto`: thin helpers over hickory-proto (request/response views, EDNS, truncation, TTL ageing).
-- `crates/tdns-core`: engine — config, ACLs, zones, cache, blocklist, forwarder, recursor, DNSSEC, DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server, `ServerControl`.
+- `crates/tdns-core`: engine: config, ACLs, zones, cache, blocklist, forwarder, recursor, DNSSEC, DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server, `ServerControl`.
 - `crates/tdns-api`: axum JSON API, DoH/DoH3, `/metrics`, embedded console, Technitium-compatible legacy routes (`compat.rs`).
 - `crates/tdns`: CLI binary `tdns` (`serve`, `check-config`, `config-init`, `version`, `healthcheck`, Windows `service`).
 - `crates/tdns-app-abi`: dependency-free no_std C ABI for cdylib DNS plugins.
