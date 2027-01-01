@@ -101,14 +101,14 @@
     <div class="wrap hero-grid">
       <div>
         <h1>DnsServerRust <span class="thin">(tdns) — a memory-safe Rust rewrite of Technitium DNS Server</span></h1>
-        <p class="hero-lead">One query pipeline for authoritative and recursive DNS, DNSSEC signing and validation, encrypted transports, DHCP, blocklists and clustering. Same feature surface as Technitium DNS Server 15.6.2, with a <strong>redesigned web console</strong> and no .NET runtime.</p>
+        <p class="hero-lead">One query pipeline for authoritative and recursive DNS, DNSSEC signing and validation, encrypted transports, DHCP, blocklists and clustering. Tracks Technitium DNS Server 15.6.2 feature by feature, with a <strong>redesigned web console</strong> and no .NET runtime.</p>
         <div class="btn-row">
           <a class="btn primary" href="#install">Install tdns</a>
           <a class="btn" href="docs/index.html">Read the docs</a>
         </div>
         <ul class="hero-points">
           <li>Rust workspace, GPL-3.0-or-later, Rust 1.88+</li>
-          <li>Loopback-by-default API, private-network recursion by default</li>
+          <li>API on loopback and recursion limited to private networks by default</li>
           <li>Real screenshots from the console: System, Light, Dark and Amber themes</li>
         </ul>
 
@@ -178,8 +178,8 @@ docker compose up -d --build</code></pre>
   <section class="section" id="features">
     <div class="wrap">
       <div class="section-head">
-        <h2>Everything the upstream server does, in one Rust workspace</h2>
-        <p>Feature status is tracked against Technitium DNS Server 15.6.2 in <a href="docs/compatibility.html">the compatibility matrix</a>. Remaining gaps are listed there too, so nothing here overclaims.</p>
+        <h2>DNS server features, in one Rust workspace</h2>
+        <p>Feature status is tracked against Technitium DNS Server 15.6.2 in <a href="docs/compatibility.html">the compatibility matrix</a>. Remaining gaps are listed there too.</p>
       </div>
       <div class="feature-grid">
         <article class="card feature">
@@ -216,7 +216,7 @@ docker compose up -d --build</code></pre>
     </div>
   </section>
 
-  <section class="section" id="pipeline" class="section-tight">
+  <section class="section section-tight" id="pipeline">
     <div class="wrap">
       <div class="section-head">
         <h2>One pipeline, every transport</h2>
@@ -241,7 +241,7 @@ docker compose up -d --build</code></pre>
     </div>
   </section>
 
-  <section class="section" id="screenshots" class="section-tight">
+  <section class="section section-tight" id="screenshots">
     <div class="wrap">
       <div class="section-head">
         <h2>The redesigned console</h2>
@@ -272,11 +272,11 @@ docker compose up -d --build</code></pre>
     </div>
   </section>
 
-  <section class="section" id="compare" class="section-tight">
+  <section class="section section-tight" id="compare">
     <div class="wrap">
       <div class="section-head">
         <h2>DnsServerRust vs. Technitium DNS Server</h2>
-        <p>Technitium DNS Server 15.6.2 (C#, GPL-3.0) is the behavioral reference. Both implement the same core feature set; the differences are architecture, the console, the plugin model and measured behaviour.</p>
+        <p>Technitium DNS Server 15.6.2 (C#, GPL-3.0) is the behavioral reference. Both cover the core DNS features; the differences are architecture, the console, the plugin model and measured behaviour.</p>
       </div>
       <div class="table-wrap">
         <table class="compare">
@@ -303,7 +303,7 @@ docker compose up -d --build</code></pre>
     </div>
   </section>
 
-  <section class="section" id="security" class="section-tight">
+  <section class="section section-tight" id="security">
     <div class="wrap">
       <div class="section-head">
         <h2>Conservative defaults</h2>
@@ -326,7 +326,7 @@ docker compose up -d --build</code></pre>
     </div>
   </section>
 
-  <section class="section" id="docs" class="section-tight">
+  <section class="section section-tight" id="docs">
     <div class="wrap">
       <div class="section-head">
         <h2>Documentation</h2>

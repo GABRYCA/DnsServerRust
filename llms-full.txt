@@ -139,7 +139,7 @@ Benchmarks live in `crates/tdns-core/benches/hot_paths.rs` (Criterion) and `crat
 
 ## Security model
 
-Event: recursion policy is per client address (default private networks only); AXFR and dynamic updates deny by default; the API binds to loopback by default and requires a bearer token; Argon2id password hashes, 256-bit tokens stored as SHA-256 hashes, login lockout, last-administrator guard; TOTP, LDAP, OIDC SSO with PKCE; all wire parsing through hickory-proto; unknown config keys rejected; self-update requires HTTPS and GitHub release hosts and verifies SHA-256; the embedded console sends a Content-Security-Policy. Report vulnerabilities per SECURITY.md.
+Defaults: recursion policy is per client address (default private networks only); AXFR and dynamic updates deny by default; the API binds to loopback by default and requires a bearer token; Argon2id password hashes, 256-bit tokens stored as SHA-256 hashes, login lockout, last-administrator guard; TOTP, LDAP, OIDC SSO with PKCE; all wire parsing through hickory-proto; unknown config keys rejected; self-update requires HTTPS and GitHub release hosts and verifies SHA-256; the embedded console sends a Content-Security-Policy. Report vulnerabilities per SECURITY.md.
 
 ## Docs index
 

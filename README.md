@@ -69,14 +69,14 @@ Performance figures are single-host container measurements from 2026-12-23 (see
 
 ## Why another DNS server?
 
-- **Memory safety first.** All wire parsing goes through hickory-proto's hardened codec; the
-  workspace contains no `unsafe` DNS parsing.
-- **One query pipeline.** Authoritative answers, block lists, cache, forwarding and recursion share
-  the same code path for UDP, TCP and DoH, so policy is applied consistently.
-- **Conservative defaults.** Recursion is limited to private networks, zone transfers are
-  denied, the API binds to loopback and requires a bearer token.
-- **Fast on the hot path.** Zones and block lists use lock-free snapshot reads, the cache is bounded
-  and concurrent, and per-query semaphores cap concurrency without blocking I/O on the query path.
+- All wire parsing goes through hickory-proto's hardened codec; the workspace contains no
+  `unsafe` DNS parsing.
+- Authoritative answers, block lists, cache, forwarding and recursion share the same code path
+  for UDP, TCP and DoH, so policy is applied consistently.
+- Recursion is limited to private networks, zone transfers are denied, the API binds to loopback
+  and requires a bearer token.
+- Zones and block lists use lock-free snapshot reads, the cache is bounded and concurrent, and
+  per-query semaphores cap concurrency without blocking I/O on the query path.
 
 ## Quick start
 
