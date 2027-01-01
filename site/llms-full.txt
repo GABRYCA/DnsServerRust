@@ -1,0 +1,155 @@
+# DnsServerRust (tdns) — full reference for AI agents
+
+DnsServerRust (binary name `tdns`) is an independent, memory-safe Rust rewrite of Technitium DNS Server with a compatibility target of upstream version 15.6.2. Current version: 0.11.4. License: GPL-3.0-or-later. Not affiliated with or endorsed by Technitium; the Technitium name is used only to describe compatibility.
+
+- Website: https://gabryca.github.io/DnsServerRust/
+- Repository: https://github.com/GABRYCA/DnsServerRust
+- Releases: https://github.com/GABRYCA/DnsServerRust/releases
+- Docker Hub: https://hub.docker.com/r/anonymousgca/dnsserverrust (also ghcr.io/gabryca/dnsserverrust)
+- Upstream reference: https://github.com/TechnitiumSoftware/DnsServer (version 15.6.2, commit 9c16176002f17d88a255180d2668169411dc39e7 in upstream.lock.json)
+
+## Workspace layout
+
+- `crates/tdns-proto`: thin helpers over hickory-proto (request/response views, EDNS, truncation, TTL ageing).
+- `crates/tdns-core`: engine — config, ACLs, zones, cache, blocklist, forwarder, recursor, DNSSEC, DHCP, clustering, apps, auth/RBAC, stats, pipeline, UDP/TCP/DoT/DoQ server, `ServerControl`.
+- `crates/tdns-api`: axum JSON API, DoH/DoH3, `/metrics`, embedded console, Technitium-compatible legacy routes (`compat.rs`).
+- `crates/tdns`: CLI binary `tdns` (`serve`, `check-config`, `config-init`, `version`, `healthcheck`, Windows `service`).
+- `crates/tdns-app-abi`: dependency-free no_std C ABI for cdylib DNS plugins.
+- `crates/tdns-app-*`: builtin/example plugins (autoptr, nodata, whatismydns, wildip, example).
+- `xtask`: upstream sync automation (`cargo xtask upstream-sync`, `--check`, `status`).
+- `docs/`: architecture, API, compatibility, install, operations, performance, upstream sync.
+- `site/`: GitHub Pages showcase and documentation site.
+
+Rust edition 2024, MSRV 1.88, toolchain pinned stable. Build: `cargo build --release -p tdns` (binary `target/release/tdns`). A C toolchain and CMake are needed for aws-lc-rs. Tests: `cargo test --workspace --locked`. Plugin tests need `cargo build -p tdns-app-example` first.
+
+## Install and run
+
+Ubuntu/Debian (x86_64 or aarch64, systemd):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/master/scripts/install.sh
+less install.sh
+sudo sh install.sh            # optional: sudo VERSION=v0.11.4 sh install.sh
+```
+
+The installer downloads the release archive and verifies its SHA-256, installs `/usr/local/bin/tdns`, creates the `tdns` user, `/etc/tdns` and `/var/log/tdns`, writes a sample config only if none exists, installs the systemd unit, starts the service and prints the generated admin password once. Running it again updates the installation and keeps state. Linux release binaries need glibc 2.36+.
+
+Docker:
+
+```sh
+docker compose up -d --build
+# or
+docker run -d --name tdns --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:5380:5380 \
+  -v tdns-data:/etc/tdns anonymousgca/dnsserverrust:latest
+```
+
+Multi-arch linux/amd64 and linux/arm64, runs as uid/gid 10001, state volume at `/etc/tdns`, console at http://127.0.0.1:5380.
+
+From source:
+
+```sh
+cargo build --release -p tdns
+./target/release/tdns config-init --config tdns.toml
+./target/release/tdns serve --config tdns.toml
+```
+
+Windows service (elevated PowerShell): `tdns --config C:\tdns\tdns.toml service install`, then `tdns service start|status|stop|uninstall`. No WinForms tray companion.
+
+## Defaults and files
+
+- DNS: `0.0.0.0:53` and `[::]:53` (UDP + TCP).
+- HTTP API/console: `127.0.0.1:5380` on a host. The Docker image and installer sample listen on `0.0.0.0:5380` so the console is reachable.
+- Config: TOML at `--config` or `TDNS_CONFIG`; precedence defaults < file < `TDNS_*` environment; unknown keys rejected. Validate with `tdns check-config --config <path>`.
+- `/etc/tdns/tdns.toml`, `/etc/tdns/zones/`, `/etc/tdns/auth.json`, `/etc/tdns/data/stats.json`, `/etc/tdns/data/cache.json`, `/var/log/tdns/`.
+- `TDNS_ADMIN_PASSWORD` seeds the admin password once; the hash is persisted in `api.auth_file`.
+- Default recursion mode: `allowOnlyForPrivateNetworks`. `zones.allow_axfr_from` and `zones.allow_update_from` default empty (deny).
+- Stats (`data/stats.json`) persist on clean shutdown; cache persistence is controlled by `cache.persist`.
+
+## Configuration sections
+
+- `[server]`: domain, listen, udp_workers, tcp_max_connections, tcp_max_connections_per_ip, tcp_idle_timeout_secs, max_udp_payload (1232), max_concurrent_queries (4096), query_timeout_ms (10000), qpm_enabled, qpm_limits, qpm_bypass, qpm_sample_minutes, edns_cookies_enabled (false), cookie_secret, edns_padding_enabled (true), edns_padding_block_size (468), stats_file (`data/stats.json`), update_check, update_check_interval_secs.
+- `[recursion]`: mode, network_acl, forwarders, forwarder_protocol (udp|tcp|tls|https), upstream_endpoints (protocol/host/ip/path/sni), timeout_ms, retries, prefer_ipv6, dnssec_validation, trust_anchors, ecs_enabled, ecs_ipv4_prefix, ecs_ipv6_prefix, qname_minimisation, randomize_name, proxy (http/https/socks5/socks5h).
+- `[cache]`: enabled, max_entries (100000), max_bytes (268435456), min_ttl, max_ttl, negative_ttl, serve_stale, serve_stale_ttl_secs (259200), serve_stale_answer_ttl_secs (30), serve_stale_reset_ttl_secs (30), serve_stale_max_wait_ms (1800), prefetch_enabled, prefetch_eligibility_secs, prefetch_trigger_secs, persist, persist_file.
+- `[zones]`: dir (`data/zones`), auto_reload, default_ttl, allow_axfr_from, allow_update_from, tsig_keys.
+- `[blocklist]`: enabled, files, urls, allowlist, allowlist_urls, cache_dir, block_ttl, mode (nxDomain|address|refused), block_a, block_aaaa, refresh_interval_secs, txt_report.
+- `[api]`: enabled, listen, auth_file, session_ttl_secs (28800), trusted_proxies; `[api.ldap]` and `[api.sso]` with `group_map` tables.
+- `[logging]`: level, console, format, query_log, max_file_days (30).
+- `[dhcp]`: enabled, scopes (pools, reservations, exclusions, options, static_routes, domain_search_list, dns_updates...).
+- `[transports]`: dot_enabled/dot_listen, doq_enabled/doq_listen, doh3_enabled/doh3_listen (PEM certificate and key).
+- `[apps]`: enabled (built-ins), folder (`data/apps`), `[apps.configs]`.
+- `[cluster]`: enabled, role, primary_url, cluster_domain, poll_interval_secs, heartbeat_interval_secs, api_token, zone_sync (snapshot|catalog), catalog_zone, catalog_include_all, primary_dns, secondary_dns, secondary_urls, self_url, state_file, transfer_tsig_key, secondary_read_only.
+
+Searchable version: https://gabryca.github.io/DnsServerRust/docs/configuration.html
+
+## HTTP API
+
+Base URL `http://127.0.0.1:5380` (plain HTTP; use a TLS reverse proxy externally). Native `/api/*` routes except `POST /api/login` and `/api/sso/*`, plus `/metrics`, require `Authorization: Bearer <session-or-api-token>`.
+
+- Session token: `POST /api/login` with `{"username"?, "password", "totp"?}`; expires after `api.session_ttl_secs`, kept in memory.
+- API token: `POST /api/auth/token` creates/rotates a non-expiring token; `DELETE /api/auth/token` revokes it.
+- Lockout: 5 failed logins in 15 minutes start a 30 s lockout doubling to 900 s.
+- Errors: JSON `{"error": "..."}` with 400/401/404/409/413/500. 401 carries `WWW-Authenticate: Bearer`.
+- Body limits: login 4 KiB, DoH 65,535 bytes, other JSON routes 8 MiB.
+- Security headers: nosniff, X-Frame-Options DENY, Referrer-Policy no-referrer, no-store on API/metrics, CSP on console.
+
+Key routes:
+
+- Public: `GET /`, `GET /health`, `POST /api/login`, `GET /api/sso/status|login|callback`, `GET|POST /dns-query`, `GET|POST /api/status` (public shape without token, detailed with token).
+- Status/settings: `GET|POST /api/status`, `GET /api/dashboard/stats`, `GET /api/settings`, `POST /api/settings` (deep-merged patch, validation, live apply, `restartRequired`, `persisted`), `GET|POST /api/settings/backup|restore`.
+- Zones: `GET|POST /api/zones`, `GET|DELETE /api/zones/{zone}`, `GET|POST|DELETE /api/zones/{zone}/records`, `GET /api/zones/{zone}/export`, `POST /api/zones/{zone}/import`, `POST /api/zones/{zone}/disable|enable|resync|clone|convert`.
+- DNSSEC: `GET /api/zones/{zone}/dnssec`, `POST .../dnssec/sign|nsec3|nsec|unsigned`, `GET|POST|DELETE .../dnssec/rollover`, `POST .../rollover/switch|retire`.
+- Cache/blocklist: `POST /api/cache/flush`, `GET /api/blocklist`, `POST /api/blocklist/reload`.
+- Auth: `POST /api/logout`, `GET /api/auth/2fa`, `POST /api/auth/2fa/initialize|enable|disable`, `POST /api/auth/password`.
+- Users/RBAC: `GET|POST /api/users`, `PATCH|DELETE /api/users/{username}`, `POST /api/users/{username}/password|groups|2fa/disable`, `GET /api/groups`, `GET|POST|PATCH|DELETE /api/groups/{name}`, `GET /api/sessions`, `DELETE /api/sessions/{id}`.
+- DHCP: `GET|POST /api/dhcp/scopes`, `PUT|DELETE /api/dhcp/scopes/{name}`, `GET /api/dhcp/leases`, `POST /api/dhcp/leases/release`.
+- Apps: `GET /api/apps`, `GET|PUT /api/apps/{name}/config`, `POST /api/apps/install`, `DELETE /api/apps/{name}`, `POST /api/apps/reload`.
+- Cluster: `GET /api/cluster/state|status`, `GET /api/cluster/transferConfig`, `POST /api/cluster/notify|promote|stepDown|updatePrimary`.
+- Resolver: `GET /api/dnsClient/resolve?name=&type=` (options `rd`, `do`, `cd`, `ecs`).
+- Updates: `GET /api/update`, `POST /api/update/apply`, `POST /api/restart`.
+- Stress test: `POST /api/stress/ticket`, `GET /api/stress/stream` (WebSocket, single-use ticket).
+- DoH: `GET /dns-query?dns=<base64url>`, `POST /dns-query` with `Content-Type: application/dns-message`. DoH3 serves the same path on `doh3_listen` when enabled.
+- Metrics: `GET /metrics` (Prometheus text format, bearer token required): `tdns_uptime_seconds`, `tdns_queries_total`, `tdns_queries_by_source_total`, `tdns_queries_by_rcode_total`, `tdns_blocked_queries_total`, `tdns_cache_hits_total`, `tdns_cache_misses_total`, `tdns_cache_entries`, `tdns_cache_stale_served_total`, `tdns_qpm_limited_total`.
+
+Technitium-compatible subset: `/api/user/login|logout|session/get`, `/api/dashboard/metrics/json|text`, `/api/dashboard/stats/get|getTop`, `/api/settings/get|set|temporaryDisableBlocking|forceUpdateBlockLists|getTsigKeyNames`, `/api/logs/query`, `/api/allowed/*`, `/api/blocked/*`, `/api/cache/list|delete`, `/api/zones/list|create|delete|enable|disable|resync|export|import|clone|convert|options/get|options/set`, `/api/zones/records/get|add|update|delete`, `/api/zones/dnssec/*`, `/api/apps/list|config/get|config/set|uninstall`. Parameters from query or form body (body wins); token from bearer header or `token` parameter; HTTP 200 envelope `{"response":...,"server":...,"status":"ok"}` with error statuses `error`, `invalid-token`, `2fa-required`.
+
+Full API details: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/API.md
+
+## Features implemented
+
+Authoritative primary zones (BIND files, wildcards, CNAME chase, delegation + glue, NXDOMAIN/NODATA with SOA, DS at delegations), secondary/stub/forwarder zones, AXFR/IXFR with persisted journal, NOTIFY, TSIG, RFC 2136 dynamic updates; UDP/TCP with EDNS(0), ECS, EXPIRE, cookies (opt-in), padding on encrypted transports; iterative recursion from embedded root hints with DNSSEC validation, QNAME minimisation and 0x20; forwarding over UDP/TCP/DoT/DoH/DoQ with failover and outbound proxy; bounded Moka cache with serve-stale, prefetch and persistence; blocklists (hosts/plain/wildcard/Adblock subset), allowlists, remote sources with disk cache, overrides and temporary disable; per-client-subnet QPM; DNSSEC signing and validation; DoT, DoQ, DoH, DoH3; DHCPv4 server with extended options and DNS updates; RBAC with TOTP, LDAP and OpenID Connect SSO; clustering with snapshot or RFC 9432 catalog sync, explicit promote/step-down; Rust cdylib plugin ABI and built-in/ported apps; embedded web console (Dashboard, Zones, Cache, Allowed, Blocked, Apps, DNS Client, Settings, DHCP, Stress Test, Administration, Logs, About) with System, Light, Dark and Amber themes; Windows service; automatic release check and SHA-256 verified self-update; Prometheus metrics; upstream sync tooling.
+
+## Compatibility status and known gaps (against Technitium 15.6.2)
+
+- Technitium-compatible HTTP API is partial: no compat routes for DHCP, admin/user/group/session management or per-zone stats; `/api/logs/query` serves the last 1000 queries in memory with empty `answer` text.
+- .NET apps from upstream do not load. tdns uses built-in apps and Rust cdylib plugins via `tdns-app-abi`. Ported apps: Auto PTR, What Is My Dns, NO DATA, Weighted Round Robin, Wild IP.
+- DNSSEC: no timer-driven rollover (manual rollover API only); NSEC wildcard denial for NXDOMAIN is lenient; NSEC3 iterations >100 treated as Insecure; forwarded answers not validated; glue below delegations excluded from NSEC3 denial chain.
+- DoT/DoQ use PEM certificate/key files (upstream uses PKCS#12). DoH3 is a separate QUIC listener. DoH on the API listener is plain HTTP unless DoH3 is enabled.
+- Clustering: no cluster DNS zone, no automatic failover, secondary cannot push SSO-created users back; catalog member labels are deterministic lowercase base32hex-SHA256.
+- `$INCLUDE` is rejected in zone files on purpose.
+- Stats/cache snapshots are written on clean shutdown, not periodically. Recent query logs are not persisted.
+- Windows service default name is `tdns` (use `--name DnsService` to match upstream); no tray companion.
+- Stress Test console page and its endpoints do not exist upstream.
+
+Compatibility details: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/COMPATIBILITY.md
+
+## Performance notes
+
+Benchmarks live in `crates/tdns-core/benches/hot_paths.rs` (Criterion) and `crates/tdns-core/examples/udp_bench.rs`. Documented hot-path figures (Windows 11, i5-14600K, bench profile, quick mode): authoritative A hit about 284 ns, full UDP authoritative A packet about 1.38 µs, QPM check about 99 ns, block-list blocked suffix about 1.21 µs. Containerized comparison (2026-12-23, Docker Desktop, dnsperf 2.14.0, 10k-record authoritative zone, QPM and blocklists off, Technitium 15.6.2): tdns 591k QPS max vs 611k QPS; at fixed 100k QPS average latency 68 µs vs 409 µs; idle memory 84 MiB vs 132 MiB. These are single-host container measurements, not bare-metal ceilings. Details: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/PERFORMANCE.md
+
+## Security model
+
+Event: recursion policy is per client address (default private networks only); AXFR and dynamic updates deny by default; the API binds to loopback by default and requires a bearer token; Argon2id password hashes, 256-bit tokens stored as SHA-256 hashes, login lockout, last-administrator guard; TOTP, LDAP, OIDC SSO with PKCE; all wire parsing through hickory-proto; unknown config keys rejected; self-update requires HTTPS and GitHub release hosts and verifies SHA-256; the embedded console sends a Content-Security-Policy. Report vulnerabilities per SECURITY.md.
+
+## Docs index
+
+- https://github.com/GABRYCA/DnsServerRust/blob/master/README.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/INSTALL.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/OPERATIONS.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/COMPATIBILITY.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/API.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/ARCHITECTURE.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/PERFORMANCE.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/docs/UPSTREAM_SYNC.md
+- https://github.com/GABRYCA/DnsServerRust/blob/master/tdns.example.toml
+- https://gabryca.github.io/DnsServerRust/docs/

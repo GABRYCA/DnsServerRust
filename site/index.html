@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DnsServerRust (tdns) — memory-safe Rust rewrite of Technitium DNS Server</title>
+<meta name="description" content="DnsServerRust (tdns) is a memory-safe Rust rewrite of Technitium DNS Server: authoritative and recursive DNS, DNSSEC, DoT/DoQ/DoH/DoH3, DHCP, blocklists, clustering, a Rust plugin ABI and a redesigned web console.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="DnsServerRust (tdns) — memory-safe Rust rewrite of Technitium DNS Server">
+<meta property="og:description" content="Authoritative and recursive DNS, DNSSEC, encrypted transports, DHCP, blocklists, clustering and a redesigned web console — in memory-safe Rust.">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="DnsServerRust (tdns) — memory-safe Rust rewrite of Technitium DNS Server">
+<meta name="twitter:description" content="Authoritative and recursive DNS, DNSSEC, encrypted transports, DHCP, blocklists, clustering and a redesigned web console — in memory-safe Rust.">
+<meta name="twitter:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/site.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://gabryca.github.io/DnsServerRust/#software",
+      "name": "DnsServerRust (tdns)",
+      "alternateName": ["tdns", "TechnitiumDNSRust"],
+      "description": "A memory-safe Rust rewrite of Technitium DNS Server with authoritative and recursive DNS, DNSSEC signing and validation, DoT/DoQ/DoH/DoH3, DHCPv4, blocklists, catalog-zone clustering, a Rust cdylib plugin ABI and an embedded web console.",
+      "url": "https://gabryca.github.io/DnsServerRust/",
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "DNS server",
+      "operatingSystem": "Linux, Windows, macOS, Docker",
+      "softwareVersion": "0.11.4",
+      "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "isAccessibleForFree": true,
+      "programmingLanguage": "Rust",
+      "downloadUrl": "https://github.com/GABRYCA/DnsServerRust/releases",
+      "codeRepository": "https://github.com/GABRYCA/DnsServerRust",
+      "sameAs": [
+        "https://github.com/GABRYCA/DnsServerRust",
+        "https://hub.docker.com/r/anonymousgca/dnsserverrust"
+      ],
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    },
+    {
+      "@type": "SourceCode",
+      "@id": "https://gabryca.github.io/DnsServerRust/#source",
+      "name": "DnsServerRust",
+      "codeRepository": "https://github.com/GABRYCA/DnsServerRust",
+      "programmingLanguage": ["Rust"],
+      "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "codeSampleType": "full (clone)",
+      "targetProduct": {
+        "@id": "https://gabryca.github.io/DnsServerRust/#software"
+      }
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Overview</a>
+      <a href="docs/index.html">Docs</a>
+      <a href="docs/configuration.html">Configuration</a>
+      <a href="docs/compatibility.html">Compatibility</a>
+      <a href="docs/api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <h1>DnsServerRust <span class="thin">(tdns) — a memory-safe Rust rewrite of Technitium DNS Server</span></h1>
+        <p class="hero-lead">One query pipeline for authoritative and recursive DNS, DNSSEC signing and validation, encrypted transports, DHCP, blocklists and clustering. Same feature surface as Technitium DNS Server 15.6.2, with a <strong>redesigned web console</strong> and no .NET runtime.</p>
+        <div class="btn-row">
+          <a class="btn primary" href="#install">Install tdns</a>
+          <a class="btn" href="docs/index.html">Read the docs</a>
+        </div>
+        <ul class="hero-points">
+          <li>Rust workspace, GPL-3.0-or-later, Rust 1.88+</li>
+          <li>Loopback-by-default API, private-network recursion by default</li>
+          <li>Real screenshots from the console: System, Light, Dark and Amber themes</li>
+        </ul>
+
+        <div class="install-card card" id="install">
+          <div data-tab-group>
+            <div class="install-tabs" role="tablist" aria-label="Install method">
+              <button type="button" role="tab" id="tab-btn-linux" aria-controls="install-linux" aria-selected="true" tabindex="0">Linux / systemd</button>
+              <button type="button" role="tab" id="tab-btn-docker" aria-controls="install-docker" aria-selected="false" tabindex="-1">Docker</button>
+              <button type="button" role="tab" id="tab-btn-cargo" aria-controls="install-cargo" aria-selected="false" tabindex="-1">Cargo / binary</button>
+            </div>
+            <div class="install-panel" role="tabpanel" id="install-linux" aria-labelledby="tab-btn-linux">
+              <div class="copy-row">
+                <pre><code>curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/master/scripts/install.sh
+less install.sh
+sudo sh install.sh</code></pre>
+                <button class="copy-btn" type="button">Copy</button>
+              </div>
+              <p>Ubuntu/Debian on x86_64 or aarch64. Installs <code>/usr/local/bin/tdns</code>, a hardened systemd unit, a sample config, and prints the generated admin password once. Run it again to update.</p>
+            </div>
+            <div class="install-panel" role="tabpanel" id="install-docker" aria-labelledby="tab-btn-docker" hidden>
+              <div class="copy-row">
+                <pre><code>git clone https://github.com/GABRYCA/DnsServerRust.git
+cd DnsServerRust
+docker compose up -d --build</code></pre>
+                <button class="copy-btn" type="button">Copy</button>
+              </div>
+              <p>Or pull the published image: <code>docker run -d -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:5380:5380 -v tdns-data:/etc/tdns anonymousgca/dnsserverrust:latest</code>. Multi-arch linux/amd64 and linux/arm64. Console at <code>http://127.0.0.1:5380</code>.</p>
+            </div>
+            <div class="install-panel" role="tabpanel" id="install-cargo" aria-labelledby="tab-btn-cargo" hidden>
+              <div class="copy-row">
+                <pre><code>cargo build --release -p tdns
+./target/release/tdns config-init --config tdns.toml
+./target/release/tdns serve --config tdns.toml</code></pre>
+                <button class="copy-btn" type="button">Copy</button>
+              </div>
+              <p>Needs Rust 1.88+ and a C toolchain plus CMake for aws-lc-rs. On first start the admin password is printed once; open <code>http://127.0.0.1:5380</code> and sign in.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="console-window">
+          <div class="console-bar">
+            <span class="console-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span class="console-url">http://127.0.0.1:5380 · tdns 0.11.4 console</span>
+          </div>
+          <div class="console-shot" aria-label="Real screenshot of the tdns web console dashboard">
+            <img data-shot="dashboard" data-theme="dark" src="assets/shots/dashboard-dark.png" alt="tdns web console dashboard in dark theme with query statistics and traffic chart" width="1440" height="900" class="is-active">
+            <img data-shot="dashboard" data-theme="light" src="assets/shots/dashboard-light.png" alt="tdns web console dashboard in light theme" width="1440" height="900" loading="lazy">
+            <img data-shot="dashboard" data-theme="amber" src="assets/shots/dashboard-amber.png" alt="tdns web console dashboard in amber theme" width="1440" height="900" loading="lazy">
+          </div>
+          <div class="console-caption">
+            <span>Dashboard from the real console. The theme picker in the header switches the screenshot too.</span>
+            <span class="preview-theme" role="group" aria-label="Console preview theme">
+              <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+              <button type="button" data-theme-set="dark" aria-pressed="true">Dark</button>
+              <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+            </span>
+          </div>
+        </div>
+        <p class="hero-note">Screenshots come from a local <code>tdns 0.11.4</code> instance with a demo zone. The console keeps System, Light, Dark and Amber palettes, matching the theme switcher here.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="features">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>Everything the upstream server does, in one Rust workspace</h2>
+        <p>Feature status is tracked against Technitium DNS Server 15.6.2 in <a href="docs/compatibility.html">the compatibility matrix</a>. Remaining gaps are listed there too, so nothing here overclaims.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="card feature">
+          <span class="feature-tag">zones + recursion</span>
+          <h3>Authoritative and recursive DNS</h3>
+          <p>Primary zones from BIND files, wildcards, CNAME chasing, delegation with glue, secondary/stub/forwarder zones, NOTIFY, IXFR with a persisted journal, RFC 2136 updates and TSIG. Iterative recursion from embedded root hints with QNAME minimisation and 0x20.</p>
+        </article>
+        <article class="card feature">
+          <span class="feature-tag">dnssec</span>
+          <h3>Signing and validation</h3>
+          <p>Sign with Ed25519, ECDSAP256SHA256, ECDSAP384SHA384 or RSASHA256, using NSEC or NSEC3. Validation follows the DS to DNSKEY to RRSIG chain with NSEC/NSEC3 proofs and sets AD only for fully Secure answers.</p>
+        </article>
+        <article class="card feature">
+          <span class="feature-tag">transports</span>
+          <h3>UDP, TCP, DoT, DoQ, DoH, DoH3</h3>
+          <p>Every transport enters the same shared pipeline, so policy, cache, rate limiting and backpressure stay identical. DoH and DoH3 serve <code>/dns-query</code>; DoQ uses ALPN <code>doq</code>.</p>
+        </article>
+        <article class="card feature">
+          <span class="feature-tag">filtering</span>
+          <h3>Blocklists and cache</h3>
+          <p>Hosts, plain, wildcard and Adblock-style lists, local files and HTTP sources with disk fallback, remote allow lists, manual overrides and temporary disable. Cache with serve-stale (RFC 8767), prefetch and optional persistence across restarts.</p>
+        </article>
+        <article class="card feature">
+          <span class="feature-tag">dhcp + cluster</span>
+          <h3>DHCPv4 and clustering</h3>
+          <p>Scopes, leases, reservations, exclusions, relay replies, static routes, DNS updates and DHCPINFORM. Clustering syncs config, users, settings, DNSSEC keys and zones, either as a snapshot or through an RFC 9432 catalog zone, with explicit promotion and step-down.</p>
+        </article>
+        <article class="card feature">
+          <span class="feature-tag">apps</span>
+          <h3>Rust plugin ABI</h3>
+          <p>Built-in apps plus external cdylib plugins through the versioned C ABI in <code>tdns-app-abi</code>, with per-zone APP records. Ported apps include Auto PTR, What Is My Dns, NO DATA, Weighted Round Robin and Wild IP. .NET apps from upstream are not compatible.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="pipeline" class="section-tight">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>One pipeline, every transport</h2>
+        <p>UDP, TCP, DoT, DoQ, DoH and DoH3 call the same resolution path in <code>ServerControl::resolve</code>. New policy stages live in one place.</p>
+      </div>
+      <div class="card pipeline">
+        <div class="pipeline-flow" role="list" aria-label="Query pipeline stages">
+          <div class="pipeline-node" role="listitem"><b>Built-ins</b><span>localhost, invalid, onion, local</span></div>
+          <div class="pipeline-arrow" aria-hidden="true">→</div>
+          <div class="pipeline-node" role="listitem"><b>Block list</b><span>rules, allow list, overrides</span></div>
+          <div class="pipeline-arrow" aria-hidden="true">→</div>
+          <div class="pipeline-node" role="listitem"><b>Authoritative zones</b><span>snapshot reads via ArcSwap</span></div>
+          <div class="pipeline-arrow" aria-hidden="true">→</div>
+          <div class="pipeline-node" role="listitem"><b>Recursion policy</b><span>default: private networks only</span></div>
+          <div class="pipeline-arrow" aria-hidden="true">→</div>
+          <div class="pipeline-node" role="listitem"><b>Cache</b><span>TTL ageing, serve-stale, prefetch</span></div>
+          <div class="pipeline-arrow" aria-hidden="true">→</div>
+          <div class="pipeline-node" role="listitem"><b>Forwarder or recursor</b><span>UDP/TCP/DoT/DoH/DoQ upstreams</span></div>
+        </div>
+        <p class="pipeline-note">Zones and block lists swap atomically. The cache is Moka-backed, stats are atomics only, and semaphores bound concurrency so overload sheds instead of queueing without limit.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="screenshots" class="section-tight">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>The redesigned console</h2>
+        <p>A grouped, sticky sidebar (Overview, DNS, System), shared page headers, typed badges and a responsive layout down to phones. It keeps the 12 upstream tabs and adds a browser-driven DNS Stress Test page.</p>
+      </div>
+      <div class="shot-grid">
+        <figure class="shot-card card">
+          <img src="assets/shots/dashboard-dark.png" alt="Dashboard in dark theme with eleven stat tiles, traffic chart and zone stats" width="1440" height="900" loading="lazy">
+          <figcaption>Dashboard: range selector, stat tiles, traffic chart, response mix, top lists, Server performance and Upstreams health.</figcaption>
+        </figure>
+        <figure class="shot-card card">
+          <img src="assets/shots/dashboard-light.png" alt="Dashboard in light theme" width="1440" height="900" loading="lazy">
+          <figcaption>Light theme: same layout, tuned contrast for bright rooms.</figcaption>
+        </figure>
+        <figure class="shot-card card">
+          <img src="assets/shots/dashboard-amber.png" alt="Dashboard in amber theme" width="1440" height="900" loading="lazy">
+          <figcaption>Amber theme: the low-glare palette inherited from upstream's amber mode.</figcaption>
+        </figure>
+        <figure class="shot-card card">
+          <img src="assets/shots/zones-dark.png" alt="Zones page listing primary zones with serial numbers" width="1440" height="900" loading="lazy">
+          <figcaption>Zones: paging, record filter, hide-DNSSEC toggle, zone options, DNSSEC signing and ZSK rollover actions.</figcaption>
+        </figure>
+        <figure class="shot-card card">
+          <img src="assets/shots/dnsclient-amber.png" alt="DNS Client page in amber theme" width="1440" height="900" loading="lazy">
+          <figcaption>DNS Client: resolve through the server pipeline with RD, DO, CD and EDNS Client Subnet options.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="compare" class="section-tight">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>DnsServerRust vs. Technitium DNS Server</h2>
+        <p>Technitium DNS Server 15.6.2 (C#, GPL-3.0) is the behavioral reference. Both implement the same core feature set; the differences are architecture, the console, the plugin model and measured behaviour.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="compare">
+          <thead>
+            <tr><th scope="col">Area</th><th scope="col">DnsServerRust (tdns) 0.11.4</th><th scope="col">Technitium DNS Server 15.6.2</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Language and runtime</td><td>Rust workspace on tokio and hickory-proto; no managed runtime.</td><td>C# on .NET; needs the .NET runtime.</td></tr>
+            <tr><td>Wire parsing safety</td><td>All wire parsing through hickory-proto / tdns-proto; no hand-written unsafe parsing.</td><td>Managed C# codec.</td></tr>
+            <tr><td>Web console</td><td>Embedded single-page console rebuilt with a grouped sticky sidebar, typed tables and cards; System, Light, Dark and Amber themes; extra browser DNS Stress Test page.</td><td>Web console with 12 tabs and a light/dark/amber setting; .NET app store built in.</td></tr>
+            <tr><td>Plugin apps</td><td>Rust cdylib plugins through the versioned <code>tdns-app-abi</code> C ABI, plus built-ins and per-zone APP records. .NET apps do not load.</td><td>.NET assembly apps loaded at runtime.</td></tr>
+            <tr><td>HTTP API</td><td>Native bearer-token JSON API plus a Technitium-compatible route subset (partial; gaps listed in the compatibility matrix).</td><td>Upstream HTTP API (about 139 routes).</td></tr>
+            <tr><td>DNSSEC signing</td><td>Ed25519, ECDSAP256SHA256, ECDSAP384SHA384, RSASHA256; NSEC or NSEC3; manual ZSK rollover. Timer-driven rollover is not implemented.</td><td>Supported signing algorithms and NSEC/NSEC3; automatic rollover.</td></tr>
+            <tr><td>Encrypted DNS</td><td>DoT, DoQ, DoH and DoH3 (separate QUIC listener).</td><td>DoT, DoQ, DoH and DoH3 on its HTTPS listener.</td></tr>
+            <tr><td>Clustering</td><td>Primary/secondary over the HTTP API; snapshot or RFC 9432 catalog zone sync; explicit promote and step-down, no automatic failover.</td><td>Primary/secondary clustering with explicit promotion.</td></tr>
+            <tr><td>Measured memory, idle (10k-record zone)</td><td>About 84 MiB (0.4.0 container measurement).</td><td>About 132 MiB in the same measurement.</td></tr>
+            <tr><td>Measured UDP throughput (same container host)</td><td>591k QPS max; 404k QPS with a heavier client; lower average latency at fixed load.</td><td>611k QPS max; 497k QPS with a heavier client; higher average latency at fixed load.</td></tr>
+            <tr><td>Platforms</td><td>Linux amd64/arm64, Windows (service, no tray app), macOS builds; multi-arch Docker image; Ubuntu/Debian installer.</td><td>Windows, Linux, macOS, Docker, with a WinForms tray app.</td></tr>
+            <tr><td>License</td><td>GPL-3.0-or-later. Independent reimplementation, not affiliated with Technitium.</td><td>GPL-3.0.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare-note">Benchmarks are single-host container measurements from 2026-12-23 (documented in <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/PERFORMANCE.md" rel="noopener noreferrer">docs/PERFORMANCE.md</a>), not bare-metal claims. Full feature status and known gaps: <a href="docs/compatibility.html">Compatibility</a>.</p>
+    </div>
+  </section>
+
+  <section class="section" id="security" class="section-tight">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>Conservative defaults</h2>
+        <p>The server is safe to start before you configure it.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="card feature">
+          <h3>Loopback API</h3>
+          <p>The API listens on <code>127.0.0.1:5380</code> by default. The Docker image and installer sample listen on <code>0.0.0.0:5380</code> so the console is reachable; firewall it or put TLS in a reverse proxy.</p>
+        </article>
+        <article class="card feature">
+          <h3>No open recursion, no open transfers</h3>
+          <p>Recursion defaults to private networks only. <code>allow_axfr_from</code> and <code>allow_update_from</code> start empty, which denies transfers and updates.</p>
+        </article>
+        <article class="card feature">
+          <h3>Hardened admin access</h3>
+          <p>Argon2id passwords, expiring in-memory sessions, an optional non-expiring API token, lockout on repeated failures, per-user TOTP, LDAP and OpenID Connect SSO, plus RBAC and the last-administrator guard.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="docs" class="section-tight">
+    <div class="wrap">
+      <div class="section-head">
+        <h2>Documentation</h2>
+        <p>The docs in the repository stay readable on GitHub. The hub mirrors them for browsing.</p>
+      </div>
+      <div class="doc-cards">
+        <a class="card doc-card" href="docs/installation.html">
+          <h3>Installation</h3>
+          <p>Ubuntu/Debian installer, Docker, Windows service, and building from source.</p>
+          <span class="mono">docs/INSTALL.md</span>
+        </a>
+        <a class="card doc-card" href="docs/configuration.html">
+          <h3>Configuration reference</h3>
+          <p>Searchable <code>tdns.toml</code> options with defaults, plus precedence rules and the environment overlay.</p>
+          <span class="mono">tdns.example.toml</span>
+        </a>
+        <a class="card doc-card" href="docs/operations.html">
+          <h3>Operations</h3>
+          <p>Ports, files, health checks, logs, upgrades, rollback and troubleshooting.</p>
+          <span class="mono">docs/OPERATIONS.md</span>
+        </a>
+        <a class="card doc-card" href="docs/clustering.html">
+          <h3>Clustering</h3>
+          <p>Primary/secondary roles, snapshot and catalog-zone sync, read-only secondaries, promotion and step-down.</p>
+          <span class="mono">docs/OPERATIONS.md · docs/API.md</span>
+        </a>
+        <a class="card doc-card" href="docs/compatibility.html">
+          <h3>Compatibility with Technitium</h3>
+          <p>What matches upstream 15.6.2, what is partial, and the intentional differences.</p>
+          <span class="mono">docs/COMPATIBILITY.md</span>
+        </a>
+        <a class="card doc-card" href="docs/api.html">
+          <h3>HTTP API</h3>
+          <p>Bearer-token JSON API, DoH/DoH3, Prometheus metrics and the Technitium-compatible route subset.</p>
+          <span class="mono">docs/API.md</span>
+        </a>
+      </div>
+      <div class="callout">
+        <strong>For AI agents and search tools:</strong> use <a href="llms.txt">llms.txt</a> for a short index or <a href="llms-full.txt">llms-full.txt</a> for the complete reference. Both are also in the repository root: <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/llms.txt" rel="noopener noreferrer">llms.txt</a>, <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/llms-full.txt" rel="noopener noreferrer">llms-full.txt</a>.
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="index.html">
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+          DnsServerRust (tdns)
+        </a>
+        <p>Independent Rust reimplementation of Technitium DNS Server. Not affiliated with or endorsed by Technitium. GPL-3.0-or-later.</p>
+      </div>
+      <div>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub repository</a></li>
+          <li><a href="https://github.com/GABRYCA/DnsServerRust/releases" rel="noopener noreferrer">Releases</a></li>
+          <li><a href="https://hub.docker.com/r/anonymousgca/dnsserverrust" rel="noopener noreferrer">Docker Hub</a></li>
+          <li><a href="https://github.com/GABRYCA/DnsServerRust/blob/master/LICENSE" rel="noopener noreferrer">License</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>Docs</h2>
+        <ul>
+          <li><a href="docs/index.html">Documentation hub</a></li>
+          <li><a href="docs/installation.html">Installation</a></li>
+          <li><a href="docs/configuration.html">Configuration</a></li>
+          <li><a href="docs/operations.html">Operations</a></li>
+          <li><a href="docs/compatibility.html">Compatibility</a></li>
+          <li><a href="docs/api.html">HTTP API</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>For agents</h2>
+        <ul>
+          <li><a href="llms.txt">llms.txt</a></li>
+          <li><a href="llms-full.txt">llms-full.txt</a></li>
+          <li><a href="sitemap.xml">Sitemap</a></li>
+          <li><a href="robots.txt">robots.txt</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>DnsServerRust (tdns) 0.11.4 · GPL-3.0-or-later</span>
+      <span>Technitium DNS Server 15.6.2 compatibility target · up to date as of January 2027</span>
+    </div>
+  </div>
+</footer>
+
+<script src="assets/site.js"></script>
+</body>
+</html>

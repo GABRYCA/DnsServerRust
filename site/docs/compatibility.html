@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compatibility with Technitium DNS Server — DnsServerRust (tdns)</title>
+<meta name="description" content="Feature status of DnsServerRust (tdns) against Technitium DNS Server 15.6.2: implemented areas, partial API compatibility and documented gaps.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/docs/compatibility.html">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="Compatibility with Technitium DNS Server — DnsServerRust (tdns)">
+<meta property="og:description" content="Implemented areas, partial API compatibility and documented gaps against Technitium DNS Server 15.6.2.">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/docs/compatibility.html">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="../index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="configuration.html">Configuration</a>
+      <a href="compatibility.html">Compatibility</a>
+      <a href="api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-side" aria-label="Documentation">
+    <h2>Start</h2>
+    <ul>
+      <li><a href="index.html">Documentation hub</a></li>
+      <li><a href="installation.html">Installation</a></li>
+      <li><a href="configuration.html">Configuration</a></li>
+    </ul>
+    <h2>Operate</h2>
+    <ul>
+      <li><a href="operations.html">Operations</a></li>
+      <li><a href="clustering.html">Clustering</a></li>
+      <li><a href="compatibility.html" aria-current="page">Compatibility</a></li>
+      <li><a href="api.html">HTTP API</a></li>
+    </ul>
+  </aside>
+
+  <main class="docs-main" id="main">
+    <h1>Compatibility with Technitium DNS Server</h1>
+    <p class="lead">Reference: Technitium DNS Server 15.6.2 (GPL-3.0), tracked in <code>upstream.lock.json</code> (commit <code>9c16176</code>). Status is conservative: an area is marked implemented only when it works and is tested in this repository. Full notes are in <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/COMPATIBILITY.md" rel="noopener noreferrer">docs/COMPATIBILITY.md</a>.</p>
+
+    <h2>Summary</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Area</th><th scope="col">Status</th><th scope="col">Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Authoritative primary zones</td><td><span class="chip pill-ok">Implemented</span></td><td>BIND files, wildcards, CNAME chase, delegation with glue, NXDOMAIN/NODATA, DS at delegations.</td></tr>
+          <tr><td>Secondary / stub / forwarder zones</td><td><span class="chip pill-ok">Implemented</span></td><td>IXFR-first refresh, NOTIFY, TSIG, zone journal persisted across restarts.</td></tr>
+          <tr><td>UDP / TCP DNS, EDNS(0)</td><td><span class="chip pill-ok">Implemented</span></td><td>ECS, EXPIRE, cookies (opt-in), padding on encrypted transports, truncation.</td></tr>
+          <tr><td>Iterative recursion</td><td><span class="chip pill-ok">Implemented</span></td><td>Root hints, DNSSEC validation, QNAME minimisation, 0x20, bailiwick and loop limits.</td></tr>
+          <tr><td>Forwarding</td><td><span class="chip pill-ok">Implemented</span></td><td>UDP/TCP/DoT/DoH/DoQ upstreams, failover, pinned IPs, outbound HTTP/SOCKS5 proxy.</td></tr>
+          <tr><td>DNSSEC signing and validation</td><td><span class="chip pill-ok">Implemented</span></td><td>Four algorithms, NSEC and NSEC3, manual pre-publish ZSK rollover. No timer-driven rollover.</td></tr>
+          <tr><td>Encrypted transports</td><td><span class="chip pill-ok">Implemented</span></td><td>DoT, DoQ, DoH and DoH3. Upstream DoH runs on its HTTPS listener; here DoH3 is a separate QUIC listener.</td></tr>
+          <tr><td>Cache</td><td><span class="chip pill-ok">Implemented</span></td><td>Positive/negative, TTL clamping, serve-stale (RFC 8767), prefetch, persistence.</td></tr>
+          <tr><td>Block lists</td><td><span class="chip pill-ok">Implemented</span></td><td>Hosts/plain/wildcard/Adblock subset, allow lists, remote sources with disk fallback, manual overrides.</td></tr>
+          <tr><td>Rate limiting</td><td><span class="chip pill-ok">Implemented</span></td><td>Per-client-subnet QPM with upstream defaults and per-transport rejection.</td></tr>
+          <tr><td>Dynamic updates (RFC 2136)</td><td><span class="chip pill-ok">Implemented</span></td><td>Primary zones only, ACL or TSIG policy, NOTIFY and re-signing.</td></tr>
+          <tr><td>DHCP server</td><td><span class="chip pill-ok">Implemented</span></td><td>DHCPv4 scopes, leases, reservations, relay, options, DHCPINFORM, DNS updates. No DHCPv6 (upstream has none either).</td></tr>
+          <tr><td>Authentication and RBAC</td><td><span class="chip pill-ok">Implemented</span></td><td>Argon2id, sessions, API token, lockout, TOTP, LDAP, OpenID Connect SSO, groups and per-zone permissions.</td></tr>
+          <tr><td>Web console</td><td><span class="chip pill-ok">Implemented</span></td><td>12 upstream tabs plus a Stress Test page; grouped sidebar; System, Light, Dark, Amber themes.</td></tr>
+          <tr><td>Clustering</td><td><span class="chip pill-ok">Implemented</span></td><td>Snapshot or catalog sync, explicit promotion/step-down. No automatic failover, no cluster DNS zone.</td></tr>
+          <tr><td>DNS apps / plugins</td><td><span class="chip pill-ok">Implemented</span></td><td>Rust cdylib ABI, built-ins and ported apps. <strong>.NET apps do not load.</strong></td></tr>
+          <tr><td>Technitium-compatible HTTP API</td><td><span class="chip pill-warn">Partial</span></td><td>Large route subset with the upstream envelope; gaps below.</td></tr>
+          <tr><td>Windows service</td><td><span class="chip pill-ok">Implemented</span></td><td>SCM integration and recovery actions. No WinForms tray companion.</td></tr>
+          <tr><td>Upstream sync tooling</td><td><span class="chip pill-ok">Implemented</span></td><td><code>cargo xtask upstream-sync</code> updates the lock file, change report and root hints.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Known gaps and deliberate differences</h2>
+    <ul>
+      <li><strong>API subset:</strong> upstream has roughly 139 endpoints. Compatible routes here cover user login/session, dashboard metrics and stats, settings, query logs, allowed/blocked overrides, cache list/delete, zones and records, DNSSEC management and apps. There are no compat routes for DHCP or admin/user/group/session management; DHCP and user management exist on the native API. <code>/api/logs/query</code> serves an in-memory ring of the last 1000 queries with empty <code>answer</code> text.</li>
+      <li><strong>.NET apps:</strong> upstream apps are .NET assemblies. tdns loads built-in apps and cdylib libraries built against <code>tdns-app-abi</code>. Ported apps: Auto PTR, What Is My Dns, NO DATA, Weighted Round Robin, Wild IP, plus built-ins such as Synthesizer, Refuse List, Query Logger, Drop Requests, NX Domain, NX Domain Override, DNS Rebinding Protection and EDNS Client Cookies.</li>
+      <li><strong>Zone files:</strong> <code>$INCLUDE</code> is rejected on purpose because zone text can arrive through the API and would read arbitrary paths.</li>
+      <li><strong>DNSSEC details:</strong> NSEC wildcard denial for NXDOMAIN is lenient (Insecure, never AD). NSEC3 iterations above 100 are treated as Insecure (RFC 9276). Forwarded answers are not validated. Glue below delegations is excluded from the NSEC3 denial chain (RFC 5155 section 7.1; upstream includes it).</li>
+      <li><strong>Certificates:</strong> DoT and DoQ use PEM certificate and key files; upstream uses PKCS#12.</li>
+      <li><strong>DoH and DoH3:</strong> the API listener is plain HTTP, so public DoH needs a TLS reverse proxy or one of the DoT/DoQ/DoH3 listeners. DoH3 is a separate QUIC listener on the same <code>/dns-query</code> path.</li>
+      <li><strong>EDNS padding:</strong> emitted only on encrypted transports when the client asks, and never on UDP, plain TCP or TSIG-signed responses. Upstream's server core emits no padding.</li>
+      <li><strong>Clustering:</strong> no cluster DNS zone, no automatic failover, and a secondary cannot push SSO-created users back to the primary. Catalog member labels use deterministic lowercase base32hex-SHA256.</li>
+      <li><strong>Stats and query logs:</strong> stats and cache persistence are saved once on clean shutdown, not periodically. Top Clients reverse-DNS is only filled for loopback. Recent query logs (last 1000) are not persisted.</li>
+      <li><strong>Console extras:</strong> the browser-driven Stress Test (<code>/api/stress/ticket</code> and <code>/api/stress/stream</code>) does not exist upstream.</li>
+      <li><strong>Windows:</strong> the default service name is <code>tdns</code>, not <code>DnsService</code> (pass <code>--name DnsService</code> to match). The tray companion is not ported.</li>
+    </ul>
+
+    <h2>Upstream reference</h2>
+    <p>The original C# source is checked out locally under <code>.upstream/</code> (git-ignored, read-only) for behavioural reference. Where this rewrite differs, the difference is documented in the repository compatibility document. The tracked revision lives in <code>upstream.lock.json</code>; see <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/UPSTREAM_SYNC.md" rel="noopener noreferrer">UPSTREAM_SYNC.md</a>.</p>
+
+    <div class="callout"><strong>Not affiliated with Technitium.</strong> The "Technitium" name is used only to describe compatibility. See the repository <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/NOTICE" rel="noopener noreferrer">NOTICE</a> for attribution and trademark details.</div>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-bottom">
+      <span><a href="index.html">Documentation hub</a> · <a href="../index.html">Overview</a></span>
+      <span><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a> · GPL-3.0-or-later</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

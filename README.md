@@ -1,18 +1,20 @@
-# TechnitiumDNSRust
+# DnsServerRust (tdns)
 
 [![CI](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml/badge.svg)](https://github.com/GABRYCA/DnsServerRust/actions/workflows/ci.yml)
+[![Docs site](https://img.shields.io/badge/docs-gabryca.github.io%2FDnsServerRust-6ea8ff.svg)](https://gabryca.github.io/DnsServerRust/)
+[![llms.txt](https://img.shields.io/badge/llms.txt-available-34d3be.svg)](llms.txt)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
-[![Version 0.11.3](https://img.shields.io/badge/version-0.11.3-informational.svg)](Cargo.toml)
+[![Version 0.11.4](https://img.shields.io/badge/version-0.11.4-informational.svg)](Cargo.toml)
 
-A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer),
-built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
+A memory-safe Rust rewrite of [Technitium DNS Server](https://github.com/TechnitiumSoftware/DnsServer)
+with a redesigned web console, built on tokio and [hickory-proto](https://github.com/hickory-dns/hickory-dns). It is an
 authoritative + recursive DNS server with DNSSEC signing and validation, a block-list engine, a
 response cache with serve-stale/prefetch, secondary/stub/forwarder zones, a DHCP server, encrypted
 transports (DoT/DoQ/DoH3), a JSON API with RBAC, catalog-zone clustering, a dynamic app system, an
 embedded web console and automatic update checks with in-place self-update.
 
-> **Status: 0.11.3.** Covered by 600+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
+> **Status: 0.11.4.** Covered by 600+ tests: DNSSEC signing (NSEC and NSEC3) and validation,
 > DoT/DoQ/DoH3, secondary/stub/forwarder zones with NOTIFY/IXFR/TSIG, dynamic updates, DHCP,
 > serve-stale/prefetch and per-client QPM rate limiting, multi-user RBAC with TOTP, LDAP and
 > OpenID Connect SSO, EDNS ECS, QNAME minimisation, 0x20, catalog-zone clustering with user,
@@ -22,6 +24,48 @@ embedded web console and automatic update checks with in-place self-update.
 
 Target: feature compatibility with Technitium DNS Server **15.6.2** (tracked automatically, see
 [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md)).
+
+## Website and docs
+
+- Documentation site: <https://gabryca.github.io/DnsServerRust/> — overview, real console screenshots, install snippets, and a searchable `tdns.toml` reference.
+- Docs hub: <https://gabryca.github.io/DnsServerRust/docs/> (install, configuration, operations, clustering, compatibility, HTTP API).
+- For AI agents: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt) in the repository root, also served from the docs site.
+- Published images: [`anonymousgca/dnsserverrust`](https://hub.docker.com/r/anonymousgca/dnsserverrust) on Docker Hub and `ghcr.io/gabryca/dnsserverrust` on GHCR.
+
+## Web console
+
+The embedded console at `http://127.0.0.1:5380` keeps the 12 upstream tabs (Dashboard, Zones, Cache,
+Allowed, Blocked, Apps, DNS Client, Settings, DHCP, Administration, Logs, About) and adds a
+browser-driven **Stress Test** page. It uses a grouped sticky sidebar, System / Light / Dark / Amber
+themes, typed badges and a responsive layout down to phone widths.
+
+| Dark | Light | Amber |
+| --- | --- | --- |
+| ![Dashboard in dark theme](site/assets/shots/dashboard-dark.png) | ![Dashboard in light theme](site/assets/shots/dashboard-light.png) | ![Dashboard in amber theme](site/assets/shots/dashboard-amber.png) |
+
+More screenshots: [Zones](site/assets/shots/zones-dark.png) · [DNS Client (amber)](site/assets/shots/dnsclient-amber.png).
+All screenshots come from a local `tdns 0.11.4` instance with a demo zone.
+
+## DnsServerRust vs. Technitium DNS Server
+
+| Area | DnsServerRust (tdns) 0.11.4 | Technitium DNS Server 15.6.2 |
+| --- | --- | --- |
+| Language and runtime | Rust workspace on tokio and hickory-proto; no managed runtime | C# on .NET; needs the .NET runtime |
+| Wire parsing safety | All wire parsing through hickory-proto / tdns-proto; no hand-written unsafe parsing | Managed C# codec |
+| Web console | Rebuilt embedded console with grouped sticky sidebar; System, Light, Dark and Amber themes; extra browser DNS Stress Test page | 12-tab console with light/dark/amber themes and a .NET app store |
+| Plugin apps | Rust cdylib plugins through the versioned `tdns-app-abi` C ABI, plus built-ins and per-zone APP records; .NET apps do not load | .NET assembly apps loaded at runtime |
+| HTTP API | Native bearer-token JSON API plus a partial Technitium-compatible route subset (gaps in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)) | Upstream HTTP API (about 139 routes) |
+| Encrypted DNS | DoT, DoQ, DoH and DoH3 (separate QUIC listener) | DoT, DoQ, DoH and DoH3 on its HTTPS listener |
+| DNSSEC signing | Ed25519, ECDSAP256SHA256, ECDSAP384SHA384, RSASHA256; NSEC or NSEC3; manual ZSK rollover (no timer-driven rollover) | Supported signing algorithms; NSEC/NSEC3; automatic rollover |
+| Clustering | Primary/secondary over HTTP; snapshot or RFC 9432 catalog sync; explicit promote/step-down; no automatic failover | Primary/secondary clustering with explicit promotion |
+| Measured memory, idle (10k-record zone) | ~84 MiB | ~132 MiB |
+| Measured UDP throughput (same container host) | 591k QPS max; lower average latency at fixed load (68 µs vs 409 µs at 100k QPS) | 611k QPS max; higher average latency at fixed load |
+| Platforms | Linux amd64/arm64, Windows service (no tray app), macOS builds, multi-arch Docker image, Ubuntu/Debian installer | Windows, Linux, macOS, Docker, WinForms tray app |
+| License | GPL-3.0-or-later; independent reimplementation, not affiliated with Technitium | GPL-3.0 |
+
+Performance figures are single-host container measurements from 2026-12-23 (see
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md)); feature status and known gaps are in
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Why another DNS server?
 
@@ -173,7 +217,8 @@ level = "info"
 max_file_days = 30              # delete rotated logs older than this (0 = keep)
 ```
 
-`TDNS_ADMIN_PASSWORD` sets the admin password at startup (its hash is persisted).
+`TDNS_ADMIN_PASSWORD` sets the admin password at startup (its hash is persisted). The full option
+reference is searchable on the [configuration page](https://gabryca.github.io/DnsServerRust/docs/configuration.html).
 Zone files are BIND-format `*.zone` files under `zones.dir`; `zones.auto_reload` polls for changes
 and reloads atomically. Block lists refresh every `blocklist.refresh_interval_secs` in the background.
 
@@ -260,11 +305,13 @@ are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 Cargo.toml            workspace manifest
 crates/               Rust crates (see above)
 docs/                 architecture, compatibility, install, operations, upstream sync
+site/                 GitHub Pages showcase and documentation site
+llms.txt, llms-full.txt  machine-readable index and full reference for AI agents
 packaging/systemd/    hardened systemd unit
 scripts/install.sh    Ubuntu/Debian installer and updater
 scripts/uninstall.sh  Ubuntu/Debian uninstaller
 Dockerfile            multi-arch container image
-.github/workflows/    CI, release, tag and upstream-sync workflows
+.github/workflows/    CI, release, tag, upstream-sync and Pages workflows
 upstream.lock.json    tracked Technitium upstream revision
 .upstream/            local C# reference checkout (git-ignored, never committed)
 ```

@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP API reference — DnsServerRust (tdns)</title>
+<meta name="description" content="HTTP API for DnsServerRust (tdns): bearer-token authentication, routes, DoH and DoH3, Prometheus metrics and the Technitium-compatible subset.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/docs/api.html">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="HTTP API reference — DnsServerRust (tdns)">
+<meta property="og:description" content="Bearer-token JSON API, DoH and DoH3, Prometheus metrics and the Technitium-compatible route subset.">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/docs/api.html">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="../index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="configuration.html">Configuration</a>
+      <a href="compatibility.html">Compatibility</a>
+      <a href="api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-side" aria-label="Documentation">
+    <h2>Start</h2>
+    <ul>
+      <li><a href="index.html">Documentation hub</a></li>
+      <li><a href="installation.html">Installation</a></li>
+      <li><a href="configuration.html">Configuration</a></li>
+    </ul>
+    <h2>Operate</h2>
+    <ul>
+      <li><a href="operations.html">Operations</a></li>
+      <li><a href="clustering.html">Clustering</a></li>
+      <li><a href="compatibility.html">Compatibility</a></li>
+      <li><a href="api.html" aria-current="page">HTTP API</a></li>
+    </ul>
+  </aside>
+
+  <main class="docs-main" id="main">
+    <h1>HTTP API</h1>
+    <p class="lead">One listener serves the JSON management API (<code>/api</code>), DNS-over-HTTPS (<code>/dns-query</code>), Prometheus metrics (<code>/metrics</code>) and the embedded console (<code>/</code>). The complete reference with request and response examples is <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/API.md" rel="noopener noreferrer">docs/API.md</a>.</p>
+
+    <h2>Base URL and authentication</h2>
+    <p>The base URL is the configured <code>api.listen</code>, by default <code>http://127.0.0.1:5380</code>. The listener is plain HTTP; terminate TLS in a reverse proxy if the API is reachable across untrusted networks.</p>
+    <p>Every native <code>/api/*</code> route except <code>POST /api/login</code> and <code>/api/sso/*</code>, and also <code>/metrics</code>, requires a bearer token:</p>
+    <div class="copy-row">
+      <pre><code>Authorization: Bearer &lt;session-or-api-token&gt;
+
+# Create a session (username defaults to admin; totp only when 2FA is on)
+curl -s -X POST http://127.0.0.1:5380/api/login \
+  -H 'content-type: application/json' \
+  -d '{"password":"correct horse battery"}'
+
+# Create a non-expiring API token
+curl -s -X POST http://127.0.0.1:5380/api/auth/token \
+  -H "Authorization: Bearer $TOKEN"</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <ul>
+      <li>Native routes accept no cookies and no query-string tokens. Compatibility routes additionally accept a <code>token</code> parameter (header or parameter) for upstream parity.</li>
+      <li>Session tokens expire after <code>api.session_ttl_secs</code> (default 8 hours) and live in memory, so they end on restart. Up to 1024 sessions are kept.</li>
+      <li>API tokens do not expire; only a SHA-256 hash is stored. Rotate or revoke them with <code>POST</code> / <code>DELETE /api/auth/token</code>.</li>
+      <li>Failed logins are counted per client IP: after 5 failures in 15 minutes the lockout starts at 30 seconds and doubles up to 900 seconds.</li>
+      <li><code>X-Forwarded-For</code> is honoured only when the direct peer is listed in <code>api.trusted_proxies</code> (exact IP match).</li>
+    </ul>
+
+    <h2>Errors and limits</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Status</th><th scope="col">Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>200 OK</code></td><td>Success for every successful route, including <code>POST</code> and <code>DELETE</code>.</td></tr>
+          <tr><td><code>400</code></td><td>Malformed JSON, invalid name or record type, unparsable zone text, validation failure, bad DoH input.</td></tr>
+          <tr><td><code>401</code></td><td>Missing, invalid or expired bearer token; wrong password; <code>totpRequired: true</code> when a code is needed. Always carries <code>WWW-Authenticate: Bearer</code>.</td></tr>
+          <tr><td><code>404</code></td><td>Unknown route or unknown zone.</td></tr>
+          <tr><td><code>409</code></td><td>Conflict, for example signing a zone with a different algorithm, or mutating a read-only cluster secondary.</td></tr>
+          <tr><td><code>413</code></td><td>Body over the limit: 4 KiB for login, 65,535 bytes for DoH, 8 MiB for other JSON routes.</td></tr>
+          <tr><td><code>500</code></td><td>Unexpected internal failure; the body says <code>internal server error</code> and details are logged.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Every response carries <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code> and <code>Referrer-Policy: no-referrer</code>. API and metrics responses add <code>Cache-Control: no-store</code> and <code>Pragma: no-cache</code>; the console gets a Content-Security-Policy.</p>
+
+    <h2>Route overview</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Method</th><th scope="col">Path</th><th scope="col">Auth</th><th scope="col">Purpose</th></tr></thead>
+        <tbody>
+          <tr><td>GET</td><td><code>/</code></td><td>No</td><td>Embedded web console.</td></tr>
+          <tr><td>GET</td><td><code>/health</code></td><td>No</td><td>Liveness probe: status, version, uptime.</td></tr>
+          <tr><td>POST</td><td><code>/api/login</code>, <code>/api/logout</code></td><td>No / Yes</td><td>Create or revoke a session token.</td></tr>
+          <tr><td>GET</td><td><code>/api/sso/status</code>, <code>/api/sso/login</code>, <code>/api/sso/callback</code></td><td>No</td><td>OpenID Connect SSO when configured.</td></tr>
+          <tr><td>GET|POST</td><td><code>/dns-query</code></td><td>No</td><td>DNS-over-HTTPS (RFC 8484). Recursion ACL applies.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/status</code></td><td>Optional</td><td>Small public object without a token; detailed summary with one.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/status</code>, <code>/api/dashboard/stats</code></td><td>Yes</td><td>Counters, rates, cache, blocklist and upstream health.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/settings</code></td><td>Yes</td><td>Read effective settings (secrets redacted) or deep-merge a JSON patch and persist it.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/settings/backup</code>, <code>/api/settings/restore</code></td><td>Yes</td><td>Download or restore a redacted settings backup.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/zones</code></td><td>Yes</td><td>List or create zones (primary, secondary, stub, forwarder).</td></tr>
+          <tr><td>GET|DELETE</td><td><code>/api/zones/{zone}</code></td><td>Yes</td><td>Zone details and records, or delete.</td></tr>
+          <tr><td>GET|POST|DELETE</td><td><code>/api/zones/{zone}/records</code></td><td>Yes</td><td>List, add or remove records in BIND line syntax.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/zones/{zone}/export</code>, <code>/import</code></td><td>Yes</td><td>Export a zone file or import a new zone.</td></tr>
+          <tr><td>POST</td><td><code>/api/zones/{zone}/disable</code>, <code>/enable</code>, <code>/resync</code>, <code>/clone</code>, <code>/convert</code></td><td>Yes</td><td>Zone lifecycle operations.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/zones/{zone}/dnssec…</code></td><td>Yes</td><td>Sign, convert NSEC/NSEC3, unsign, status and ZSK rollover steps.</td></tr>
+          <tr><td>GET|POST|DELETE</td><td><code>/api/zones/{zone}/dnssec/rollover…</code></td><td>Yes</td><td>Manual pre-publish ZSK rollover: start, switch, retire, abort.</td></tr>
+          <tr><td>POST</td><td><code>/api/cache/flush</code></td><td>Yes</td><td>Flush the response cache (dual-mode with the compat route).</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/blocklist</code>, <code>/api/blocklist/reload</code></td><td>Yes</td><td>Block-list stats or reload.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/update</code>, <code>/api/update/apply</code></td><td>Yes</td><td>Cached release check; download, verify and install the update.</td></tr>
+          <tr><td>POST</td><td><code>/api/restart</code></td><td>Yes</td><td>Clean restart so the service manager starts the server again (Settings modify).</td></tr>
+          <tr><td>GET|POST|DELETE</td><td><code>/api/auth/token</code>, <code>/api/auth/password</code>, <code>/api/auth/2fa…</code></td><td>Yes</td><td>API token, password change and TOTP enrollment.</td></tr>
+          <tr><td>GET|POST|PATCH|DELETE</td><td><code>/api/users…</code>, <code>/api/groups…</code>, <code>/api/sessions…</code></td><td>Yes</td><td>RBAC user, group and session management (Administration section).</td></tr>
+          <tr><td>GET|POST|PUT|DELETE</td><td><code>/api/dhcp/scopes…</code>, <code>/api/dhcp/leases…</code></td><td>Yes</td><td>DHCP scope CRUD, active leases and lease release.</td></tr>
+          <tr><td>GET</td><td><code>/api/apps</code>, <code>/api/apps/{name}/config</code>, <code>/api/apps/install</code>, <code>/api/apps/reload</code></td><td>Yes</td><td>Loaded apps, per-app config, zip install, uninstall and reload.</td></tr>
+          <tr><td>GET|POST</td><td><code>/api/cluster/…</code></td><td>Cluster</td><td>State, status, config transfer, notify, promote, stepDown, updatePrimary.</td></tr>
+          <tr><td>GET</td><td><code>/api/dnsClient/resolve?name=&amp;type=</code></td><td>Yes</td><td>Resolve through the shared pipeline; supports <code>rd</code>, <code>do</code>, <code>cd</code>, <code>ecs</code>.</td></tr>
+          <tr><td>POST / GET</td><td><code>/api/stress/ticket</code>, <code>/api/stress/stream</code></td><td>Yes / ticket</td><td>Browser-driven DNS stress test (single-use ticket WebSocket).</td></tr>
+          <tr><td>GET</td><td><code>/metrics</code></td><td>Yes</td><td>Prometheus text exposition.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="doh">DoH and DoH3</h2>
+    <p><code>GET /dns-query?dns=&lt;base64url&gt;</code> or <code>POST /dns-query</code> with <code>Content-Type: application/dns-message</code> and the raw query as the body (at most 65,535 bytes). The response is always the DNS wire message with HTTP 200, even when the DNS answer is REFUSED or NXDOMAIN; HTTP errors are only for malformed input. When <code>[transports] doh3_enabled</code> is set, the same path is served over HTTP/3 on <code>doh3_listen</code>.</p>
+
+    <h2 id="settings">Settings</h2>
+    <p><code>GET /api/settings</code> returns the configured base plus runtime overlay with every secret redacted as <code>************</code>. <code>POST /api/settings</code> deep-merges a JSON patch into the configuration, validates the whole document before applying anything, applies live settings at once and reports startup-only fields in <code>restartRequired</code>. Redacted or blank secrets keep their stored value. When the server was started with a config file, the result is written atomically (<code>persisted: true</code>).</p>
+
+    <h2 id="compat">Technitium-compatible route subset</h2>
+    <p>Routes under <code>/api/user/*</code>, <code>/api/dashboard/*</code>, <code>/api/settings/get|set</code>, <code>/api/logs/query</code>, <code>/api/allowed/*</code>, <code>/api/blocked/*</code>, <code>/api/cache/*</code>, <code>/api/zones/*</code> and <code>/api/apps/*</code> accept upstream-style GET/POST parameters (query string or form body, body wins) and answer the Technitium envelope: HTTP 200 with <code>{"response":...,"server":...,"status":"ok"}</code>, or <code>status</code> of <code>error</code>, <code>invalid-token</code> or <code>2fa-required</code>. JSON names carry no trailing dot.</p>
+    <p>This is a partial subset of upstream's roughly 139 endpoints. Missing: DHCP, admin/user/group/session management, per-zone stats and some record options. See <a href="compatibility.html">Compatibility</a> for the full gap list.</p>
+
+    <h2>Prometheus metrics</h2>
+    <p><code>GET /metrics</code> requires the bearer token. Metrics include <code>tdns_uptime_seconds</code>, <code>tdns_queries_total</code>, <code>tdns_queries_by_source_total{source}</code>, <code>tdns_queries_by_rcode_total{rcode}</code>, <code>tdns_blocked_queries_total</code>, <code>tdns_cache_hits_total</code>, <code>tdns_cache_misses_total</code>, <code>tdns_cache_entries</code>, <code>tdns_cache_stale_served_total</code> and <code>tdns_qpm_limited_total</code>.</p>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-bottom">
+      <span><a href="index.html">Documentation hub</a> · <a href="../index.html">Overview</a></span>
+      <span><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a> · GPL-3.0-or-later</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

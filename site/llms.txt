@@ -1,0 +1,41 @@
+# DnsServerRust (tdns)
+
+> Memory-safe Rust rewrite of Technitium DNS Server (compatibility target 15.6.2), with authoritative and recursive DNS, DNSSEC signing and validation, DoT/DoQ/DoH/DoH3, DHCPv4, blocklists, clustering, a Rust cdylib plugin ABI and an embedded web console with System, Light, Dark and Amber themes. GPL-3.0-or-later. Version 0.11.4.
+
+Canonical site: https://gabryca.github.io/DnsServerRust/
+Repository: https://github.com/GABRYCA/DnsServerRust
+Docker Hub: https://hub.docker.com/r/anonymousgca/dnsserverrust
+License: https://github.com/GABRYCA/DnsServerRust/blob/master/LICENSE
+Full agent reference: https://gabryca.github.io/DnsServerRust/llms-full.txt (repository copy: https://github.com/GABRYCA/DnsServerRust/blob/master/llms-full.txt)
+
+## Pages
+
+- [Overview](https://gabryca.github.io/DnsServerRust/): showcase, real console screenshots, install snippets, comparison with Technitium DNS Server.
+- [Documentation hub](https://gabryca.github.io/DnsServerRust/docs/): reading order and at-a-glance facts.
+- [Installation](https://gabryca.github.io/DnsServerRust/docs/installation.html): Ubuntu/Debian installer, Docker, Windows service, build from source.
+- [Configuration](https://gabryca.github.io/DnsServerRust/docs/configuration.html): searchable `tdns.toml` reference, defaults, `TDNS_*` env overrides.
+- [Operations](https://gabryca.github.io/DnsServerRust/docs/operations.html): ports, files, systemd, health checks, logs, upgrades, troubleshooting.
+- [Clustering](https://gabryca.github.io/DnsServerRust/docs/clustering.html): roles, snapshot and catalog sync, read-only secondaries, promote/step-down.
+- [Compatibility](https://gabryca.github.io/DnsServerRust/docs/compatibility.html): status against Technitium 15.6.2 and known gaps.
+- [HTTP API](https://gabryca.github.io/DnsServerRust/docs/api.html): auth, routes, DoH/DoH3, Prometheus metrics, compatible subset.
+
+## Repository documents
+
+- [README](https://github.com/GABRYCA/DnsServerRust/blob/master/README.md)
+- [tdns.example.toml](https://github.com/GABRYCA/DnsServerRust/blob/master/tdns.example.toml)
+- [docs/INSTALL.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/INSTALL.md)
+- [docs/OPERATIONS.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/OPERATIONS.md)
+- [docs/COMPATIBILITY.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/COMPATIBILITY.md)
+- [docs/API.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/API.md)
+- [docs/ARCHITECTURE.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/ARCHITECTURE.md)
+- [docs/PERFORMANCE.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/PERFORMANCE.md)
+- [docs/UPSTREAM_SYNC.md](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/UPSTREAM_SYNC.md)
+
+## Quick facts
+
+- Rust workspace (edition 2024, MSRV 1.88). Crates: `tdns-proto`, `tdns-core`, `tdns-api`, `tdns`, `tdns-app-abi`, `tdns-app-*`, `xtask`.
+- CLI: `tdns serve`, `check-config`, `config-init`, `healthcheck`, `version`, `service`.
+- Default API: `http://127.0.0.1:5380` (loopback). Default DNS: `0.0.0.0:53` and `[::]:53`.
+- Install: `scripts/install.sh` (Ubuntu/Debian), Docker / `docker-compose.yml`, `cargo build --release -p tdns`.
+- Web console: 12 upstream tabs plus Stress Test; System, Light, Dark and Amber themes.
+- License: GPL-3.0-or-later. Not affiliated with Technitium.

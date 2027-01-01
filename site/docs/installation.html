@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Installation — DnsServerRust (tdns)</title>
+<meta name="description" content="Install DnsServerRust (tdns) on Ubuntu/Debian, with Docker, as a Windows service, or build it from source.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/docs/installation.html">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="Installation — DnsServerRust (tdns)">
+<meta property="og:description" content="Install DnsServerRust (tdns) on Ubuntu/Debian, with Docker, as a Windows service, or build it from source.">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/docs/installation.html">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="../index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="configuration.html">Configuration</a>
+      <a href="compatibility.html">Compatibility</a>
+      <a href="api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-side" aria-label="Documentation">
+    <h2>Start</h2>
+    <ul>
+      <li><a href="index.html">Documentation hub</a></li>
+      <li><a href="installation.html" aria-current="page">Installation</a></li>
+      <li><a href="configuration.html">Configuration</a></li>
+    </ul>
+    <h2>Operate</h2>
+    <ul>
+      <li><a href="operations.html">Operations</a></li>
+      <li><a href="clustering.html">Clustering</a></li>
+      <li><a href="compatibility.html">Compatibility</a></li>
+      <li><a href="api.html">HTTP API</a></li>
+    </ul>
+  </aside>
+
+  <main class="docs-main" id="main">
+    <h1>Installation</h1>
+    <p class="lead">Four supported paths: Ubuntu/Debian installer, Docker, Windows service, or building from source. Full detail lives in <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/INSTALL.md" rel="noopener noreferrer">docs/INSTALL.md</a>.</p>
+
+    <h2>Ubuntu / Debian install script</h2>
+    <p>The script targets Ubuntu and Debian (systemd) on x86_64 or aarch64 and must run as root. Download it, inspect it, then run it; never pipe a remote script straight into <code>sh</code>.</p>
+    <div class="copy-row">
+      <pre><code>curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/master/scripts/install.sh
+less install.sh
+sudo sh install.sh
+
+# Pin a specific release instead of the latest
+sudo VERSION=v0.11.4 sh install.sh</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>The installer:</p>
+    <ol>
+      <li>Detects <code>x86_64</code> or <code>aarch64</code> and resolves the release (latest via the GitHub API, falling back to the <code>releases/latest</code> redirect).</li>
+      <li>Downloads <code>tdns-&lt;version&gt;-&lt;platform&gt;.tar.gz</code> from GitHub Releases and verifies its SHA-256 checksum unless <code>ALLOW_UNVERIFIED=1</code> is set.</li>
+      <li>Installs <code>/usr/local/bin/tdns</code>, creates the <code>tdns</code> user and group, <code>/etc/tdns</code> (with <code>zones/</code> and <code>blocklist-cache/</code>) and <code>/var/log/tdns</code>.</li>
+      <li>On a fresh install, generates the admin password once as a one-time seed in <code>/etc/tdns/tdns.env</code>; the seed file is removed after the hash is stored in <code>auth.json</code>.</li>
+      <li>Writes a sample <code>/etc/tdns/tdns.toml</code> only if it does not exist. The sample <code>[api] listen</code> defaults to <code>0.0.0.0:5380</code>; set <code>API_LISTEN=127.0.0.1:5380</code> on the first install to keep the console on loopback.</li>
+      <li>Installs <code>packaging/systemd/tdns.service</code>, starts and enables it, and prints the admin username and generated password at the end.</li>
+    </ol>
+    <p>Run the same script again to update. Existing configuration, users, zones and logs stay. If the service does not stay active with the new binary, the previous binary and unit are restored.</p>
+
+    <div class="callout"><strong>Linux binary requirement:</strong> release binaries are built in a Debian 12 container, so they require glibc 2.36+ (Debian 12+, Ubuntu 23.04+). On older distributions use Docker or build from source.</div>
+
+    <h3>Verify the install</h3>
+    <div class="copy-row">
+      <pre><code>systemctl status tdns
+journalctl -u tdns -n 50 --no-pager
+tdns healthcheck --url http://127.0.0.1:5380/health</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>The console is at <code>http://&lt;server-ip&gt;:5380</code> with the installer sample. Recursion works from the root servers without forwarders; configure forwarders only when you want them. If port 53 is taken by <code>systemd-resolved</code>, see <a href="operations.html#troubleshooting">Troubleshooting</a>.</p>
+
+    <h3>Uninstall</h3>
+    <p><code>scripts/uninstall.sh</code> stops and disables the unit, removes the binary, <code>/etc/tdns</code>, <code>/var/log/tdns</code>, and the <code>tdns</code> user and group. Pass <code>--keep-config</code> to remove only the service and binary.</p>
+
+    <h2>Docker</h2>
+    <p>The image is multi-arch (<code>linux/amd64</code>, <code>linux/arm64</code>) and runs as uid/gid <code>10001</code>. Docker's default <code>net.ipv4.ip_unprivileged_port_start=0</code> lets it bind port 53 without extra capabilities; the Compose file publishes the API on loopback only.</p>
+    <h3>Compose (recommended)</h3>
+    <div class="copy-row">
+      <pre><code>git clone https://github.com/GABRYCA/DnsServerRust.git
+cd DnsServerRust
+# Optionally set TDNS_ADMIN_PASSWORD in docker-compose.yml
+docker compose up -d --build
+docker compose logs -f tdns</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>The console is on <code>http://127.0.0.1:5380</code>, DNS on port 53, and state lives in the <code>tdns-data</code> volume mounted at <code>/etc/tdns</code>. Published images: <code>anonymousgca/dnsserverrust:latest</code> on <a href="https://hub.docker.com/r/anonymousgca/dnsserverrust" rel="noopener noreferrer">Docker Hub</a> and <code>ghcr.io/gabryca/dnsserverrust:latest</code> on GHCR.</p>
+    <div class="copy-row">
+      <pre><code>docker run -d --name tdns \
+  --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:5380:5380 \
+  -v tdns-data:/etc/tdns \
+  anonymousgca/dnsserverrust:latest</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>Edit the configuration inside the volume with <code>docker cp tdns:/etc/tdns/tdns.toml ./tdns.toml</code>, edit, copy it back, then <code>docker restart tdns</code>.</p>
+
+    <h2>Windows service</h2>
+    <p>Run these commands from an elevated (Administrator) PowerShell prompt. The configuration file is validated at install time.</p>
+    <div class="copy-row">
+      <pre><code>tdns --config C:\tdns\tdns.toml service install
+tdns service start
+tdns service status
+tdns service stop
+tdns service uninstall</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <ul>
+      <li>The service is registered as <code>tdns</code> with start type <code>auto</code>, running as <code>LocalSystem</code>. Use <code>--name</code>, <code>--display-name</code>, <code>--description</code> and <code>--start manual|disabled</code> to customise it.</li>
+      <li>SCM failure recovery restarts the service after 5 s, including a restart requested from the web console.</li>
+      <li>The service changes to the configuration file's directory, so relative paths resolve next to the config, not in <code>System32</code>.</li>
+      <li>Configure <code>[logging] file</code> with <code>console = false</code> to capture logs from a service.</li>
+    </ul>
+    <p>The WinForms tray companion from upstream is not ported.</p>
+
+    <h2>From source</h2>
+    <p>Requirements: Rust 1.88 or newer and a C toolchain plus CMake for <code>aws-lc-rs</code> (the rustls crypto provider): <code>build-essential cmake</code> on Debian/Ubuntu, Visual Studio Build Tools + CMake + NASM on Windows, Xcode command line tools + CMake on macOS.</p>
+    <div class="copy-row">
+      <pre><code>git clone https://github.com/GABRYCA/DnsServerRust.git
+cd DnsServerRust
+cargo build --locked --release -p tdns --bin tdns
+./target/release/tdns serve --config ./tdns.toml</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>Create a starting config with <code>tdns config-init --config tdns.toml</code>, or copy <code>tdns.example.toml</code>. For development logging: <code>TDNS_LOG_LEVEL=debug cargo run -p tdns -- serve --config tdns.toml</code>.</p>
+
+    <h2>Docker Desktop on Windows</h2>
+    <ol>
+      <li>Install Docker Desktop with the WSL2 backend and start it.</li>
+      <li>Clone the repository and run <code>docker compose up -d --build</code>.</li>
+      <li>Open <code>http://localhost:5380</code>.</li>
+    </ol>
+    <p>If port 53 is occupied, change the host side of the mapping (for example <code>"5353:53/udp"</code>) and query <code>127.0.0.1:5353</code>. The <code>tdns-data</code> volume survives <code>docker compose down</code> and is only removed with <code>-v</code>.</p>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-bottom">
+      <span><a href="index.html">Documentation hub</a> · <a href="../index.html">Overview</a></span>
+      <span><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a> · GPL-3.0-or-later</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

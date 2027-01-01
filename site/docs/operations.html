@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operations — DnsServerRust (tdns)</title>
+<meta name="description" content="Run DnsServerRust (tdns) in production: ports, files, systemd, Docker, health checks, logs, self-update, rollback and troubleshooting.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/docs/operations.html">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="Operations — DnsServerRust (tdns)">
+<meta property="og:description" content="Ports, files, health checks, logs, upgrades and troubleshooting for DnsServerRust (tdns).">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/docs/operations.html">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="../index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="configuration.html">Configuration</a>
+      <a href="compatibility.html">Compatibility</a>
+      <a href="api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-side" aria-label="Documentation">
+    <h2>Start</h2>
+    <ul>
+      <li><a href="index.html">Documentation hub</a></li>
+      <li><a href="installation.html">Installation</a></li>
+      <li><a href="configuration.html">Configuration</a></li>
+    </ul>
+    <h2>Operate</h2>
+    <ul>
+      <li><a href="operations.html" aria-current="page">Operations</a></li>
+      <li><a href="clustering.html">Clustering</a></li>
+      <li><a href="compatibility.html">Compatibility</a></li>
+      <li><a href="api.html">HTTP API</a></li>
+    </ul>
+  </aside>
+
+  <main class="docs-main" id="main">
+    <h1>Operations</h1>
+    <p class="lead">Deploy, configure and run TechnitiumDNSRust (<code>tdns</code>). The full guide is <a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/OPERATIONS.md" rel="noopener noreferrer">docs/OPERATIONS.md</a>.</p>
+
+    <h2>Ports</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Port</th><th scope="col">Protocol</th><th scope="col">Purpose</th><th scope="col">Default bind</th></tr></thead>
+        <tbody>
+          <tr><td>53</td><td>UDP + TCP</td><td>DNS service</td><td><code>0.0.0.0:53</code>, <code>[::]:53</code></td></tr>
+          <tr><td>5380</td><td>TCP</td><td>HTTP API and web console</td><td><code>127.0.0.1:5380</code> on a host, <code>0.0.0.0:5380</code> in the container image and installer sample</td></tr>
+          <tr><td>853</td><td>TCP / UDP</td><td>DoT / DoQ (when enabled)</td><td><code>dot_listen</code> / <code>doq_listen</code></td></tr>
+          <tr><td>443</td><td>UDP</td><td>DoH3 (when enabled)</td><td><code>doh3_listen</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Outbound connections are needed for recursion, forwarders, block lists and encrypted upstreams (typically 53, 853 and 443). Binding port 53 as a non-root user on a host needs <code>CAP_NET_BIND_SERVICE</code>; the systemd unit provides it. Docker normally allows unprivileged binding, and the Compose file drops every capability.</p>
+
+    <h2>Files and directories</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Path</th><th scope="col">Contents</th></tr></thead>
+        <tbody>
+          <tr><td><code>/etc/tdns/tdns.toml</code></td><td>Main configuration file</td></tr>
+          <tr><td><code>/etc/tdns/zones/</code></td><td>BIND-format zone files (<code>zones.dir</code>)</td></tr>
+          <tr><td><code>/etc/tdns/auth.json</code></td><td>Hashed admin password, users, groups and API token hash (mode 0600)</td></tr>
+          <tr><td><code>/etc/tdns/data/stats.json</code></td><td>Query statistics and dashboard history, written on clean shutdown (<code>server.stats_file</code>)</td></tr>
+          <tr><td><code>/etc/tdns/data/cache.json</code></td><td>Unexpired cache entries and counters (<code>cache.persist_file</code>)</td></tr>
+          <tr><td><code>/var/log/tdns/</code></td><td>Log files when <code>logging.file</code> points there</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The install script and container image use the same layout. In Docker the whole <code>/etc/tdns</code> directory is the <code>tdns-data</code> volume. There is no database; state is files.</p>
+
+    <h2>Service management with systemd</h2>
+    <div class="copy-row">
+      <pre><code>sudo systemctl status tdns
+sudo systemctl restart tdns
+journalctl -u tdns -n 100 --no-pager
+tdns healthcheck --url http://127.0.0.1:5380/health</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>The unit is hardened and supports an optional <code>/etc/tdns/tdns.env</code> for the one-time admin password seed. A root pre-start helper installs a staged self-update if one exists.</p>
+
+    <h2>Health checks and logs</h2>
+    <p><code>GET /health</code> is public and returns the status, version and uptime; it is the Docker healthcheck and the target of <code>tdns healthcheck</code>. If the API is disabled, test DNS directly with <code>dig @127.0.0.1 example.com</code> instead.</p>
+    <p>Logging uses <code>logging.level</code>, <code>logging.format</code> (<code>text</code> or <code>json</code>) and <code>logging.file</code>. Daily log files older than <code>logging.max_file_days</code> (default 30) are removed; 0 keeps them. For a Windows service, set <code>logging.file</code> and <code>console = false</code>.</p>
+
+    <h2>Upgrade and rollback</h2>
+    <ul>
+      <li><strong>Installer:</strong> run <code>install.sh</code> again (optionally with <code>VERSION=vX.Y.Z</code>). It validates the config with the new binary, replaces the binary atomically, refreshes the systemd unit, restarts the service and restores the previous binary and unit if the service does not stay active. Configuration, auth state, zones and logs stay.</li>
+      <li><strong>Web console self-update:</strong> when <code>server.update_check</code> finds a newer release, the console shows an update banner. <code>POST /api/update/apply</code> downloads the release archive, verifies its SHA-256 checksum, checks that the new binary runs, replaces the executable (or stages it for the systemd helper) and restarts the server. Downloads must stay on HTTPS on a GitHub release host.</li>
+      <li><strong>Docker:</strong> pull the new image and recreate the container. The data volume persists stats and cache snapshots.</li>
+      <li><strong>Rollback:</strong> reinstall the previous release with <code>VERSION=vX.Y.Z sh install.sh</code>. State files are versioned JSON; a corrupt, oversized or incompatible file is logged and ignored at startup rather than blocking boot.</li>
+    </ul>
+
+    <h2 id="troubleshooting">Troubleshooting</h2>
+    <h3>Port 53 already in use</h3>
+    <p>The error is <code>cannot bind 0.0.0.0:53: Address already in use</code>, often caused by the <code>systemd-resolved</code> stub listener. Disable the stub in <code>/etc/systemd/resolved.conf</code> (<code>DNSStubListener=no</code>), restart <code>systemd-resolved</code> and <code>tdns</code>. Keep a working resolver configured on the host after you do this. The installer warns about listeners it finds on port 53.</p>
+    <h3>Recursion not allowed</h3>
+    <p>Recursion defaults to <code>allowOnlyForPrivateNetworks</code>. A public client still gets authoritative answers but receives <code>REFUSED</code> for recursive lookups. Change <code>recursion.mode</code> deliberately; do not open recursion to the internet.</p>
+    <h3>Cannot reach the console from another device</h3>
+    <p>On a host install the default <code>api.listen</code> is <code>127.0.0.1:5380</code> (loopback only). Set <code>api.listen = "0.0.0.0:5380"</code>, restart the service, and allow TCP 5380 in the firewall. Put TLS in a reverse proxy if the console crosses an untrusted network.</p>
+    <h3>API returns 401</h3>
+    <p>Native routes need <code>Authorization: Bearer &lt;session-or-api-token&gt;</code>. Sessions are kept in memory and end on restart; create a non-expiring API token with <code>POST /api/auth/token</code> for automation. After repeated failed logins the client is locked out with exponential backoff capped at 900 seconds.</p>
+    <h3>Windows service does not start</h3>
+    <p>Install the service from an elevated prompt with <code>--config</code>, check the log file configured under <code>[logging]</code>, and remember the service runs from the config file's directory.</p>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-bottom">
+      <span><a href="index.html">Documentation hub</a> · <a href="../index.html">Overview</a></span>
+      <span><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a> · GPL-3.0-or-later</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

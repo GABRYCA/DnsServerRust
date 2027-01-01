@@ -1,0 +1,57 @@
+# DnsServerRust (tdns)
+
+> Memory-safe Rust rewrite of Technitium DNS Server (compatibility target 15.6.2), with authoritative and recursive DNS, DNSSEC signing and validation, DoT/DoQ/DoH/DoH3, DHCPv4, blocklists, clustering, a Rust cdylib plugin ABI and an embedded web console with System, Light, Dark and Amber themes. GPL-3.0-or-later. Version 0.11.4.
+
+Canonical site: https://gabryca.github.io/DnsServerRust/
+Repository: https://github.com/GABRYCA/DnsServerRust
+Docker Hub: https://hub.docker.com/r/anonymousgca/dnsserverrust
+License: https://github.com/GABRYCA/DnsServerRust/blob/master/LICENSE
+Full agent reference: https://gabryca.github.io/DnsServerRust/llms-full.txt (repository copy: https://github.com/GABRYCA/DnsServerRust/blob/master/llms-full.txt)
+
+## Core facts
+
+- Language and stack: Rust (edition 2024, MSRV 1.88), tokio, hickory-proto, rustls/aws-lc-rs, axum, Moka, ArcSwap.
+- Binary: `tdns` with `serve`, `check-config`, `config-init`, `healthcheck`, `version`, `service` (Windows SCM).
+- Default ports: DNS 53/udp and 53/tcp; HTTP API and console 127.0.0.1:5380 (loopback).
+- Licensing: GPL-3.0-or-later. Independent reimplementation, not affiliated with Technitium.
+- Apps: built-in Rust apps and external cdylib plugins via `tdns-app-abi`; upstream .NET apps do not load.
+- API: native bearer-token JSON API plus a partial Technitium-compatible route subset.
+
+## Documentation
+
+- [Overview](https://gabryca.github.io/DnsServerRust/): showcase, real console screenshots, install snippets, comparison with Technitium DNS Server.
+- [Documentation hub](https://gabryca.github.io/DnsServerRust/docs/): reading order and at-a-glance facts.
+- [Installation](https://gabryca.github.io/DnsServerRust/docs/installation.html): Ubuntu/Debian installer, Docker, Windows service, build from source. Source doc: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/INSTALL.md
+- [Configuration](https://gabryca.github.io/DnsServerRust/docs/configuration.html): searchable `tdns.toml` reference from `tdns.example.toml`; precedence defaults < file < `TDNS_*` env; unknown keys rejected. Example: https://github.com/GABRYCA/DnsServerRust/blob/master/tdns.example.toml
+- [Operations](https://gabryca.github.io/DnsServerRust/docs/operations.html): ports, files, systemd, health checks, logs, upgrades, rollback, troubleshooting. Source doc: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/OPERATIONS.md
+- [Clustering](https://gabryca.github.io/DnsServerRust/docs/clustering.html): primary/secondary roles, snapshot or RFC 9432 catalog-zone sync, read-only secondaries, promote/step-down.
+- [Compatibility](https://gabryca.github.io/DnsServerRust/docs/compatibility.html): feature status against Technitium DNS Server 15.6.2, partial API subset, documented gaps. Source doc: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/COMPATIBILITY.md
+- [HTTP API](https://gabryca.github.io/DnsServerRust/docs/api.html): authentication, routes, DoH/DoH3, Prometheus metrics, compatible subset. Source doc: https://github.com/GABRYCA/DnsServerRust/blob/master/docs/API.md
+- [Architecture](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/ARCHITECTURE.md): workspace layout, query pipeline, concurrency, security boundaries.
+- [Performance](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/PERFORMANCE.md): benchmarks and the containerized comparison against Technitium 15.6.2.
+- [Upstream sync](https://github.com/GABRYCA/DnsServerRust/blob/master/docs/UPSTREAM_SYNC.md): `cargo xtask upstream-sync`, `upstream.lock.json` (15.6.2, commit 9c16176).
+
+## Quick start
+
+```sh
+# Ubuntu/Debian installer
+curl -fsSLO https://raw.githubusercontent.com/GABRYCA/DnsServerRust/master/scripts/install.sh
+less install.sh
+sudo sh install.sh
+
+# Docker
+docker compose up -d --build        # or: docker run ... anonymousgca/dnsserverrust:latest
+
+# From source
+cargo build --release -p tdns
+./target/release/tdns config-init --config tdns.toml
+./target/release/tdns serve --config tdns.toml
+```
+
+## What is implemented
+
+Authoritative primary/secondary/stub/forwarder zones, AXFR/IXFR with journal, NOTIFY, TSIG, RFC 2136 updates; iterative recursion with DNSSEC validation, QNAME minimisation, 0x20, ECS; cache with serve-stale (RFC 8767), prefetch and persistence; blocklists (hosts/plain/wildcard/Adblock subset) with allowlists and overrides; per-subnet QPM; HTTP JSON API with RBAC, TOTP, LDAP and OpenID Connect SSO; DNSSEC signing (Ed25519, ECDSAP256SHA256, ECDSAP384SHA384, RSASHA256; NSEC or NSEC3; manual ZSK rollover); DoT, DoQ, DoH, DoH3; DHCPv4; clustering (snapshot or catalog); Rust plugin ABI; embedded web console (12 upstream tabs plus Stress Test); Windows service; self-update.
+
+## Known gaps
+
+Partial Technitium-compatible API subset (no compat DHCP/admin routes); .NET apps incompatible; no timer-driven DNSSEC rollover; no automatic cluster failover; no cluster DNS zone; no Windows tray companion; DoT/DoQ use PEM files rather than PKCS#12; `$INCLUDE` rejected in zone files.

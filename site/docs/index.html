@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation — DnsServerRust (tdns)</title>
+<meta name="description" content="Documentation hub for DnsServerRust (tdns): installation, tdns.toml configuration, operations, clustering, Technitium 15.6.2 compatibility and the HTTP API.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/docs/">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="Documentation — DnsServerRust (tdns)">
+<meta property="og:description" content="Installation, configuration, operations, clustering, compatibility and API reference for DnsServerRust (tdns).">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/docs/">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": "DnsServerRust (tdns) documentation",
+  "url": "https://gabryca.github.io/DnsServerRust/docs/",
+  "description": "Documentation for DnsServerRust (tdns), a memory-safe Rust rewrite of Technitium DNS Server.",
+  "inLanguage": "en",
+  "publisher": {
+    "@type": "Organization",
+    "name": "DnsServerRust",
+    "url": "https://github.com/GABRYCA/DnsServerRust"
+  }
+}
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="../index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="configuration.html">Configuration</a>
+      <a href="compatibility.html">Compatibility</a>
+      <a href="api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-side" aria-label="Documentation">
+    <h2>Start</h2>
+    <ul>
+      <li><a href="index.html" aria-current="page">Documentation hub</a></li>
+      <li><a href="installation.html">Installation</a></li>
+      <li><a href="configuration.html">Configuration</a></li>
+    </ul>
+    <h2>Operate</h2>
+    <ul>
+      <li><a href="operations.html">Operations</a></li>
+      <li><a href="clustering.html">Clustering</a></li>
+      <li><a href="compatibility.html">Compatibility</a></li>
+      <li><a href="api.html">HTTP API</a></li>
+    </ul>
+    <h2>Repository</h2>
+    <ul>
+      <li><a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/ARCHITECTURE.md" rel="noopener noreferrer">Architecture</a></li>
+      <li><a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/PERFORMANCE.md" rel="noopener noreferrer">Performance</a></li>
+      <li><a href="https://github.com/GABRYCA/DnsServerRust/blob/master/docs/UPSTREAM_SYNC.md" rel="noopener noreferrer">Upstream sync</a></li>
+    </ul>
+  </aside>
+
+  <main class="docs-main" id="main">
+    <h1>Documentation</h1>
+    <p class="lead">DnsServerRust (tdns) is a memory-safe Rust rewrite of Technitium DNS Server, tracking feature compatibility with upstream 15.6.2. These pages mirror the repository docs under <code>docs/</code>; the repository files remain the source of truth.</p>
+
+    <div class="doc-cards">
+      <a class="card doc-card" href="installation.html">
+        <h3>Installation</h3>
+        <p>Ubuntu/Debian installer, Docker Compose and image, Windows service, and building from source.</p>
+        <span class="mono">docs/INSTALL.md</span>
+      </a>
+      <a class="card doc-card" href="configuration.html">
+        <h3>Configuration</h3>
+        <p>Interactive reference for <code>tdns.toml</code> derived from <code>tdns.example.toml</code>, with defaults and environment overrides.</p>
+        <span class="mono">tdns.example.toml</span>
+      </a>
+      <a class="card doc-card" href="operations.html">
+        <h3>Operations</h3>
+        <p>Ports, files and directories, service management, health checks, logs, upgrades, rollback and troubleshooting.</p>
+        <span class="mono">docs/OPERATIONS.md</span>
+      </a>
+      <a class="card doc-card" href="clustering.html">
+        <h3>Clustering</h3>
+        <p>Primary and secondary nodes, snapshot and catalog-zone replication, read-only secondaries, promotion and step-down.</p>
+        <span class="mono">docs/COMPATIBILITY.md · docs/API.md</span>
+      </a>
+      <a class="card doc-card" href="compatibility.html">
+        <h3>Compatibility</h3>
+        <p>Status per feature area against Technitium DNS Server 15.6.2, including intentional differences and gaps.</p>
+        <span class="mono">docs/COMPATIBILITY.md</span>
+      </a>
+      <a class="card doc-card" href="api.html">
+        <h3>HTTP API</h3>
+        <p>Authentication, native routes, DoH and DoH3, Prometheus metrics and the Technitium-compatible route subset.</p>
+        <span class="mono">docs/API.md</span>
+      </a>
+    </div>
+
+    <h2>At a glance</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Item</th><th scope="col">Value</th></tr></thead>
+        <tbody>
+          <tr><td>Version</td><td>0.11.4 (workspace version in <code>Cargo.toml</code>)</td></tr>
+          <tr><td>Compatibility target</td><td>Technitium DNS Server 15.6.2 (<code>upstream.lock.json</code>)</td></tr>
+          <tr><td>License</td><td>GPL-3.0-or-later</td></tr>
+          <tr><td>Rust toolchain</td><td>Stable, MSRV 1.88 (edition 2024)</td></tr>
+          <tr><td>Binary</td><td><code>tdns</code> — <code>serve</code>, <code>check-config</code>, <code>config-init</code>, <code>healthcheck</code>, <code>version</code>, <code>service</code></td></tr>
+          <tr><td>Default DNS ports</td><td>53/udp and 53/tcp</td></tr>
+          <tr><td>Default API</td><td><code>http://127.0.0.1:5380</code> (loopback)</td></tr>
+          <tr><td>Config file</td><td>TOML; <code>--config</code> or <code>TDNS_CONFIG</code>; <code>TDNS_*</code> env overrides</td></tr>
+          <tr><td>For agents</td><td><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Reading order</h2>
+    <ol>
+      <li><a href="installation.html">Install</a> with the Linux script, Docker or from source.</li>
+      <li>Open the console at <code>http://127.0.0.1:5380</code> and sign in as <code>admin</code> with the password printed once at first start.</li>
+      <li>Adjust <a href="configuration.html">configuration</a> for listeners, recursion policy, blocklists, encrypted transports and DHCP.</li>
+      <li>Check <a href="compatibility.html">compatibility</a> before migrating from Technitium, especially for .NET apps and API routes.</li>
+      <li>Use the <a href="operations.html">operations guide</a> for service management, upgrades and diagnostics.</li>
+    </ol>
+
+    <div class="callout">
+      <strong>Project status:</strong> early software at version 0.11.4. Do not expose recursion to the internet. Keep the API on loopback or behind a firewall or TLS reverse proxy. Grant AXFR and dynamic updates only to trusted peers.
+    </div>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-bottom footer-plain">
+      <span>DnsServerRust (tdns) documentation</span>
+      <span><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a> · GPL-3.0-or-later</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

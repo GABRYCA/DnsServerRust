@@ -6,6 +6,27 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Pages showcase and documentation site under `site/` (deployed by
+  `.github/workflows/pages.yml` with `actions/deploy-pages`): landing page with
+  real console screenshots in Light, Dark and Amber themes, quick-install tabs,
+  feature highlights, a query-pipeline diagram and an honest comparison table
+  against Technitium DNS Server 15.6.2. The docs hub mirrors installation,
+  configuration (a searchable `tdns.example.toml` reference), operations,
+  clustering, compatibility and the HTTP API.
+- `llms.txt` and `llms-full.txt` in the repository root and at the site root, a
+  `robots.txt`, `sitemap.xml`, canonical/OpenGraph/Twitter metadata and JSON-LD
+  `SoftwareApplication` + `SourceCode` structured data for search engines and AI
+  agents.
+- README: standardized on **DnsServerRust (tdns)**, added badges and links for the
+  docs site and `llms.txt`, embedded screenshots of the redesigned web console,
+  and a concise comparison table against Technitium DNS Server.
+
+### Changed
+
+- Version bumped to 0.11.4 in the README status line.
+
 ## [0.11.4] - 2026-12-31
 
 ### Fixed

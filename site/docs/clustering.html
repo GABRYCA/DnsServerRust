@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clustering — DnsServerRust (tdns)</title>
+<meta name="description" content="Cluster DnsServerRust (tdns): primary and secondary roles, snapshot sync, RFC 9432 catalog-zone replication, read-only secondaries, promotion and step-down.">
+<link rel="canonical" href="https://gabryca.github.io/DnsServerRust/docs/clustering.html">
+<meta name="theme-color" content="#070b13">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="DnsServerRust (tdns)">
+<meta property="og:title" content="Clustering — DnsServerRust (tdns)">
+<meta property="og:description" content="Primary/secondary clustering, snapshot and catalog-zone sync, promotion and step-down for DnsServerRust (tdns).">
+<meta property="og:url" content="https://gabryca.github.io/DnsServerRust/docs/clustering.html">
+<meta property="og:image" content="https://gabryca.github.io/DnsServerRust/assets/shots/dashboard-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c5aa8'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23dbe9ff' stroke-width='2'/%3E%3Cpath d='M8 16h16M16 8c4 4 4 12 0 16M16 8c-4 4-4 12 0 16' fill='none' stroke='%23dbe9ff' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="../index.html" aria-label="DnsServerRust home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.3-3.6-8.5S9.6 5.9 12 3.5z"/></svg></span>
+      DnsServerRust
+      <span class="brand-ver">v0.11.4</span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="configuration.html">Configuration</a>
+      <a href="compatibility.html">Compatibility</a>
+      <a href="api.html">API</a>
+      <a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <div class="header-tools">
+      <div class="theme-picker" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+        <button type="button" data-theme-set="amber" aria-pressed="false">Amber</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-shell">
+  <aside class="docs-side" aria-label="Documentation">
+    <h2>Start</h2>
+    <ul>
+      <li><a href="index.html">Documentation hub</a></li>
+      <li><a href="installation.html">Installation</a></li>
+      <li><a href="configuration.html">Configuration</a></li>
+    </ul>
+    <h2>Operate</h2>
+    <ul>
+      <li><a href="operations.html">Operations</a></li>
+      <li><a href="clustering.html" aria-current="page">Clustering</a></li>
+      <li><a href="compatibility.html">Compatibility</a></li>
+      <li><a href="api.html">HTTP API</a></li>
+    </ul>
+  </aside>
+
+  <main class="docs-main" id="main">
+    <h1>Clustering</h1>
+    <p class="lead">Nodes run in a primary or secondary role and sync over the HTTP API. Promotion and step-down are explicit; there is no automatic failover and no cluster DNS zone for node discovery.</p>
+
+    <h2>Roles and configuration</h2>
+    <div class="copy-row">
+      <pre><code>[cluster]
+enabled = true
+role = "primary"            # or "secondary"
+primary_url = "https://dns1.example.com:5380"   # secondary only
+api_token = "shared-cluster-token"              # prefer TDNS_CLUSTER_API_TOKEN
+poll_interval_secs = 900
+heartbeat_interval_secs = 30
+zone_sync = "snapshot"      # or "catalog"
+secondary_dns = []          # primary: NOTIFY targets for catalog changes
+secondary_urls = []         # primary: push notify targets
+secondary_read_only = true
+# state_file = "data/cluster-state.json"</code></pre>
+      <button class="copy-btn" type="button">Copy</button>
+    </div>
+    <p>The role and primary URL in force come from the runtime cluster state, seeded by <code>cluster.state_file</code> (default <code>data/cluster-state.json</code>) when it exists. It overrides <code>[cluster] role</code> and <code>primary_url</code> at startup, so a promotion or step-down survives a restart.</p>
+
+    <h2>What syncs</h2>
+    <p>In snapshot mode (<code>zone_sync = "snapshot"</code>) a secondary polls the primary with an ETag-based state heartbeat and applies a configuration snapshot (v3) that contains:</p>
+    <ul>
+      <li>Zones with their text, metadata and DNSSEC signing key material.</li>
+      <li>The API user table (password hashes, TOTP secrets, account types).</li>
+      <li>Recursion, cache and blocklist settings, AXFR/UPDATE ACLs and TSIG keys.</li>
+    </ul>
+    <p>Sessions, the API token, the cluster section itself and DHCP scopes are not part of the snapshot. The snapshot carries credential material, so <code>GET /api/cluster/transferConfig</code> requires Administration modify and the cluster link should be authenticated and ideally behind TLS.</p>
+    <p>Catalog mode (<code>zone_sync = "catalog"</code>) replicates zones through an RFC 9432 catalog zone (<code>catalog_zone</code>, default <code>cluster-catalog.&lt;cluster_domain&gt;</code>). The primary keeps the catalog as an ordinary primary zone (version TXT, member PTRs and zone-type TXT records with deterministic lowercase base32hex-SHA256 member labels). Consumers transfer it as an ordinary secondary and reconcile members into local zones: primary and secondary members become secondary zones, stub members stay stub, forwarder members are skipped with a warning. Snapshot sync skips catalog zones and their members; settings and users still travel in the snapshot.</p>
+
+    <h2>Read-only secondaries</h2>
+    <p>With <code>secondary_read_only = true</code> (the default), mutating API calls on a secondary return <code>409</code>, except node-local auth routes and <code>/api/cluster/promote</code>.</p>
+
+    <h2>Promotion and step-down</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Route</th><th scope="col">Behaviour</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/cluster/state</code></td><td>Role, config hash (ETag), zone count and export time. A matching <code>If-None-Match</code> returns <code>304</code>.</td></tr>
+          <tr><td><code>GET /api/cluster/status</code></td><td>Role, primary URL, cluster domain, self URL, last sync time and error, and generation.</td></tr>
+          <tr><td><code>POST /api/cluster/notify</code></td><td>On a secondary: wake the sync loop for an immediate poll.</td></tr>
+          <tr><td><code>POST /api/cluster/promote</code></td><td>On a secondary: pull a final snapshot (unless <code>force</code>), persist the primary role, convert catalog and member zones to primary, and ask the former primary to step down. <code>409</code> if the final sync fails or the node is not a secondary.</td></tr>
+          <tr><td><code>POST /api/cluster/stepDown</code></td><td>Demote this primary and point it at another primary.</td></tr>
+          <tr><td><code>POST /api/cluster/updatePrimary</code></td><td>Point a secondary at another primary URL.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Known differences from upstream</h2>
+    <ul>
+      <li>No cluster DNS zone: nodes are configured, not discovered through DNS.</li>
+      <li>No automatic failover: promotion is an explicit API call.</li>
+      <li>A secondary cannot push SSO-created users back to the primary.</li>
+      <li>Catalog member labels are deterministic hashes; upstream uses random labels.</li>
+    </ul>
+    <p>See <a href="compatibility.html">Compatibility</a> for the full status list and <a href="api.html">HTTP API</a> for request details.</p>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-bottom">
+      <span><a href="index.html">Documentation hub</a> · <a href="../index.html">Overview</a></span>
+      <span><a href="https://github.com/GABRYCA/DnsServerRust" rel="noopener noreferrer">GitHub</a> · GPL-3.0-or-later</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>
